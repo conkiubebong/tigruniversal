@@ -34,34 +34,54 @@ jobs:
           gh release download v0.2.37 --repo conkiubebong/Tigr --pattern '*-windows-x64-embeddable.zip' --dir $dir
           Expand-Archive (Get-ChildItem "$dir/*.zip")[0].FullName "$dir/x"
           "$dir/x" >> $env:GITHUB_PATH
-      - name: Build and attach the executable
+      # One Windows runner cross-builds all three. Release code generation for linux-x64 crashes
+      # (tigruniversal/docs/PORTING.md), so that one is a debug build.
+      - name: Build and attach the executables
         shell: pwsh
         run: |
-          $name = "tigruniversal-$env:TAG-windows-x64.exe"
-          daomai build cli/main.tg -o $name --path . --release
-          if ($LASTEXITCODE -ne 0) { exit 1 }
-          "$((Get-FileHash $name -Algorithm SHA256).Hash.ToLower())  $name" | Set-Content -Encoding ascii "$name.sha256"
-          gh release upload $env:TAG $name "$name.sha256" --clobber
-          if ($LASTEXITCODE -ne 0) { exit 1 }
+          $builds = @(
+              @{ name = "tigruniversal-$env:TAG-windows-x64.exe"; flags = @('--release') }
+              @{ name = "tigruniversal-$env:TAG-linux-x64"; flags = @('--debug', '--target', 'linux-x64', '--features', 'linux-host') }
+              @{ name = "tigruniversal-$env:TAG-macos-x64"; flags = @('--release', '--target', 'macos-x64', '--features', 'macos-host') }
+          )
+          foreach ($b in $builds) {
+              $name = $b.name
+              $flags = $b.flags
+              daomai build cli/main.tg -o $name --path . @flags
+              if ($LASTEXITCODE -ne 0) { exit 1 }
+              "$((Get-FileHash $name -Algorithm SHA256).Hash.ToLower())  $name" | Set-Content -Encoding ascii "$name.sha256"
+              gh release upload $env:TAG $name "$name.sha256" --clobber
+              if ($LASTEXITCODE -ne 0) { exit 1 }
+          }
 
-  # The downloaded asset must run on a machine without DaoMai.
+  # Each downloaded asset must run on its own system, on a machine without DaoMai.
   exe-check:
     needs: exe
-    runs-on: windows-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { runner: windows-latest, asset: windows-x64.exe, engines: 'interp dbt' }
+          - { runner: ubuntu-latest, asset: linux-x64, engines: 'interp' }
+          - { runner: macos-15-intel, asset: macos-x64, engines: 'interp' }
+    runs-on: ${{ matrix.runner }}
     env:
       GH_TOKEN: ${{ github.token }}
       TAG: ${{ github.ref_name }}
     steps:
+      - run: git config --global core.autocrlf false
       - uses: actions/checkout@v4
       - name: Download, verify and run
-        shell: pwsh
+        shell: bash
         run: |
-          $name = "tigruniversal-$env:TAG-windows-x64.exe"
-          gh release download $env:TAG --pattern "$name*" --dir asset
-          $want = (Get-Content "asset/$name.sha256").Split(' ')[0]
-          if ((Get-FileHash "asset/$name" -Algorithm SHA256).Hash.ToLower() -ne $want) { throw 'SHA-256 differs' }
-          foreach ($engine in 'interp', 'dbt') {
-              $out = & "asset/$name" run --engine $engine tests/fixtures/hello.elf
-              if ($LASTEXITCODE -ne 0 -or "$out" -ne 'hello') { throw "${engine}: exit $LASTEXITCODE, output '$out'" }
-              "ok   $engine hello"
-          }
+          name="tigruniversal-$TAG-${{ matrix.asset }}"
+          gh release download "$TAG" --pattern "$name*" --dir asset
+          cd asset
+          tr -d '\r' < "$name.sha256" > want
+          if command -v sha256sum > /dev/null; then sha256sum -c want; else shasum -a 256 -c want; fi
+          chmod +x "$name"
+          for engine in ${{ matrix.engines }}; do
+            out=$("./$name" run --engine "$engine" ../tests/fixtures/hello.elf | tr -d '\r')
+            [ "$out" = hello ] || { echo "$engine: output '$out'"; exit 1; }
+            echo "ok   $engine hello"
+          done

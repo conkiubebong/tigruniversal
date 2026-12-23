@@ -1,7 +1,20 @@
 # Porting the runtime to another host
 
-Hosts: **windows-x64** (default) and **linux-x64** (run in WSL2 Debian 13, glibc 2.41; DaoMai 0.2.36
-cross-compiles from Windows). Nothing else has been run.
+Hosts: **windows-x64** (default), **linux-x64** and **macos-x64** (also run on Apple Silicon through
+Rosetta 2). DaoMai 0.2.37 cross-compiles all three from Windows; CI runs them ([CROSS_MATRIX.md](CROSS_MATRIX.md)).
+There is no ARM64 or Android host.
+
+## macos-x64
+
+```powershell
+daomai build cli\main.tg -o tigruniversal --path . --release --target macos-x64 --features macos-host
+```
+
+The host layer is `tigruniversal/macos/`, calling `libSystem.B.dylib` directly. The target has no
+`mem.map`/`mem.protect` (the compiler stops with `trap: assertion failed`) and no indirect calls:
+pages come from `mmap`/`mprotect`, floating-point stubs are entered through `bsearch`, and there is
+no JIT, FFI or MCP server. A connect to a bound but not listening port times out on macOS instead of
+being refused.
 
 ## Build and test (linux-x64)
 
@@ -17,7 +30,7 @@ the release build 0.8 s. The binary links `libc.so.6` dynamically.
 
 | Part | Selection (`#if feature("linux-host")`) |
 |---|---|
-| `tu_host.tg` | imports `tu_host_linux` or `tu_host_windows`, same signatures |
+| `tu_host.tg`, `tu_sock.tg`, `tu_gmem_pages.tg` | import the `windows/`, `linux/` or `macos/` backend, same signatures |
 | `tu_fp_host.tg` | stub entry (System V: `mov rcx, rdi`) and how a stub is called |
 | `cli/main.tg` | Linux `sys.argv` has no program name (Tigr `specs/application-arguments.md`) |
 

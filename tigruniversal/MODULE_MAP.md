@@ -22,10 +22,10 @@
 | `tu_decode.tg` | instruction decoder |
 | `tu_fp_*.tg` | FP/SIMD/x87, cpuid; `tu_fp_host.tg` is the only host-ABI dependent part |
 | `tu_host.tg`, `tu_host_api.tg`, `tu_gmem_pages.tg` | OS-neutral interface; they select a backend |
-| `windows/`, `linux/` | the files with OS calls |
+| `windows/`, `linux/`, `macos/` | the files with OS calls |
 
 ## Dependencies
 None besides the Tigr compiler built-ins.
 
 ## Not supported
-Parallel execution of guest threads (they share one host thread), AF_UNIX path sockets, SSE3 and later, AVX, running PE or Mach-O programs, ARM64 and Android hosts. The Linux x64 host works only in `--debug` builds without `dbt`.
+Parallel execution of guest threads (they share one host thread), AF_UNIX path sockets, SSE3 and later, AVX, running PE or Mach-O programs, ARM64 and Android hosts. The Linux x64 host works only in `--debug` builds. Linux and macOS hosts have no `dbt`, FFI or MCP server.
