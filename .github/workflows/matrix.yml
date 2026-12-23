@@ -12,7 +12,9 @@ env:
 
 jobs:
   oracle:
-    runs-on: ubuntu-latest
+    # 24.04 compiles for baseline x86-64. Newer amd64v3 images emit AVX2, which the runtime
+    # does not execute.
+    runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@v4
       - name: Build the guest programs and record native Linux output
