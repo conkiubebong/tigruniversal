@@ -41,7 +41,13 @@ if (-not $PSBoundParameters.ContainsKey('Exe') -and ($env:CI -or -not (Test-Path
         $out = & ".\work\bin\$($s.name).exe" 2>$null
         $code = $LASTEXITCODE
         $last = "$($out | Select-Object -Last 1)"
-        if ($code -ne 0 -or $last -match 'failures [1-9]') { "FAIL $($s.name) (exit $code) $last"; $out | Where-Object { $_ -match 'FAIL' } | Select-Object -First 10; $failed++ }
+        if ($code -ne 0 -or $last -match 'failures [1-9]') {
+            # tu_soft_x87 follows Intel, and x87 results differ between vendors (as in matrix.yml).
+            if ($s.name -eq 'test_soft_x87' -and "$env:PROCESSOR_IDENTIFIER" -notmatch 'GenuineIntel') {
+                "SKIP $($s.name): the CPU is not Intel, so it is no reference for the software x87"
+            } else { "FAIL $($s.name) (exit $code) $last"; $failed++ }
+            $out | Where-Object { $_ -match 'FAIL' } | Select-Object -First 10
+        }
         else { "ok   $($s.name) $last" }
     }
     Pop-Location
