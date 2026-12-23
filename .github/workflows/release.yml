@@ -15,3 +15,53 @@ jobs:
     uses: conkiubebong/Tigr/.github/workflows/module-release.yml@main
     with:
       daomai-release: v0.2.37
+
+  # The module release above publishes the source ZIP; these jobs add the command line program.
+  exe:
+    needs: module
+    if: github.ref_type == 'tag'
+    runs-on: windows-latest
+    env:
+      GH_TOKEN: ${{ github.token }}
+      TAG: ${{ github.ref_name }}
+    steps:
+      - uses: actions/checkout@v4
+      - name: Get DaoMai
+        shell: pwsh
+        run: |
+          $dir = Join-Path $env:RUNNER_TEMP 'daomai'
+          New-Item -ItemType Directory $dir | Out-Null
+          gh release download v0.2.37 --repo conkiubebong/Tigr --pattern '*-windows-x64-embeddable.zip' --dir $dir
+          Expand-Archive (Get-ChildItem "$dir/*.zip")[0].FullName "$dir/x"
+          "$dir/x" >> $env:GITHUB_PATH
+      - name: Build and attach the executable
+        shell: pwsh
+        run: |
+          $name = "tigruniversal-$env:TAG-windows-x64.exe"
+          daomai build cli/main.tg -o $name --path . --release
+          if ($LASTEXITCODE -ne 0) { exit 1 }
+          "$((Get-FileHash $name -Algorithm SHA256).Hash.ToLower())  $name" | Set-Content -Encoding ascii "$name.sha256"
+          gh release upload $env:TAG $name "$name.sha256" --clobber
+          if ($LASTEXITCODE -ne 0) { exit 1 }
+
+  # The downloaded asset must run on a machine without DaoMai.
+  exe-check:
+    needs: exe
+    runs-on: windows-latest
+    env:
+      GH_TOKEN: ${{ github.token }}
+      TAG: ${{ github.ref_name }}
+    steps:
+      - uses: actions/checkout@v4
+      - name: Download, verify and run
+        shell: pwsh
+        run: |
+          $name = "tigruniversal-$env:TAG-windows-x64.exe"
+          gh release download $env:TAG --pattern "$name*" --dir asset
+          $want = (Get-Content "asset/$name.sha256").Split(' ')[0]
+          if ((Get-FileHash "asset/$name" -Algorithm SHA256).Hash.ToLower() -ne $want) { throw 'SHA-256 differs' }
+          foreach ($engine in 'interp', 'dbt') {
+              $out = & "asset/$name" run --engine $engine tests/fixtures/hello.elf
+              if ($LASTEXITCODE -ne 0 -or "$out" -ne 'hello') { throw "${engine}: exit $LASTEXITCODE, output '$out'" }
+              "ok   $engine hello"
+          }

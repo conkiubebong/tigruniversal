@@ -1,6 +1,8 @@
 # TigrUniversal
 Pure-Tigr cross-OS execution runtime, at an early stage.
 
+Download: `tigruniversal-vX.Y.Z-windows-x64.exe` from the [latest release](https://github.com/conkiubebong/tigruniversal/releases/latest) (unsigned).
+
 Build: `daomai build cli\main.tg -o tigruniversal.exe --path . --release` (DaoMai 0.2.36 or later). Library: `daomai install tigruniversal`. License: MIT or Apache-2.0, at your option ([tigruniversal/](tigruniversal/)).
 
 ## Status (2026-12-23, Windows x64 host, DaoMai 0.2.36)
