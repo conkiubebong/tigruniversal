@@ -516,7 +516,9 @@ def host_sock_shutdown(h: int, how: int) -> int:
     if tu_sm_state[h] != tu_sm_connected:
         return -107
     if int(tu_sm_shutdown(i32(tu_sm_fd[h]), i32(how))) != 0:
-        return tu_sm_error()
+        # XNU answers ENOTCONN (57) when that direction has already ended; Linux succeeds.
+        if tu_sm_errno() != 57:
+            return tu_sm_error()
     if how != 0:
         tu_sm_wr_shut[h] = True
     return 0

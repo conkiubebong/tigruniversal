@@ -61,6 +61,17 @@ class Guest:
             rounds += 1
         return result
 
+    def arrived(self, nr: int, a: int, b: int, c: int, d: int, e: int, f: int) -> int:
+        """`call` on a non-blocking descriptor whose data may still be in flight (loopback
+        delivery is asynchronous on macOS)."""
+        result: int = self.call(nr, a, b, c, d, e, f)
+        rounds: int = 0
+        while result == -11 and rounds < 200:
+            host_sleep_ms(5)
+            result = self.call(nr, a, b, c, d, e, f)
+            rounds += 1
+        return result
+
     def text(self, addr: int, s: str) -> int:
         raw: list[u8] = s.encode_utf8z()
         i: int = 0
@@ -337,7 +348,7 @@ def tcp_tests(g: Guest) -> None:
 
     check("shutdown", g.once(48, server, 1, 0, 0, 0, 0), 0)
     check("send after shutdown", g.once(44, server, DATA, 1, 16384, 0, 0), -32)
-    check("peer eof", g.call(0, client, BUF, 100, 0, 0, 0), 0)
+    check("peer eof", g.arrived(0, client, BUF, 100, 0, 0, 0), 0)
     g.fs.fds.close(server)
     g.fs.fds.close(client)
     g.fs.fds.close(listener)
@@ -391,7 +402,7 @@ def udp_tests(g: Guest) -> None:
     g.put(MSG + 48, 8, 0)
     g.put(IOV, 8, BUF)
     g.put(IOV + 8, 8, 3)
-    check("recvmsg truncated", g.call(47, client, MSG, 0, 0, 0, 0), 3)
+    check("recvmsg truncated", g.arrived(47, client, MSG, 0, 0, 0, 0), 3)
     check("MSG_TRUNC flag", g.get(MSG + 48, 4), 32)
     check("source port", g.port(), port)
     check("second datagram", g.call(45, client, BUF, 100, 0, 0, 0), n)
