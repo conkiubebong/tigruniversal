@@ -26,7 +26,12 @@ jobs:
 
   test:
     needs: oracle
-    runs-on: macos-latest
+    # Several Apple Silicon images at once: any one of them that gets a runner is enough.
+    strategy:
+      fail-fast: false
+      matrix:
+        image: [macos-15, macos-26, macos-14]
+    runs-on: ${{ matrix.image }}
     timeout-minutes: 40
     env:
       GH_TOKEN: ${{ github.token }}
