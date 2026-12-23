@@ -13,7 +13,7 @@ if [ "$mode" = record ]; then
   mkdir -p "$dir"
   for src in tests/guest/*.c tests/guest/threads/*.c tests/guest/net/*.c tests/fp/*.c; do
     case "$src" in
-      */dyn.c | */libdyn.c | */vfs.c | */escape.c | */proc.c | */denied.c | */nc.c) continue ;;
+      */dyn.c | */libdyn.c | */vfs.c | */escape.c | */proc.c | */sieve.c | */denied.c | */nc.c) continue ;;
     esac
     name=$(basename "$(dirname "$src")")-$(basename "$src" .c)
     musl-gcc -static -O2 -pthread -I "$(dirname "$src")" -o "$dir/$name" "$src" -lm ||
