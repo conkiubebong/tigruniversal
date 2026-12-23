@@ -21,6 +21,7 @@
 | `tu_types.tg` | CPU state, stop codes, permissions |
 | `tu_decode.tg` | instruction decoder |
 | `tu_fp_*.tg` | FP/SIMD/x87, cpuid; `tu_fp_host.tg` is the only host-ABI dependent part |
+| `tu_soft*.tg` | the same instructions computed in software (`--features softfp`, for non-x64 hosts) |
 | `tu_host.tg`, `tu_host_api.tg`, `tu_gmem_pages.tg` | OS-neutral interface; they select a backend |
 | `windows/`, `linux/`, `macos/` | the files with OS calls |
 
@@ -28,4 +29,4 @@
 None besides the Tigr compiler built-ins.
 
 ## Not supported
-Parallel execution of guest threads (they share one host thread), AF_UNIX path sockets, SSE3 and later, AVX, running PE or Mach-O programs, ARM64 and Android hosts. The Linux x64 host works only in `--debug` builds. Linux and macOS hosts have no `dbt`, FFI or MCP server.
+Parallel execution of guest threads (they share one host thread), AF_UNIX path sockets, SSE3 and later, AVX, running PE or Mach-O programs, Linux ARM64 and Android hosts. The Linux x64 host works only in `--debug` builds. The native macOS ARM64 host needs a DaoMai newer than 0.2.37. Linux and macOS hosts have no `dbt`, FFI or MCP server.

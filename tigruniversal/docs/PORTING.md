@@ -1,8 +1,26 @@
 # Porting the runtime to another host
 
-Hosts: **windows-x64** (default), **linux-x64** and **macos-x64** (also run on Apple Silicon through
-Rosetta 2). DaoMai 0.2.37 cross-compiles all three from Windows; CI runs them ([CROSS_MATRIX.md](CROSS_MATRIX.md)).
-There is no ARM64 or Android host.
+Hosts: **windows-x64** (default), **linux-x64**, **macos-x64** (also runs on Apple Silicon through
+Rosetta 2) and **macos-arm64** (native). DaoMai 0.2.37 cross-compiles the three x64 hosts from
+Windows and CI runs them ([CROSS_MATRIX.md](CROSS_MATRIX.md)). macos-arm64 needs a newer DaoMai,
+so CI and releases do not build it yet. There is no Linux ARM64 or Android host.
+
+## macos-arm64
+
+```powershell
+daomai build cli\main.tg -o tigruniversal --path . --release --target macos-arm64 --features macos-host,arm64-host,softfp
+```
+
+DaoMai 0.2.37 cannot build it: its ARM64 backend lacks `mem.fill`, most fixed-width operations and
+C stack arguments on macOS. It was built with a DaoMai that has those fixes and is not released.
+
+- `softfp`: guest floating-point, SIMD and x87 instructions run in `tu_soft*.tg` instead of host
+  stubs. x87 transcendentals are within 1 ulp of hardware, and `rcpps`/`rsqrtps` (and the scalar
+  forms) return correctly rounded values where x86 returns an approximation. The feature also builds
+  on x64 hosts; `tests/unit/soft_diff.tg` compares it with the host CPU there.
+- `arm64-host`: Apple arm64 passes variadic arguments on the stack, so `openat`, `fcntl` and `ioctl`
+  are declared with nine fixed parameters; `stat` and `readdir` use the unsuffixed symbols.
+- Interpreter only, without FFI or the MCP server.
 
 ## macos-x64
 
