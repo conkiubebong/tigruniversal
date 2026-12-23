@@ -1,5 +1,5 @@
 {
-  "name": "TigrUniversal",
+  "name": "tigruniversal",
   "description": "User-mode runtime in pure Tigr that runs Linux x86-64 ELF programs on a Windows x64 host. Early stage, not a sandbox.",
   "summary": "Run static and dynamic Linux x86-64 programs (musl, glibc, BusyBox) on Windows, with threads and opt-in sockets; early stage, not a sandbox.",
   "domain": "system-os",

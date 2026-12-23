@@ -1,7 +1,7 @@
 # TigrUniversal
 Pure-Tigr cross-OS execution runtime, at an early stage.
 
-Build: `daomai build cli\main.tg -o tigruniversal.exe --path . --release` (DaoMai 0.2.36 or later). Library: `daomai install TigrUniversal`. License: MIT or Apache-2.0, at your option ([tigruniversal/](tigruniversal/)).
+Build: `daomai build cli\main.tg -o tigruniversal.exe --path . --release` (DaoMai 0.2.36 or later). Library: `daomai install tigruniversal`. License: MIT or Apache-2.0, at your option ([tigruniversal/](tigruniversal/)).
 
 ## Status (2026-12-23, Windows x64 host, DaoMai 0.2.36)
 - Works: static and dynamic Linux x64 programs (musl and glibc), BusyBox and its shell, fork/execve/pipes, files through explicit mounts, SSE2 and x87. Interpreter by default; `--engine dbt` translates blocks and is much faster.
