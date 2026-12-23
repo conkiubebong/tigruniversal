@@ -8,11 +8,11 @@ Download from the [latest release](https://github.com/conkiubebong/tigruniversal
 | Windows x64 | `tigruniversal-vX.Y.Z-windows-x64.exe` | interpreter and `dbt` |
 | Linux x64 | `tigruniversal-vX.Y.Z-linux-x64` | `chmod +x`; debug build, interpreter only |
 | macOS Intel | `tigruniversal-vX.Y.Z-macos-x64` | `chmod +x`; `xattr -d com.apple.quarantine` after a browser download; interpreter only |
-| macOS Apple Silicon | `tigruniversal-vX.Y.Z-macos-arm64` (releases after v0.1.3; for v0.1.3 use the Intel asset through Rosetta 2) | `chmod +x`; `xattr -d com.apple.quarantine` after a browser download; interpreter only |
+| macOS Apple Silicon | `tigruniversal-vX.Y.Z-macos-arm64` (v0.1.4 and later) | `chmod +x`; `xattr -d com.apple.quarantine` after a browser download; interpreter only |
 
 Build: `daomai build cli\main.tg -o tigruniversal.exe --path . --release` (DaoMai 0.2.36 or later; macOS ARM64 needs 0.2.39). Library: `daomai install tigruniversal`. License: MIT or Apache-2.0, at your option ([tigruniversal/](tigruniversal/)).
 
-## Status (2026-12-23, DaoMai 0.2.37)
+## Status (2026-12-24, DaoMai 0.2.39)
 - Works: static and dynamic Linux x64 programs (musl and glibc), BusyBox and its shell, fork/execve/pipes, files through explicit mounts, SSE2 and x87. Interpreter by default; `--engine dbt` translates blocks and is much faster.
 - Also: opt-in FFI to listed Windows DLL functions, and `inspect` for PE and Mach-O (those programs do not run).
 - Threads and sockets: pthread programs run, but all guest threads share one host thread (no multi-core speedup). TCP and UDP over IPv4/IPv6, epoll, select, eventfd and socketpair; networking is off unless `run --net`.

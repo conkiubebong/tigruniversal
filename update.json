@@ -1,14 +1,20 @@
 {
   "name": "tigruniversal",
-  "description": "User-mode runtime in pure Tigr that runs Linux x86-64 ELF programs on Windows, Linux and macOS x64 hosts. Early stage, not a sandbox.",
+  "description": "User-mode runtime in pure Tigr that runs Linux x86-64 ELF programs on Windows x64, Linux x64 and macOS (Intel and Apple Silicon) hosts. Early stage, not a sandbox.",
   "summary": "Run static and dynamic Linux x86-64 programs (musl, glibc, BusyBox) on Windows, with threads and opt-in sockets; early stage, not a sandbox.",
   "domain": "system-os",
   "use_when": "Run a trusted Linux x86-64 command-line program on Windows without a virtual machine.",
   "keywords": ["emulator", "linux", "elf", "x86-64", "interpreter", "jit", "syscall", "musl", "glibc"],
   "imports": ["tigruniversal"],
   "verified_targets": ["windows-x64"],
-  "latest": "v0.1.3",
+  "latest": "v0.1.4",
   "versions": {
+    "v0.1.4": {
+      "url": "https://github.com/conkiubebong/tigruniversal/releases/download/v0.1.4/tigruniversal-v0.1.4.zip",
+      "sha256": "0000000000000000000000000000000000000000000000000000000000000000",
+      "date": "2026-12-24",
+      "dependencies": {}
+    },
     "v0.1.3": {
       "url": "https://github.com/conkiubebong/tigruniversal/releases/download/v0.1.3/tigruniversal-v0.1.3.zip",
       "sha256": "0176fa0c097289aac28c83b59cb7d0bd74fe982745a53447d31b3a2ba846be83",
