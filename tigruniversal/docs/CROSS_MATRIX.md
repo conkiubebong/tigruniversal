@@ -1,19 +1,22 @@
 # Cross test matrix
 
-`.github/workflows/matrix.yml`, run 51333928560 (2026-12-23), DaoMai 0.2.37. All hosts get the
+`.github/workflows/matrix.yml`, run 51393801919 (2026-12-23), DaoMai 0.2.37. All hosts get the
 same builds, cross-compiled on Windows. Guest programs are static C programs built with musl and
 with glibc on ubuntu-24.04; their stdout and exit status are compared with what they print there
 natively (`tests/run_cross_guests.sh`).
 
 | Host | Unit tests | musl guests | glibc guests |
 |---|---|---|---|
-| Windows x64, interp | 21/21 | 39/39 | 39/39 |
+| Windows x64, interp | 23/23, one skipped | 39/39 | 39/39 |
 | Windows x64, dbt | | 39/39 | 39/39 |
 | Linux x64, interp (debug build) | 15/15 | 39/39 | 39/39 |
 | macOS Intel, interp | 15/15 | 38/39 | 38/39 |
 | macOS Apple Silicon (Rosetta 2), interp | 15/15 | 35/39 | 35/39 |
 
 The 24 fixtures also run on every host; a failure there fails the job.
+
+The skipped unit test is `test_soft_x87`: that runner had an AMD CPU, x87 results differ between
+vendors, and the software x87 follows Intel. It passes on an Intel Xeon E5-2686 v4.
 
 ## macOS Apple Silicon, native
 
