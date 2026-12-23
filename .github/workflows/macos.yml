@@ -41,8 +41,22 @@ jobs:
           name: macos-x64
           path: out
 
+  guests:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Build the guest programs and record native Linux output
+        run: |
+          sudo apt-get update -qq && sudo apt-get install -y -qq musl-tools
+          bash tests/run_mac_guests.sh record guests
+          tar -cf guests.tar guests
+      - uses: actions/upload-artifact@v4
+        with:
+          name: guests
+          path: guests.tar
+
   test:
-    needs: build
+    needs: [build, guests]
     strategy:
       fail-fast: false
       matrix:
@@ -79,3 +93,13 @@ jobs:
               (Get-Content work/test-results/results.json -Raw) -split "`n" | Select-Object -First 120
               exit 1
           }
+      - uses: actions/download-artifact@v4
+        if: always()
+        with:
+          name: guests
+      - name: Guest programs against native Linux
+        if: always()
+        shell: bash
+        run: |
+          tar -xf guests.tar
+          bash tests/run_mac_guests.sh check guests out/tigruniversal
