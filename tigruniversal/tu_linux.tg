@@ -14,7 +14,7 @@ from tigruniversal.tu_types import TuCpu, TU_PROT_R, TU_PROT_W, TU_PROT_X, TU_OK
 from tigruniversal.tu_gmem import TuMem, TuRegion, TU_PAGE, TU_ADDR_MIN, TU_ADDR_MAX, TU_MEM_LIMIT, tu_copy_to_guest, tu_user_range, tu_accessible, tu_span, tu_put, tu_put_words, tu_get_words
 from tigruniversal.tu_vfs_errno import TU_EPERM, TU_ENOENT, TU_ESRCH, TU_EIO, TU_EBADF, TU_EAGAIN, TU_ENOMEM, TU_EFAULT, TU_EEXIST, TU_EINVAL, TU_ENOTTY, TU_EPIPE, TU_ENOSYS, TU_ETIMEDOUT
 from tigruniversal.tu_vfs_fd import TuFile, TU_F_STREAM, TU_F_PIPE_R, TU_F_PIPE_W, TU_F_SOCK, TU_O_NONBLOCK, TU_PIPE_SIZE, TU_DEADLOCK
-from tigruniversal.tu_vfs_sys import TuFs, TuImage, TU_AT_FDCWD
+from tigruniversal.tu_vfs_sys import TuFs, TuImage, TuPath, tu_get_path, TU_AT_FDCWD
 from tigruniversal.tu_gmem_pages import tu_block_free
 from tigruniversal.tu_elf64 import TuElf, TuSegment, tu_elf_parse, TU_ET_DYN, TU_PHENT
 from tigruniversal.tu_interp import tu_run
@@ -109,6 +109,8 @@ class TuProc:
     saved_mask: int
     # Guest path of the program image; "" for the one given on the command line.
     exe_path: str
+    # Basename of the command line program, for /proc/self/exe while exe_path is "".
+    exe_name: str
     # Thread id; equal to `pid` for the leader.
     tid: int
     # `exited` ends the thread only (exit, not exit_group).
@@ -171,6 +173,7 @@ class TuProc:
         self.suspended = False
         self.saved_mask = 0
         self.exe_path = ""
+        self.exe_name = ""
         self.tid = self.pid
         self.thread_only = False
         self.done = False
@@ -432,6 +435,7 @@ def tu_load_interp(p: TuProc, path: str) -> list[int]:
 def tu_load_into(p: TuProc, data: int, size: int, argv: list[str], envp: list[str], execfn: str) -> None:
     """Load the ELF image in the host block `data` into the empty address space of `p`, whose
     mounts must be set up already. Sets `p.error` on failure."""
+    p.exe_name = execfn.replace("\\", "/").split("/")[-1]
     elf: TuElf = tu_elf_parse(data, size)
     if elf.error != "":
         p.error = elf.error
@@ -495,6 +499,27 @@ def tu_sys_ioctl(p: TuProc, fd: int, request: int, addr: int) -> int:
     if host_terminal_size(f.handle, size) >= 0:
         tu_report(p, 16, "unsupported ioctl " + tu_hex(request) + " on a terminal")
     return -TU_ENOTTY
+
+
+def tu_readlink(p: TuProc, dirfd: int, path_at: int, buffer: int, size: int) -> int:
+    """The guest tree has no links to read; only /proc/self/exe is one."""
+    path: TuPath = tu_get_path(p.m, path_at)
+    if path.err != 0 or path.text != "/proc/self/exe":
+        return p.fs.readlink(p.m, dirfd, path_at)
+    if size <= 0:
+        return -TU_EINVAL
+    target: str = p.exe_path
+    if target == "":
+        target = "/" + p.exe_name
+    raw: list[u8] = target.encode_utf8z()
+    count: int = min(size, len(raw) - 1)
+    if not tu_accessible(p.m, buffer, count, TU_PROT_W):
+        return -TU_EFAULT
+    i: int = 0
+    while i < count:
+        tu_put(p.m, buffer + i, 1, int(raw[i]))
+        i += 1
+    return count
 
 
 def tu_sys_files(p: TuProc, nr: int, a0: int, a1: int, a2: int, a3: int, a4: int) -> int:
@@ -564,7 +589,7 @@ def tu_sys_files(p: TuProc, nr: int, a0: int, a1: int, a2: int, a3: int, a4: int
     if nr == 87:
         return p.fs.unlink(p.m, cwd, a0, 0)
     if nr == 89:
-        return p.fs.readlink(p.m, cwd, a0)
+        return tu_readlink(p, cwd, a0, a1, a2)
     if nr == 95:
         # umask: files always show mode 0644 or 0755.
         return 18
@@ -581,7 +606,7 @@ def tu_sys_files(p: TuProc, nr: int, a0: int, a1: int, a2: int, a3: int, a4: int
     if nr == 264:
         return p.fs.rename(p.m, at, a1, at2, a3, 0)
     if nr == 267:
-        return p.fs.readlink(p.m, at, a1)
+        return tu_readlink(p, at, a1, a2, a3)
     if nr == 269:
         return p.fs.access(p.m, at, a1, low2)
     if nr == 292:
@@ -1509,6 +1534,7 @@ def tu_sys_thread(p: TuProc, flags: int, stack: int, parent_tid: int, child_tid:
     child.brk_end = p.brk_end
     child.mmap_next = p.mmap_next
     child.exe_path = p.exe_path
+    child.exe_name = p.exe_name
     child.sig_mask = p.sig_mask
     child.cpu = tu_copy_cpu(p.cpu)
     child.cpu.regs[TU_RAX] = 0
@@ -1580,6 +1606,7 @@ def tu_sys_clone(p: TuProc, nr: int, flags: int, stack: int, parent_tid: int, ch
     child.brk_end = p.brk_end
     child.mmap_next = p.mmap_next
     child.exe_path = p.exe_path
+    child.exe_name = p.exe_name
     child.sig_mask = p.sig_mask
     i: int = 0
     while i <= TU_NSIG:

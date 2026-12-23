@@ -1,0 +1,141 @@
+# Cross test matrix: every host runs the same unit tests, fixtures and guest programs; guest
+# output is compared with what the programs print natively on Linux.
+name: matrix
+
+on:
+  push:
+    branches: [main, macos-port]
+  workflow_dispatch:
+
+env:
+  DAOMAI_RELEASE: v0.2.37
+
+jobs:
+  oracle:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Build the guest programs and record native Linux output
+        run: |
+          sudo apt-get update -qq && sudo apt-get install -y -qq musl-tools
+          bash tests/run_cross_guests.sh record guests
+          tar -cf guests.tar guests
+      - uses: actions/upload-artifact@v4
+        with:
+          name: guests
+          path: guests.tar
+
+  build:
+    runs-on: windows-latest
+    env:
+      GH_TOKEN: ${{ github.token }}
+    steps:
+      - uses: actions/checkout@v4
+      - name: Get DaoMai
+        shell: pwsh
+        run: |
+          $dir = Join-Path $env:RUNNER_TEMP 'daomai'
+          New-Item -ItemType Directory $dir | Out-Null
+          gh release download $env:DAOMAI_RELEASE --repo conkiubebong/Tigr --pattern '*-windows-x64-embeddable.zip' --dir $dir
+          Expand-Archive (Get-ChildItem "$dir/*.zip")[0].FullName "$dir/x"
+          "$dir/x" >> $env:GITHUB_PATH
+      - name: Cross-build the runtime and the unit tests for every host
+        shell: pwsh
+        run: |
+          $hosts = @(
+              @{ name = 'windows-x64'; exe = '.exe'; skip = 'mcp|linux_io'; flags = @('--release') }
+              # Release code generation for linux-x64 crashes (docs/PORTING.md).
+              @{ name = 'linux-x64'; exe = ''; skip = 'mcp|linux_io|jit|ffi|sock_win'; flags = @('--debug', '--target', 'linux-x64', '--features', 'linux-host') }
+              @{ name = 'macos-x64'; exe = ''; skip = 'mcp|linux_io|jit|ffi|sock_win'; flags = @('--release', '--target', 'macos-x64', '--features', 'macos-host') }
+          )
+          $failed = 0
+          foreach ($h in $hosts) {
+              $out = "out/$($h.name)"
+              New-Item -ItemType Directory -Force "$out/unit" | Out-Null
+              $flags = @('--path', '.') + $h.flags
+              daomai build cli/main.tg -o "$out/tigruniversal$($h.exe)" @flags
+              if ($LASTEXITCODE -ne 0) { "BUILD FAIL $($h.name) cli"; $failed++; continue }
+              foreach ($t in Get-ChildItem tests/unit/test_*.tg) {
+                  if ($t.BaseName -match "^test_($($h.skip))") { continue }
+                  daomai build $t.FullName -o "$out/unit/$($t.BaseName)$($h.exe)" @flags
+                  if ($LASTEXITCODE -ne 0) { "BUILD FAIL $($h.name) $($t.BaseName)"; $failed++ }
+              }
+          }
+          if ($failed) { exit 1 }
+      - uses: actions/upload-artifact@v4
+        with:
+          name: hosts
+          path: out
+
+  test:
+    needs: [oracle, build]
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { label: 'Windows x64', runner: windows-latest, host: windows-x64, engines: 'interp dbt' }
+          - { label: 'Linux x64', runner: ubuntu-latest, host: linux-x64, engines: 'interp' }
+          - { label: 'macOS Intel', runner: macos-15-intel, host: macos-x64, engines: 'interp' }
+          - { label: 'macOS Apple Silicon (Rosetta)', runner: macos-latest, host: macos-x64, engines: 'interp' }
+    name: test (${{ matrix.label }})
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 30
+    steps:
+      - run: git config --global core.autocrlf false
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with:
+          name: hosts
+          path: out
+      - uses: actions/download-artifact@v4
+        with:
+          name: guests
+      - name: Unit tests
+        shell: bash
+        run: |
+          chmod -R +x out/${{ matrix.host }}
+          passed=0; total=0; bad=""
+          for t in out/${{ matrix.host }}/unit/*; do
+            n=$(basename "$t" .exe); total=$((total+1)); code=0
+            perl -e 'alarm 300; exec @ARGV' "$t" > "$n.log" 2>&1 || code=$?
+            last=$(tail -n 1 "$n.log" | tr -d '\r')
+            if [ "$code" != 0 ] || echo "$last" | grep -Eq 'fail(ures|ed) [1-9]'; then
+              echo "FAIL $n (exit $code)"; grep -E 'FAIL|trap' "$n.log" | head -n 15; bad="$bad $n"
+            else echo "ok   $n $last"; passed=$((passed+1)); fi
+          done
+          echo "unit|-|$passed/$total|$bad" >> result.txt
+          [ -z "$bad" ]
+      - name: Fixtures
+        if: always()
+        shell: pwsh
+        run: |
+          $exe = "$PWD/out/${{ matrix.host }}/tigruniversal"
+          if ($IsWindows) { $exe += '.exe' }
+          $last = ./tests/run_tests.ps1 -Exe $exe | Select-Object -Last 1
+          $code = $LASTEXITCODE
+          $last
+          if ($last -match 'pass=(\d+) fail=(\d+) skip=(\d+)') { "fixtures|-|$($Matches[1])/$([int]$Matches[1] + [int]$Matches[2] + [int]$Matches[3])|" | Add-Content result.txt }
+          exit $code
+      - name: Guest programs against native Linux
+        if: always()
+        shell: bash
+        run: |
+          tar -xf guests.tar
+          exe=out/${{ matrix.host }}/tigruniversal
+          [ -f "$exe.exe" ] && exe="$exe.exe"
+          status=0
+          for engine in ${{ matrix.engines }}; do
+            bash tests/run_cross_guests.sh check guests "$exe" "$engine" result.txt || status=1
+          done
+          exit $status
+      - name: Summary
+        if: always()
+        shell: bash
+        run: |
+          {
+            echo "### ${{ matrix.label }}"
+            echo "| Suite | Engine | Passed | Failing |"
+            echo "|---|---|---|---|"
+            tr -d '\r' < result.txt | sed 's/.*/| & |/'
+          } >> "$GITHUB_STEP_SUMMARY"
+          echo "MATRIX ${{ matrix.label }}"; tr -d '\r' < result.txt | sed 's/^/MATRIXROW ${{ matrix.label }}|/'
