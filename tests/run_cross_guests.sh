@@ -53,6 +53,9 @@ cpu_filter() {
 # macOS lets a connect to a bound, not listening port time out instead of refusing it.
 known=""
 [ "$(uname -s)" = Darwin ] && known=" net-refused "
+# On Apple Silicon the guest's floating point runs through Rosetta 2, which does not reproduce
+# x86 results bit for bit (NaN payloads, some compare predicates, x87 arithmetic).
+[ "$(uname -s)-$(uname -m)" = Darwin-arm64 ] && known="$known fp-libc fp-sse fp-x87 "
 
 runtime=$(cd "$(dirname "$3")" && pwd)/$(basename "$3")
 engine=$4

@@ -30,8 +30,7 @@ def x87_reg_ok(op: int, b: int) -> bool:
         return b <= 0xC7 or (b >= 0xD0 and b <= 0xEF)
     if op == 0xDE:
         return b <= 0xCF or b == 0xD9 or b >= 0xE0
-    # DF: FFREEP (glibc uses it), FUCOMIP and FCOMIP.
-    return b <= 0xC7 or (b >= 0xE8 and b <= 0xF7)
+    return b >= 0xE8 and b <= 0xF7
 
 
 def x87_size(op: int, g: int) -> int:
@@ -91,6 +90,26 @@ def x87_data(cpu: TuCpu, m: TuMem, d: TuInsn, modrm: int, size: int) -> int:
     if size < 0:
         if not x_store_block(m, d.ea, 0 - size, s + FP_SRC):
             return x_fault(cpu, m)
+    x_flags_out(cpu)
+    x_img_save(cpu)
+    return TU_OK
+
+
+def x87_ffreep(cpu: TuCpu, d: TuInsn, b: int) -> int:
+    """FFREEP ST(i), which glibc uses and Rosetta 2 does not execute, as FFREE ST(i), FFREE ST(0)
+    and FINCSTP."""
+    x_img_load(cpu)
+    if x_img_pending():
+        d.why = "pending unmasked x87 exception"
+        return TU_FAULT_UNDEF
+    x_flags_in(cpu)
+    ops: list[int] = [0xDD, b, 0xDD, 0xC0, 0xD9, 0xF7]
+    i: int = 0
+    while i < 6:
+        if x_run(cpu, x_stub(True, False, 0, False, ops[i], ops[i + 1], -1)) != TU_OK:
+            d.why = "unmasked x87 exception"
+            return TU_FAULT_UNDEF
+        i += 2
     x_flags_out(cpu)
     x_img_save(cpu)
     return TU_OK
@@ -182,6 +201,8 @@ def tu_x87(cpu: TuCpu, m: TuMem, d: TuInsn) -> int:
     if d.op == 0xDB and b == 0xE3:
         x87_init(cpu)
         return TU_OK
+    if d.op == 0xDF and b <= 0xC7:
+        return x87_ffreep(cpu, d, b)
     if not x87_reg_ok(d.op, b):
         return TU_FAULT_UNDEF
     return x87_data(cpu, m, d, b, 0)
