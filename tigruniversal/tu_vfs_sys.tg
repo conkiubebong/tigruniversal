@@ -1,0 +1,876 @@
+"""The file descriptor and path system calls of the guest (x86-64 ABI).
+
+Each function returns the syscall result (negative errno on failure); TU_DEADLOCK asks the process
+to stop.
+"""
+import mem
+
+from tigruniversal.tu_types import TU_PROT_R, TU_PROT_W
+from tigruniversal.tu_gmem import TuMem, tu_span, tu_user_range, tu_accessible, tu_put, tu_put_words, tu_get_words, tu_copy_to_guest
+from tigruniversal.tu_gmem_pages import tu_block_alloc
+from tigruniversal.tu_vfs_errno import TU_EPERM, TU_ENOENT, TU_EBADF, TU_ENOMEM, TU_EACCES, TU_EFAULT, TU_EEXIST, TU_ENOTDIR, TU_EISDIR, TU_EINVAL, TU_EROFS, TU_ESPIPE, TU_ERANGE, TU_ENAMETOOLONG, TU_ELOOP, TU_EOPNOTSUPP, TU_ENODEV, TU_ENXIO, TU_EMFILE, TU_ENOTTY, TU_EFBIG
+from tigruniversal.tu_vfs import TuVfs, TuNode, TU_VIRTUAL_DEV, tu_errno, tu_join, tu_has_prefix, tu_copy_parts
+from tigruniversal.tu_vfs_fd import TuFds, TuFile, TU_F_STREAM, TU_F_FILE, TU_F_DIR, TU_F_PIPE_R, TU_F_PIPE_W, TU_F_DEV, TU_F_SOCK, TU_F_EPOLL, TU_F_EVENT, TU_O_ACCMODE, TU_O_RDONLY, TU_O_WRONLY, TU_O_APPEND, TU_O_NONBLOCK, TU_O_PATH, TU_FD_MAX, TU_PIPE_SIZE, TU_FILE_MAX, TU_DEADLOCK, tu_readable, tu_writable, tu_read, tu_write, tu_seek, tu_file_read_at, tu_file_write_at, tu_file_size
+from tigruniversal.tu_host import host_stream_kind, host_stream_seek, host_realtime_ns, host_fs_open, host_fs_fstat, host_fs_truncate, host_fs_sync, host_fs_pread, host_fs_close
+from tigruniversal.tu_host_api import TU_STREAM_NONE, TU_STREAM_FILE, TU_STREAM_PIPE, TU_NODE_DIR, TU_NODE_LINK, TU_NODE_FILE, TU_HOST_O_READ, TU_HOST_O_WRITE, TU_HOST_O_CREATE, TU_HOST_O_EXCL, TU_HOST_O_TRUNC, TuHostStat, TuHostDirent
+
+TU_AT_FDCWD: int = -100
+TU_PATH_MAX: int = 4096
+TU_IO_CHUNK: int = 1048576
+TU_RW_MAX: int = 2147479552
+
+TU_O_CREAT: int = 64
+TU_O_EXCL: int = 128
+TU_O_TRUNC: int = 512
+TU_O_DIRECTORY: int = 65536
+TU_O_NOFOLLOW: int = 131072
+TU_O_CLOEXEC: int = 524288
+TU_O_TMPFILE: int = 4194304
+
+
+TU_IMAGE_LIMIT: int = 268435456
+
+
+class TuImage:
+    """A file read into a host block (`tu_block_free` it when `err` is 0)."""
+
+    err: int
+    data: int
+    size: int
+
+    def __init__(self) -> None:
+        self.err = 0
+        self.data = 0
+        self.size = 0
+
+
+class TuPath:
+    err: int
+    text: str
+
+    def __init__(self) -> None:
+        self.err = 0
+        self.text = ""
+
+
+def tu_get_path(m: TuMem, addr: int) -> TuPath:
+    """A NUL terminated guest path, which must be valid UTF-8."""
+    out: TuPath = TuPath()
+    raw: list[u8] = []
+    at: int = addr
+    while True:
+        if not tu_user_range(at, 1) or tu_span(m, at, TU_PROT_R) == 0:
+            out.err = -TU_EFAULT
+            return out
+        b: int = m.load(at, 1)
+        if b == 0:
+            break
+        raw.append(u8(b))
+        at += 1
+        if len(raw) >= TU_PATH_MAX:
+            out.err = -TU_ENAMETOOLONG
+            return out
+    out.text = raw.decode_utf8()
+    # Decoding replaces bad sequences, which would alias another name.
+    if len(out.text.encode_utf8z()) != len(raw) + 1:
+        out.err = -TU_EINVAL
+    return out
+
+
+class TuFs:
+    """The file side of one guest process."""
+
+    vfs: TuVfs
+    fds: TuFds
+
+    def __init__(self) -> None:
+        self.vfs = TuVfs()
+        self.fds = TuFds()
+
+    def release(self) -> None:
+        self.fds.release()
+
+    def duplicate(self) -> TuFs:
+        """The file side of a forked process: same mounts, own cwd and descriptor table."""
+        out: TuFs = TuFs()
+        out.vfs.mounts = self.vfs.mounts
+        out.vfs.cwd = tu_copy_parts(self.vfs.cwd, len(self.vfs.cwd))
+        out.fds = self.fds.duplicate()
+        return out
+
+    def read_image(self, path: str) -> TuImage:
+        """The whole regular file at a guest path, for the loader and execve."""
+        out: TuImage = TuImage()
+        n: TuNode = self.at(TU_AT_FDCWD, path)
+        if n.err != 0:
+            out.err = n.err
+        elif not n.exists:
+            out.err = -TU_ENOENT
+        elif n.stat.kind != TU_NODE_FILE or n.mount < 0:
+            out.err = -TU_EACCES
+        if out.err != 0:
+            return out
+        h: int = host_fs_open(self.vfs.mounts[n.mount].root, n.rel, TU_HOST_O_READ)
+        if h < 0:
+            out.err = tu_errno(h)
+            return out
+        info: TuHostStat = TuHostStat()
+        status: int = host_fs_fstat(h, info)
+        if status < 0:
+            out.err = tu_errno(status)
+        elif info.size > TU_IMAGE_LIMIT:
+            out.err = -TU_ENOMEM
+        else:
+            out.data = tu_block_alloc(info.size + 1)
+            if out.data == 0:
+                out.err = -TU_ENOMEM
+            while out.data != 0 and out.size < info.size:
+                got: int = host_fs_pread(h, out.data + out.size, info.size - out.size, out.size)
+                if got <= 0:
+                    break
+                out.size += got
+        host_fs_close(h)
+        return out
+
+    def at(self, dirfd: int, path: str) -> TuNode:
+        """Resolve `path` relative to a directory descriptor."""
+        fail: TuNode = TuNode()
+        if path.startswith("/") or dirfd == TU_AT_FDCWD:
+            return self.vfs.resolve(self.vfs.cwd, path)
+        if not self.fds.open(dirfd):
+            fail.err = -TU_EBADF
+            return fail
+        f: TuFile = self.fds.get(dirfd)
+        if f.kind != TU_F_DIR:
+            fail.err = -TU_ENOTDIR
+            return fail
+        return self.vfs.resolve(f.parts, path)
+
+    def node(self, m: TuMem, dirfd: int, addr: int) -> TuNode:
+        p: TuPath = tu_get_path(m, addr)
+        if p.err != 0:
+            fail: TuNode = TuNode()
+            fail.err = p.err
+            return fail
+        return self.at(dirfd, p.text)
+
+    # ------------------------------------------------------------------ open ---
+
+    def open(self, m: TuMem, dirfd: int, addr: int, flags: int) -> int:
+        if (flags & TU_O_TMPFILE) != 0:
+            return -TU_EOPNOTSUPP
+        if (flags & TU_O_PATH) != 0:
+            flags = flags & (TU_O_PATH | TU_O_DIRECTORY | TU_O_NOFOLLOW | TU_O_CLOEXEC)
+        access: int = flags & TU_O_ACCMODE
+        create: bool = (flags & TU_O_CREAT) != 0
+        n: TuNode = self.node(m, dirfd, addr)
+        if n.err != 0:
+            return n.err
+        if self.fds.free_slot(0) < 0:
+            return -TU_EMFILE
+        writes: bool = access != TU_O_RDONLY or (flags & TU_O_TRUNC) != 0
+        if not n.exists:
+            if not create:
+                return -TU_ENOENT
+            if n.slash:
+                return -TU_EISDIR
+            if not self.vfs.writable(n):
+                return -TU_EROFS
+            if n.bad_name:
+                return -TU_EINVAL
+        else:
+            if create and (flags & TU_O_EXCL) != 0:
+                return -TU_EEXIST
+            if n.stat.kind == TU_NODE_LINK:
+                if (flags & TU_O_NOFOLLOW) != 0:
+                    return -TU_ELOOP
+                return -TU_EACCES
+            if n.stat.kind == TU_NODE_DIR:
+                if writes or create:
+                    return -TU_EISDIR
+                d: TuFile = TuFile(TU_F_DIR, 0, flags & ~(TU_O_CLOEXEC | TU_O_CREAT | TU_O_EXCL | TU_O_TRUNC))
+                d.parts = n.parts
+                return self.fds.add(d, 0, (flags & TU_O_CLOEXEC) != 0)
+            if (flags & TU_O_DIRECTORY) != 0 or n.slash:
+                return -TU_ENOTDIR
+            if writes and not self.vfs.writable(n) and n.device == 0:
+                return -TU_EROFS
+        if n.device != 0:
+            if (flags & TU_O_DIRECTORY) != 0 or n.slash:
+                return -TU_ENOTDIR
+            c: TuFile = TuFile(TU_F_DEV, n.device, flags & ~(TU_O_CLOEXEC | TU_O_CREAT | TU_O_EXCL | TU_O_TRUNC))
+            return self.fds.add(c, 0, (flags & TU_O_CLOEXEC) != 0)
+        if n.mount < 0:
+            return -TU_EACCES
+        how: int = 0
+        if access != TU_O_WRONLY:
+            how = how | TU_HOST_O_READ
+        if access != TU_O_RDONLY:
+            how = how | TU_HOST_O_WRITE
+        if create and self.vfs.writable(n):
+            how = how | TU_HOST_O_CREATE
+        if (flags & TU_O_EXCL) != 0 and create:
+            how = how | TU_HOST_O_EXCL
+        if (flags & TU_O_TRUNC) != 0:
+            how = how | TU_HOST_O_TRUNC
+        h: int = host_fs_open(self.vfs.mounts[n.mount].root, n.rel, how)
+        if h < 0:
+            return tu_errno(h)
+        # O_LARGEFILE, which the kernel reports for every file it opens.
+        f: TuFile = TuFile(TU_F_FILE, h, (flags & ~(TU_O_CLOEXEC | TU_O_CREAT | TU_O_EXCL | TU_O_TRUNC | 256)) | 32768)
+        f.parts = n.parts
+        return self.fds.add(f, 0, (flags & TU_O_CLOEXEC) != 0)
+
+    # ------------------------------------------------------------ read/write ---
+
+    def read(self, m: TuMem, fd: int, addr: int, count: int) -> int:
+        if not self.fds.open(fd):
+            return -TU_EBADF
+        f: TuFile = self.fds.get(fd)
+        if not tu_readable(f):
+            return -TU_EBADF
+        if f.kind == TU_F_DIR:
+            return -TU_EISDIR
+        if count == 0:
+            return 0
+        if not tu_user_range(addr, 0) or count < 0:
+            return -TU_EFAULT
+        count = min(count, TU_RW_MAX)
+        if f.kind == TU_F_SOCK or f.kind == TU_F_EVENT:
+            # One datagram or counter value, however many regions the buffer spans.
+            bases: list[int] = [addr]
+            lens: list[int] = [count]
+            return self.scatter(m, f, bases, lens)
+        done: int = 0
+        while done < count:
+            # Check the buffer first so that no input is consumed for a bad pointer.
+            span: int = tu_span(m, addr + done, TU_PROT_W)
+            if span == 0:
+                if done == 0:
+                    # At the end of a file the buffer is never touched.
+                    if f.kind == TU_F_FILE and f.pos >= tu_file_size(f):
+                        return 0
+                    return -TU_EFAULT
+                break
+            take: int = min(min(span, count - done), TU_IO_CHUNK)
+            got: int = tu_read(f, m.host_of(addr + done, TU_PROT_W), take)
+            if got < 0:
+                if done == 0:
+                    return got
+                break
+            done += got
+            # A stream or pipe returns what it has; only a file is read across mappings.
+            if got < take or f.kind != TU_F_FILE:
+                break
+        return done
+
+    def write(self, m: TuMem, fd: int, addr: int, count: int) -> int:
+        if not self.fds.open(fd):
+            return -TU_EBADF
+        f: TuFile = self.fds.get(fd)
+        if not tu_writable(f):
+            return -TU_EBADF
+        if not tu_user_range(addr, 0) or count < 0:
+            return -TU_EFAULT
+        count = min(count, TU_RW_MAX)
+        if f.kind == TU_F_SOCK or f.kind == TU_F_EVENT:
+            bases: list[int] = [addr]
+            lens: list[int] = [count]
+            return self.gather(m, f, bases, lens)
+        done: int = 0
+        result: int = 0
+        while done < count:
+            span: int = tu_span(m, addr + done, TU_PROT_R)
+            if span == 0:
+                result = -TU_EFAULT
+                break
+            take: int = min(min(span, count - done), TU_IO_CHUNK)
+            n: int = tu_write(f, m.host_of(addr + done, TU_PROT_R), take)
+            if n <= 0:
+                result = n
+                break
+            done += n
+            if n < take and (f.flags & TU_O_NONBLOCK) != 0:
+                break
+        if done > 0:
+            return done
+        return result
+
+    def iovec(self, m: TuMem, iov: int, iovcnt: int, bases: list[int], lens: list[int]) -> int:
+        """Read an iovec array; returns 0 or a negative errno."""
+        if iovcnt < 0 or iovcnt > 1024:
+            return -TU_EINVAL
+        words: list[int] = []
+        if not tu_get_words(m, iov, 2 * iovcnt, words):
+            return -TU_EFAULT
+        total: int = 0
+        i: int = 0
+        while i < iovcnt:
+            length: int = words[2 * i + 1]
+            if length < 0:
+                return -TU_EINVAL
+            length = min(length, TU_RW_MAX - total)
+            total += length
+            bases.append(words[2 * i])
+            lens.append(length)
+            i += 1
+        return 0
+
+    def writev(self, m: TuMem, fd: int, iov: int, iovcnt: int) -> int:
+        if not self.fds.open(fd) or not tu_writable(self.fds.get(fd)):
+            return -TU_EBADF
+        bases: list[int] = []
+        lens: list[int] = []
+        bad: int = self.iovec(m, iov, iovcnt, bases, lens)
+        if bad < 0:
+            return bad
+        if self.fds.get(fd).kind == TU_F_SOCK:
+            return self.gather(m, self.fds.get(fd), bases, lens)
+        done: int = 0
+        i: int = 0
+        while i < len(bases):
+            if lens[i] > 0:
+                n: int = self.write(m, fd, bases[i], lens[i])
+                if n < 0:
+                    if done > 0:
+                        return done
+                    return n
+                done += n
+                if n < lens[i]:
+                    break
+            i += 1
+        return done
+
+    def readv(self, m: TuMem, fd: int, iov: int, iovcnt: int) -> int:
+        """One read scattered over the vectors, so it blocks at most once, as on Linux."""
+        if not self.fds.open(fd) or not tu_readable(self.fds.get(fd)):
+            return -TU_EBADF
+        f: TuFile = self.fds.get(fd)
+        if f.kind == TU_F_DIR:
+            return -TU_EISDIR
+        bases: list[int] = []
+        lens: list[int] = []
+        bad: int = self.iovec(m, iov, iovcnt, bases, lens)
+        if bad < 0:
+            return bad
+        return self.scatter(m, f, bases, lens)
+
+    def gather(self, m: TuMem, f: TuFile, bases: list[int], lens: list[int]) -> int:
+        """One write of all the vectors (at most TU_IO_CHUNK bytes of them)."""
+        total: int = 0
+        for length in lens:
+            total += min(length, TU_IO_CHUNK - total)
+        block: int = mem.alloc(total + 1)
+        done: int = 0
+        i: int = 0
+        while done < total:
+            take: int = min(lens[i], total - done)
+            if not tu_accessible(m, bases[i], take, TU_PROT_R):
+                mem.free(block)
+                return -TU_EFAULT
+            tu_copy_from_guest(m, block + done, bases[i], take)
+            done += take
+            i += 1
+        result: int = tu_write(f, block, total)
+        mem.free(block)
+        return result
+
+    def scatter(self, m: TuMem, f: TuFile, bases: list[int], lens: list[int]) -> int:
+        """One read spread over the vectors; the writable prefix of them bounds its size."""
+        room: int = 0
+        wanted: int = 0
+        i: int = 0
+        while i < len(bases):
+            wanted += lens[i]
+            if not tu_accessible(m, bases[i], min(lens[i], TU_IO_CHUNK - room), TU_PROT_W):
+                break
+            room += min(lens[i], TU_IO_CHUNK - room)
+            i += 1
+        if room == 0:
+            if wanted == 0:
+                return 0
+            return -TU_EFAULT
+        block: int = mem.alloc(room)
+        got: int = tu_read(f, block, room)
+        done: int = 0
+        i = 0
+        while done < got:
+            take: int = min(lens[i], got - done)
+            if take > 0:
+                tu_copy_to_guest(m, bases[i], block + done, take)
+            done += take
+            i += 1
+        mem.free(block)
+        return got
+
+    def positioned(self, m: TuMem, fd: int, addr: int, count: int, offset: int, writing: bool) -> int:
+        """pread64 and pwrite64: the file position does not move."""
+        if offset < 0:
+            return -TU_EINVAL
+        if not self.fds.open(fd):
+            return -TU_EBADF
+        f: TuFile = self.fds.get(fd)
+        if f.kind != TU_F_FILE:
+            if f.kind == TU_F_DIR:
+                return -TU_EISDIR
+            return -TU_ESPIPE
+        if (writing and not tu_writable(f)) or (not writing and not tu_readable(f)):
+            return -TU_EBADF
+        saved: int = f.pos
+        f.pos = min(offset, TU_FILE_MAX)
+        result: int = 0
+        if writing:
+            result = self.write(m, fd, addr, count)
+        else:
+            result = self.read(m, fd, addr, count)
+        f.pos = saved
+        return result
+
+    def lseek(self, fd: int, offset: int, whence: int) -> int:
+        if not self.fds.open(fd):
+            return -TU_EBADF
+        return tu_seek(self.fds.get(fd), offset, whence)
+
+    # ------------------------------------------------------------------ stat ---
+
+    def put_stat(self, m: TuMem, addr: int, dev: int, ino: int, nlink: int, mode: int, size: int, atime: int, mtime: int, ctime: int) -> int:
+        """struct stat (144 bytes)."""
+        blocks: int = (size + 4095) // 4096 * 8
+        # dev, ino, nlink, mode|uid, gid, rdev, size, blksize, blocks, three times, reserved.
+        words: list[int] = [dev, ino, nlink, mode | (1000 << 32), 1000, 0, size, 4096, blocks, atime // 1000000000, atime % 1000000000, mtime // 1000000000, mtime % 1000000000, ctime // 1000000000, ctime % 1000000000, 0, 0, 0]
+        if not tu_put_words(m, addr, words):
+            return -TU_EFAULT
+        return 0
+
+    def stat_host(self, m: TuMem, addr: int, s: TuHostStat) -> int:
+        # S_IFREG 0644, S_IFDIR 0755, S_IFLNK 0777.
+        mode: int = 33188
+        size: int = s.size
+        nlink: int = s.nlink
+        if s.kind == TU_NODE_DIR:
+            mode = 16877
+            size = 4096
+            nlink = 2
+        elif s.kind == TU_NODE_LINK:
+            mode = 41471
+            size = 0
+        return self.put_stat(m, addr, s.dev, s.ino, nlink, mode, size, s.atime, s.mtime, s.ctime)
+
+    def fstat(self, m: TuMem, fd: int, addr: int) -> int:
+        if not self.fds.open(fd):
+            return -TU_EBADF
+        f: TuFile = self.fds.get(fd)
+        if f.kind == TU_F_DEV:
+            return self.put_device(m, addr, f.handle)
+        if f.kind == TU_F_FILE:
+            info: TuHostStat = TuHostStat()
+            status: int = host_fs_fstat(f.handle, info)
+            if status < 0:
+                return tu_errno(status)
+            return self.stat_host(m, addr, info)
+        if f.kind == TU_F_DIR:
+            n: TuNode = self.vfs.lookup(f.parts)
+            if n.err != 0:
+                return n.err
+            if not n.exists:
+                return -TU_ENOENT
+            return self.stat_host(m, addr, n.stat)
+        now: int = host_realtime_ns()
+        if f.kind == TU_F_SOCK:
+            # S_IFSOCK 0777.
+            return self.put_stat(m, addr, 7, f.ino, 1, 49663, 0, now, now, now)
+        if f.kind == TU_F_EPOLL or f.kind == TU_F_EVENT:
+            # Anonymous inodes: mode 0600, no file type.
+            return self.put_stat(m, addr, 13, 1, 1, 384, 0, now, now, now)
+        if f.kind == TU_F_PIPE_R or f.kind == TU_F_PIPE_W:
+            # S_IFIFO 0600.
+            return self.put_stat(m, addr, 8, f.ino, 1, 4480, 0, now, now, now)
+        kind: int = host_stream_kind(f.handle)
+        if kind == TU_STREAM_NONE:
+            return -TU_EBADF
+        # S_IFCHR 0620, S_IFIFO 0600, S_IFREG 0644.
+        mode: int = 8592
+        size: int = 0
+        if kind == TU_STREAM_PIPE:
+            mode = 4480
+        elif kind == TU_STREAM_FILE:
+            mode = 33188
+            here: int = host_stream_seek(f.handle, 0, 1)
+            size = max(0, host_stream_seek(f.handle, 0, 2))
+            host_stream_seek(f.handle, max(0, here), 0)
+        return self.put_stat(m, addr, 1, f.handle + 1, 1, mode, size, now, now, now)
+
+    def fstatat(self, m: TuMem, dirfd: int, path: int, addr: int, flags: int) -> int:
+        # AT_SYMLINK_NOFOLLOW 0x100, AT_NO_AUTOMOUNT 0x800, AT_EMPTY_PATH 0x1000.
+        if (flags & ~6400) != 0:
+            return -TU_EINVAL
+        p: TuPath = tu_get_path(m, path)
+        if p.err != 0:
+            return p.err
+        if p.text == "" and (flags & 4096) != 0:
+            if dirfd != TU_AT_FDCWD:
+                return self.fstat(m, dirfd, addr)
+            p.text = "."
+        n: TuNode = self.at(dirfd, p.text)
+        if n.err != 0:
+            return n.err
+        if not n.exists:
+            return -TU_ENOENT
+        if n.stat.kind == TU_NODE_LINK and (flags & 256) == 0:
+            return -TU_EACCES
+        if n.device != 0:
+            return self.put_device(m, addr, n.device)
+        return self.stat_host(m, addr, n.stat)
+
+    def put_device(self, m: TuMem, addr: int, minor: int) -> int:
+        # S_IFCHR 0666, st_rdev = makedev(1, minor).
+        now: int = host_realtime_ns()
+        result: int = self.put_stat(m, addr, TU_VIRTUAL_DEV, minor, 1, 8630, 0, now, now, now)
+        if result == 0:
+            tu_put(m, addr + 40, 8, 256 + minor)
+        return result
+
+    def access(self, m: TuMem, dirfd: int, path: int, mode: int) -> int:
+        if (mode & ~7) != 0:
+            return -TU_EINVAL
+        n: TuNode = self.node(m, dirfd, path)
+        if n.err != 0:
+            return n.err
+        if not n.exists:
+            return -TU_ENOENT
+        if n.stat.kind == TU_NODE_LINK:
+            return -TU_EACCES
+        if (mode & 2) != 0 and not self.vfs.writable(n) and n.device == 0:
+            return -TU_EROFS
+        if (mode & 1) != 0 and n.stat.kind != TU_NODE_DIR:
+            return -TU_EACCES
+        return 0
+
+    def readlink(self, m: TuMem, dirfd: int, path: int) -> int:
+        """The guest tree has no links it may follow or read."""
+        n: TuNode = self.node(m, dirfd, path)
+        if n.err != 0:
+            return n.err
+        if not n.exists:
+            return -TU_ENOENT
+        if n.stat.kind == TU_NODE_LINK:
+            return -TU_EACCES
+        return -TU_EINVAL
+
+    # ----------------------------------------------------------- directories ---
+
+    def getdents64(self, m: TuMem, fd: int, addr: int, count: int) -> int:
+        if not self.fds.open(fd):
+            return -TU_EBADF
+        f: TuFile = self.fds.get(fd)
+        if f.kind != TU_F_DIR:
+            return -TU_ENOTDIR
+        if (f.flags & TU_O_PATH) != 0:
+            return -TU_EBADF
+        if not f.listed:
+            n: TuNode = self.vfs.lookup(f.parts)
+            if n.err != 0:
+                return n.err
+            if not n.exists or n.stat.kind != TU_NODE_DIR:
+                return -TU_ENOENT
+            entries: list[TuHostDirent] = []
+            status: int = self.vfs.list(n, entries)
+            if status < 0:
+                return status
+            f.entries = entries
+            f.listed = True
+        done: int = 0
+        while f.pos < len(f.entries):
+            e: TuHostDirent = f.entries[f.pos]
+            raw: list[u8] = e.name.encode_utf8z()
+            size: int = (19 + len(raw) + 7) // 8 * 8
+            if done + size > count:
+                if done == 0:
+                    return -TU_EINVAL
+                break
+            if not tu_accessible(m, addr + done, size, TU_PROT_W):
+                if done == 0:
+                    # At the end of a file the buffer is never touched.
+                    if f.kind == TU_F_FILE and f.pos >= tu_file_size(f):
+                        return 0
+                    return -TU_EFAULT
+                break
+            # DT_DIR, DT_REG, DT_LNK.
+            kind: int = 8
+            if e.kind == TU_NODE_DIR:
+                kind = 4
+            elif e.kind == TU_NODE_LINK:
+                kind = 10
+            i: int = 0
+            while i < size:
+                m.store(addr + done + i, 1, 0)
+                i += 1
+            m.store(addr + done, 8, e.ino)
+            m.store(addr + done + 8, 8, f.pos + 1)
+            m.store(addr + done + 16, 2, size)
+            m.store(addr + done + 18, 1, kind)
+            i = 0
+            while i < len(raw):
+                m.store(addr + done + 19 + i, 1, int(raw[i]))
+                i += 1
+            done += size
+            f.pos += 1
+        return done
+
+    def getcwd(self, m: TuMem, addr: int, size: int) -> int:
+        n: TuNode = self.vfs.lookup(self.vfs.cwd)
+        if n.err != 0:
+            return n.err
+        if not n.exists:
+            return -TU_ENOENT
+        raw: list[u8] = tu_join(self.vfs.cwd).encode_utf8z()
+        if size < len(raw):
+            return -TU_ERANGE
+        if not tu_accessible(m, addr, len(raw), TU_PROT_W):
+            return -TU_EFAULT
+        i: int = 0
+        while i < len(raw):
+            m.store(addr + i, 1, int(raw[i]))
+            i += 1
+        return len(raw)
+
+    def enter(self, n: TuNode) -> int:
+        if n.err != 0:
+            return n.err
+        if not n.exists:
+            return -TU_ENOENT
+        if n.stat.kind == TU_NODE_LINK:
+            return -TU_EACCES
+        if n.stat.kind != TU_NODE_DIR:
+            return -TU_ENOTDIR
+        self.vfs.cwd = n.parts
+        return 0
+
+    def chdir(self, m: TuMem, path: int) -> int:
+        return self.enter(self.node(m, TU_AT_FDCWD, path))
+
+    def fchdir(self, fd: int) -> int:
+        if not self.fds.open(fd):
+            return -TU_EBADF
+        f: TuFile = self.fds.get(fd)
+        if f.kind != TU_F_DIR:
+            return -TU_ENOTDIR
+        return self.enter(self.vfs.lookup(f.parts))
+
+    def mkdir(self, m: TuMem, dirfd: int, path: int) -> int:
+        return self.vfs.mkdir(self.node(m, dirfd, path))
+
+    def unlink(self, m: TuMem, dirfd: int, path: int, flags: int) -> int:
+        # AT_REMOVEDIR.
+        if (flags & ~512) != 0:
+            return -TU_EINVAL
+        return self.vfs.remove(self.node(m, dirfd, path), flags == 512)
+
+    def rename(self, m: TuMem, dirfd: int, path: int, to_dirfd: int, to_path: int, flags: int) -> int:
+        # RENAME_NOREPLACE only.
+        if (flags & ~1) != 0:
+            return -TU_EINVAL
+        source: TuNode = self.node(m, dirfd, path)
+        if source.err != 0:
+            return source.err
+        target: TuNode = self.node(m, to_dirfd, to_path)
+        result: int = self.vfs.rename(source, target, flags == 1)
+        if result == 0:
+            # Open directories and the working directory follow their new name.
+            for f in self.fds.files:
+                if f.kind == TU_F_DIR or f.kind == TU_F_FILE:
+                    f.parts = tu_moved(f.parts, source.parts, target.parts)
+            self.vfs.cwd = tu_moved(self.vfs.cwd, source.parts, target.parts)
+        return result
+
+    def truncate_handle(self, h: int, size: int) -> int:
+        if size > TU_FILE_MAX:
+            return -TU_EFBIG
+        status: int = host_fs_truncate(h, size)
+        if status < 0:
+            return tu_errno(status)
+        return 0
+
+    def ftruncate(self, fd: int, size: int) -> int:
+        if size < 0:
+            return -TU_EINVAL
+        if not self.fds.open(fd):
+            return -TU_EBADF
+        f: TuFile = self.fds.get(fd)
+        if f.kind != TU_F_FILE or not tu_writable(f):
+            return -TU_EINVAL
+        return self.truncate_handle(f.handle, size)
+
+    def truncate(self, m: TuMem, path: int, size: int) -> int:
+        if size < 0:
+            return -TU_EINVAL
+        n: TuNode = self.node(m, TU_AT_FDCWD, path)
+        if n.err != 0:
+            return n.err
+        if not n.exists:
+            return -TU_ENOENT
+        if n.stat.kind == TU_NODE_DIR:
+            return -TU_EISDIR
+        if n.stat.kind == TU_NODE_LINK:
+            return -TU_EACCES
+        if not self.vfs.writable(n):
+            return -TU_EROFS
+        h: int = host_fs_open(self.vfs.mounts[n.mount].root, n.rel, TU_HOST_O_WRITE)
+        if h < 0:
+            return tu_errno(h)
+        f: TuFile = TuFile(TU_F_FILE, h, TU_O_WRONLY)
+        result: int = self.truncate_handle(h, size)
+        # Adding and closing a descriptor releases the host handle.
+        fd: int = self.fds.add(f, 0, False)
+        self.fds.close(fd)
+        return result
+
+    def fsync(self, fd: int) -> int:
+        if not self.fds.open(fd):
+            return -TU_EBADF
+        f: TuFile = self.fds.get(fd)
+        if f.kind == TU_F_FILE:
+            host_fs_sync(f.handle)
+            return 0
+        if f.kind == TU_F_DIR:
+            return 0
+        return -TU_EINVAL
+
+    # ----------------------------------------------------------- descriptors ---
+
+    def dup(self, fd: int) -> int:
+        if not self.fds.open(fd):
+            return -TU_EBADF
+        return self.fds.add(self.fds.get(fd), 0, False)
+
+    def dup3(self, fd: int, to: int, flags: int, same_is_error: bool) -> int:
+        if (flags & ~TU_O_CLOEXEC) != 0:
+            return -TU_EINVAL
+        if same_is_error and fd == to:
+            return -TU_EINVAL
+        if not self.fds.open(fd) or to < 0 or to >= TU_FD_MAX:
+            return -TU_EBADF
+        if fd == to:
+            return to
+        f: TuFile = self.fds.get(fd)
+        if self.fds.open(to):
+            self.fds.close(to)
+        self.fds.place(to, f, flags != 0)
+        return to
+
+    def fcntl(self, m: TuMem, fd: int, command: int, argument: int) -> int:
+        if not self.fds.open(fd):
+            return -TU_EBADF
+        f: TuFile = self.fds.get(fd)
+        # F_DUPFD, F_DUPFD_CLOEXEC.
+        if command == 0 or command == 1030:
+            if argument < 0 or argument >= TU_FD_MAX:
+                return -TU_EINVAL
+            return self.fds.add(f, argument, command == 1030)
+        # F_GETFD, F_SETFD.
+        if command == 1:
+            if self.fds.cloexec[fd]:
+                return 1
+            return 0
+        if command == 2:
+            self.fds.cloexec[fd] = (argument & 1) != 0
+            return 0
+        # F_GETFL, F_SETFL (only O_APPEND and O_NONBLOCK can change).
+        if command == 3:
+            return f.flags
+        if command == 4:
+            change: int = TU_O_APPEND | TU_O_NONBLOCK
+            f.flags = (f.flags & ~change) | (argument & change)
+            return 0
+        # F_GETLK, F_SETLK, F_SETLKW: with one process no lock can conflict.
+        if command == 5:
+            if not tu_put(m, argument, 2, 2):
+                return -TU_EFAULT
+            return 0
+        if command == 6 or command == 7:
+            return 0
+        # F_GETPIPE_SZ.
+        if command == 1032 and (f.kind == TU_F_PIPE_R or f.kind == TU_F_PIPE_W):
+            return TU_PIPE_SIZE
+        return -TU_EINVAL
+
+    def pipe2(self, m: TuMem, addr: int, flags: int) -> int:
+        # O_CLOEXEC, O_NONBLOCK and O_DIRECT (ignored).
+        if (flags & ~(TU_O_CLOEXEC | TU_O_NONBLOCK | 16384)) != 0:
+            return -TU_EINVAL
+        if not tu_accessible(m, addr, 8, TU_PROT_W):
+            return -TU_EFAULT
+        first: int = self.fds.free_slot(0)
+        if first < 0 or self.fds.free_slot(first + 1) < 0:
+            return -TU_EMFILE
+        cloexec: bool = (flags & TU_O_CLOEXEC) != 0
+        r: TuFile = TuFile(TU_F_PIPE_R, 0, flags & TU_O_NONBLOCK)
+        w: TuFile = TuFile(TU_F_PIPE_W, 0, TU_O_WRONLY | (flags & TU_O_NONBLOCK))
+        r.pipe.block = mem.alloc(TU_PIPE_SIZE)
+        r.pipe.readers = 1
+        r.pipe.writers = 1
+        w.pipe = r.pipe
+        r.ino = self.fds.next_ino
+        w.ino = self.fds.next_ino
+        self.fds.next_ino += 1
+        a: int = self.fds.add(r, 0, cloexec)
+        b: int = self.fds.add(w, 0, cloexec)
+        tu_put(m, addr, 8, a | (b << 32))
+        return 0
+
+    # ------------------------------------------------------------------ mmap ---
+
+    def mappable(self, fd: int, shared: bool, prot: int, offset: int) -> int:
+        """Whether a file mapping is possible; 0 or a negative errno."""
+        if not self.fds.open(fd):
+            return -TU_EBADF
+        f: TuFile = self.fds.get(fd)
+        if (f.flags & TU_O_PATH) != 0:
+            return -TU_EBADF
+        if f.kind != TU_F_FILE:
+            return -TU_ENODEV
+        if not tu_readable(f):
+            return -TU_EACCES
+        if shared and (prot & TU_PROT_W) != 0 and not tu_writable(f):
+            return -TU_EACCES
+        if offset < 0 or offset % 4096 != 0:
+            return -TU_EINVAL
+        return 0
+
+    def fill(self, m: TuMem, fd: int, addr: int, length: int, offset: int) -> None:
+        """Copy the file into fresh zero pages (a private snapshot)."""
+        f: TuFile = self.fds.get(fd)
+        size: int = tu_file_size(f)
+        left: int = min(length, size - min(offset, max(size, 0)))
+        block: int = mem.alloc(TU_IO_CHUNK)
+        done: int = 0
+        while done < left:
+            n: int = tu_file_read_at(f, block, min(left - done, TU_IO_CHUNK), offset + done)
+            if n <= 0:
+                break
+            tu_copy_to_guest(m, addr + done, block, n)
+            done += n
+        mem.free(block)
+
+
+def tu_copy_from_guest(m: TuMem, target: int, addr: int, count: int) -> None:
+    """`addr .. addr+count` was checked readable."""
+    done: int = 0
+    while done < count:
+        take: int = min(tu_span(m, addr + done, TU_PROT_R), count - done)
+        if take <= 0:
+            return
+        mem.copy(target + done, m.host_of(addr + done, TU_PROT_R), take)
+        done += take
+
+
+def tu_moved(parts: list[str], source: list[str], target: list[str]) -> list[str]:
+    """`parts` after `source` was renamed to `target`."""
+    if len(source) == 0 or not tu_has_prefix(parts, source):
+        return parts
+    out: list[str] = tu_copy_parts(target, len(target))
+    i: int = len(source)
+    while i < len(parts):
+        out.append(parts[i])
+        i += 1
+    return out

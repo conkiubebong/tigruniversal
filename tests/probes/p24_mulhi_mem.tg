@@ -1,0 +1,90 @@
+import mem
+
+@extern("C", dll="kernel32.dll")
+def QueryPerformanceCounter(out: list[int]) -> i32:
+    pass
+
+@extern("C", dll="kernel32.dll")
+def QueryPerformanceFrequency(out: list[int]) -> i32:
+    pass
+
+@extern("C", dll="kernel32.dll")
+def GetCurrentProcess() -> int:
+    pass
+
+@extern("C", dll="kernel32.dll")
+def K32GetProcessMemoryInfo(process: int, counters: list[u8], size: u32) -> i32:
+    pass
+
+@extern("C", indirect=True)
+def call2(code: int, a: int, b: int) -> int:
+    pass
+
+def now_us() -> int:
+    t: list[int] = [0]
+    f: list[int] = [0]
+    QueryPerformanceCounter(t)
+    QueryPerformanceFrequency(f)
+    return t[0] * 1000000 // f[0]
+
+def peak_mb() -> int:
+    info: bytearray = bytearray(72)
+    K32GetProcessMemoryInfo(GetCurrentProcess(), info, u32(72))
+    return info.read_u64_le(8) // 1048576
+
+def mulhi_limbs(a: u64, b: u64) -> u64:
+    mask: u64 = u64(4294967295)
+    al: u64 = a & mask
+    ah: u64 = a >> 32
+    bl: u64 = b & mask
+    bh: u64 = b >> 32
+    ll: u64 = al * bl
+    lh: u64 = al * bh
+    hl: u64 = ah * bl
+    mid: u64 = (ll >> 32) + (lh & mask) + (hl & mask)
+    return ah * bh + (lh >> 32) + (hl >> 32) + (mid >> 32)
+
+print("start peak MB", peak_mb())
+k: u64 = u64(11400714819323198485)
+i: int = 0
+acc: u64 = u64(1)
+t: int = now_us()
+while i < 1000000:
+    p: u128 = u128(acc) * u128(k)
+    acc = p.wrapping_into(u64) ^ (p >> 64).wrapping_into(u64)
+    i += 1
+print("u128 1M us", now_us() - t, int(acc.cast_signed()), "peak MB", peak_mb())
+
+i = 0
+acc = u64(1)
+t = now_us()
+while i < 10000000:
+    acc = acc.wrapping_mul(k) ^ mulhi_limbs(acc, k)
+    i += 1
+print("limbs 10M us", now_us() - t, "peak MB", peak_mb())
+i = 0
+acc = u64(1)
+while i < 1000000:
+    acc = acc.wrapping_mul(k) ^ mulhi_limbs(acc, k)
+    i += 1
+print("limbs 1M result (must equal u128)", int(acc.cast_signed()))
+
+page: int = mem.map(4096, 3)
+code: list[u8] = [0x48, 0x89, 0xC8, 0x48, 0xF7, 0xE2, 0x48, 0x89, 0xD0, 0xC3]
+j: int = 0
+while j < len(code):
+    mem.write_u8(page + j, int(code[j]))
+    j += 1
+mem.protect(page, 4096, 5)
+i = 0
+acc = u64(1)
+t = now_us()
+while i < 10000000:
+    hi: int = call2(page, int(acc.cast_signed()), int(k.cast_signed()))
+    acc = acc.wrapping_mul(k) ^ i64(hi).cast_unsigned()
+    i += 1
+print("jit stub 10M us", now_us() - t, "peak MB", peak_mb())
+
+big: list[u8] = []
+big.resize(10000000)
+print("after list[u8] of 10M: peak MB", peak_mb(), len(big))

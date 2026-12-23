@@ -1,0 +1,290 @@
+"""x87 (opcodes D8..DF, FWAIT) and the state instructions of 0F AE.
+
+The guest FPU is a 108-byte FSAVE image in TuCpu; data instructions run on the host between
+FRSTOR and FNSAVE, control and environment instructions edit the image."""
+import mem
+
+from tigruniversal.tu_types import TuCpu, TU_OK, TU_FAULT_UNDEF, TU_FAULT_GP, TU_PROT_R
+from tigruniversal.tu_gmem import TuMem
+from tigruniversal.tu_decode import TuInsn
+from tigruniversal.tu_fp_base import x_rd, x_wr, x_fault, x_load_block, x_store_block
+from tigruniversal.tu_fp_stub import FP_SRC, FP_IMG, FP_BUF, x_scratch, x_stub, x_run
+from tigruniversal.tu_fp_stub import x_flags_in, x_flags_out, x_img_load, x_img_save, x_img_pending, x_img_normalize
+
+
+def x87_reg_ok(op: int, b: int) -> bool:
+    """Whitelist of register-form (ModRM >= C0) x87 instructions run on the host."""
+    if op == 0xD8:
+        return True
+    if op == 0xD9:
+        if b <= 0xCF or b == 0xD0 or b == 0xE0 or b == 0xE1 or b == 0xE4 or b == 0xE5:
+            return True
+        return (b >= 0xE8 and b <= 0xEE) or b >= 0xF0
+    if op == 0xDA:
+        return b <= 0xDF or b == 0xE9
+    if op == 0xDB:
+        return b <= 0xDF or (b >= 0xE8 and b <= 0xF7)
+    if op == 0xDC:
+        return b <= 0xCF or b >= 0xE0
+    if op == 0xDD:
+        return b <= 0xC7 or (b >= 0xD0 and b <= 0xEF)
+    if op == 0xDE:
+        return b <= 0xCF or b == 0xD9 or b >= 0xE0
+    return b >= 0xE8 and b <= 0xF7
+
+
+def x87_size(op: int, g: int) -> int:
+    """Operand bytes of a data instruction with a memory operand, negative for stores, 0 when
+    unsupported. FISTTP (SSE3) is unsupported."""
+    if op == 0xD8 or op == 0xDA:
+        return 4
+    if op == 0xDC:
+        return 8
+    if op == 0xDE:
+        return 2
+    if op == 0xD9:
+        if g == 0:
+            return 4
+        return -4 if g == 2 or g == 3 else 0
+    if op == 0xDB:
+        if g == 0:
+            return 4
+        if g == 2 or g == 3:
+            return -4
+        if g == 5:
+            return 10
+        return -10 if g == 7 else 0
+    if op == 0xDD:
+        if g == 0:
+            return 8
+        return -8 if g == 2 or g == 3 else 0
+    if g == 0:
+        return 2
+    if g == 2 or g == 3:
+        return -2
+    if g == 4:
+        return 10
+    if g == 5:
+        return 8
+    if g == 6:
+        return -10
+    return -8 if g == 7 else 0
+
+
+def x87_data(cpu: TuCpu, m: TuMem, d: TuInsn, modrm: int, size: int) -> int:
+    s: int = x_scratch()
+    x_img_load(cpu)
+    if x_img_pending():
+        d.why = "pending unmasked x87 exception"
+        return TU_FAULT_UNDEF
+    mem.write_u64(s + FP_SRC, 0)
+    mem.write_u64(s + FP_SRC + 8, 0)
+    if size > 0:
+        if not x_load_block(m, d.ea, size, s + FP_SRC):
+            return x_fault(cpu, m)
+    x_flags_in(cpu)
+    code: int = x_run(cpu, x_stub(True, False, 0, False, d.op, modrm, -1))
+    if code != TU_OK or x_img_pending():
+        d.why = "unmasked x87 exception"
+        return TU_FAULT_UNDEF
+    if size < 0:
+        if not x_store_block(m, d.ea, 0 - size, s + FP_SRC):
+            return x_fault(cpu, m)
+    x_flags_out(cpu)
+    x_img_save(cpu)
+    return TU_OK
+
+
+def x87_rotate(old: int, new: int) -> None:
+    """The FSAVE image holds registers in stack order, so a TOP change made by an edit of the
+    scratch image must move them: physical registers keep their contents."""
+    if old == new:
+        return
+    regs: int = x_scratch() + FP_IMG + 28
+    copy: int = x_scratch() + FP_BUF
+    mem.copy(copy, regs, 80)
+    i: int = 0
+    while i < 8:
+        mem.copy(regs + 10 * i, copy + 10 * ((new + i - old) & 7), 10)
+        i += 1
+
+
+def x87_init(cpu: TuCpu) -> None:
+    """FNINIT: control, status and tag words only; register contents survive."""
+    x_img_load(cpu)
+    s: int = x_scratch() + FP_IMG
+    x87_rotate((mem.read_u16(s + 4) >> 11) & 7, 0)
+    mem.write_u16(s, 895)
+    mem.write_u16(s + 4, 0)
+    mem.write_u16(s + 8, 65535)
+    mem.write_u64(s + 12, 0)
+    mem.write_u64(s + 20, mem.read_u64(s + 20) & -281474976710656)
+    x_img_save(cpu)
+
+
+def x87_control(cpu: TuCpu, m: TuMem, d: TuInsn, g: int) -> int:
+    """Memory forms of D9 /4../7 and DD /4, /6, /7."""
+    x_img_load(cpu)
+    s: int = x_scratch() + FP_IMG
+    if d.op == 0xD9 and g == 5:
+        v: int = x_rd(m, d.ea, 2, TU_PROT_R)
+        if m.faulted:
+            return x_fault(cpu, m)
+        mem.write_u16(s, v)
+        x_img_normalize(cpu)
+        return TU_OK
+    if (d.op == 0xD9 and g == 7) or (d.op == 0xDD and g == 7):
+        word: int = mem.read_u16(s if d.op == 0xD9 else s + 4)
+        if not x_wr(m, d.ea, 2, word):
+            return x_fault(cpu, m)
+        return TU_OK
+    if d.p66:
+        return TU_FAULT_UNDEF
+    size: int = 28 if d.op == 0xD9 else 108
+    if g == 4:
+        old: int = (mem.read_u16(s + 4) >> 11) & 7
+        if not x_load_block(m, d.ea, size, s):
+            return x_fault(cpu, m)
+        if d.op == 0xD9:
+            x87_rotate(old, (mem.read_u16(s + 4) >> 11) & 7)
+        x_img_normalize(cpu)
+        return TU_OK
+    if g != 6:
+        return TU_FAULT_UNDEF
+    if not x_store_block(m, d.ea, size, s):
+        return x_fault(cpu, m)
+    if d.op == 0xD9:
+        cpu.fpu[0] = cpu.fpu[0] | 63
+    else:
+        x87_init(cpu)
+    return TU_OK
+
+
+def tu_x87(cpu: TuCpu, m: TuMem, d: TuInsn) -> int:
+    g: int = d.reg & 7
+    if d.is_mem:
+        if (d.op == 0xD9 and g >= 4) or (d.op == 0xDD and (g == 4 or g == 6 or g == 7)):
+            return x87_control(cpu, m, d, g)
+        size: int = x87_size(d.op, g)
+        if size == 0:
+            return TU_FAULT_UNDEF
+        return x87_data(cpu, m, d, 0x41 | (g << 3), size)
+    b: int = 0xC0 | (g << 3) | (d.rm & 7)
+    if d.op == 0xDF and b == 0xE0:
+        x_img_load(cpu)
+        cpu.regs[0] = (cpu.regs[0] & -65536) | mem.read_u16(x_scratch() + FP_IMG + 4)
+        return TU_OK
+    if d.op == 0xDB and b == 0xE2:
+        # FNCLEX clears the exception flags, SF, ES and B.
+        cpu.fpu[0] = cpu.fpu[0] & ~(33023 << 32)
+        return TU_OK
+    if d.op == 0xDB and b == 0xE3:
+        x87_init(cpu)
+        return TU_OK
+    if not x87_reg_ok(d.op, b):
+        return TU_FAULT_UNDEF
+    return x87_data(cpu, m, d, b, 0)
+
+
+def tu_fwait(cpu: TuCpu, d: TuInsn) -> int:
+    x_img_load(cpu)
+    if x_img_pending():
+        d.why = "pending unmasked x87 exception"
+        return TU_FAULT_UNDEF
+    return TU_OK
+
+
+def x_fxsave(cpu: TuCpu, m: TuMem, addr: int) -> int:
+    x_img_load(cpu)
+    img: int = x_scratch() + FP_IMG
+    b: int = x_scratch() + FP_BUF
+    mem.fill(b, 0, 512)
+    mem.write_u16(b, mem.read_u16(img))
+    mem.write_u16(b + 2, mem.read_u16(img + 4))
+    tags: int = mem.read_u16(img + 8)
+    abridged: int = 0
+    i: int = 0
+    while i < 8:
+        if ((tags >> (2 * i)) & 3) != 3:
+            abridged = abridged | (1 << i)
+        i += 1
+    mem.write_u8(b + 4, abridged)
+    mem.write_u32(b + 24, cpu.mxcsr)
+    mem.write_u32(b + 28, 65535)
+    i = 0
+    while i < 8:
+        mem.copy(b + 32 + 16 * i, img + 28 + 10 * i, 10)
+        i += 1
+    i = 0
+    while i < 32:
+        mem.write_u64(b + 160 + 8 * i, cpu.xmm[i])
+        i += 1
+    if not x_store_block(m, addr, 416, b):
+        return x_fault(cpu, m)
+    return TU_OK
+
+
+def x_fxrstor(cpu: TuCpu, m: TuMem, addr: int) -> int:
+    img: int = x_scratch() + FP_IMG
+    b: int = x_scratch() + FP_BUF
+    if not x_load_block(m, addr, 416, b):
+        return x_fault(cpu, m)
+    mxcsr: int = mem.read_u32(b + 24)
+    if (mxcsr >> 16) != 0:
+        return TU_FAULT_GP
+    x_img_load(cpu)
+    mem.write_u16(img, mem.read_u16(b))
+    mem.write_u16(img + 4, mem.read_u16(b + 2))
+    abridged: int = mem.read_u8(b + 4)
+    tags: int = 0
+    i: int = 0
+    while i < 8:
+        if ((abridged >> i) & 1) == 0:
+            tags = tags | (3 << (2 * i))
+        i += 1
+    mem.write_u16(img + 8, tags)
+    i = 0
+    while i < 8:
+        mem.copy(img + 28 + 10 * i, b + 32 + 16 * i, 10)
+        i += 1
+    i = 0
+    while i < 32:
+        cpu.xmm[i] = mem.read_u64(b + 160 + 8 * i)
+        i += 1
+    cpu.mxcsr = mxcsr
+    x_img_normalize(cpu)
+    return TU_OK
+
+
+def tu_group_ae(cpu: TuCpu, m: TuMem, d: TuInsn) -> int:
+    """FXSAVE, FXRSTOR, LDMXCSR, STMXCSR, the fences and CLFLUSH."""
+    g: int = d.reg & 7
+    if d.rep != 0 or d.p66:
+        return TU_FAULT_UNDEF
+    if not d.is_mem:
+        # LFENCE, MFENCE, SFENCE: nothing to order with one guest thread.
+        return TU_OK if g >= 5 else TU_FAULT_UNDEF
+    if g == 0 or g == 1:
+        if (d.ea & 15) != 0:
+            return TU_FAULT_GP
+        if g == 0:
+            return x_fxsave(cpu, m, d.ea)
+        return x_fxrstor(cpu, m, d.ea)
+    if g == 2:
+        v: int = x_rd(m, d.ea, 4, TU_PROT_R)
+        if m.faulted:
+            return x_fault(cpu, m)
+        if (v >> 16) != 0:
+            return TU_FAULT_GP
+        cpu.mxcsr = v
+        return TU_OK
+    if g == 3:
+        if not x_wr(m, d.ea, 4, cpu.mxcsr):
+            return x_fault(cpu, m)
+        return TU_OK
+    if g == 7:
+        x_rd(m, d.ea, 1, TU_PROT_R)
+        if m.faulted:
+            return x_fault(cpu, m)
+        return TU_OK
+    return TU_FAULT_UNDEF

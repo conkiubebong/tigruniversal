@@ -1,0 +1,662 @@
+"""Linux x64 backend of the host layer (glibc), with the same functions as tu_host_windows.
+
+Import `tu_host`, not this module. The calls go through libc and not `mem.linux_syscall`, which
+corrupts live registers in DaoMai 0.2.36 (tigruniversal/docs/PORTING.md).
+"""
+import mem
+
+from tigruniversal.tu_host_api import TU_HOST_EIO, TU_HOST_EPIPE, TU_HOST_EBADF, TU_HOST_ESPIPE, TU_HOST_EINVAL, TU_HOST_ENOENT, TU_HOST_ETOOBIG, TU_STREAM_NONE, TU_STREAM_FILE, TU_STREAM_DEVICE, TU_STREAM_PIPE, TU_STREAM_TERMINAL, TuHostFile
+from tigruniversal.tu_host_api import TU_HOST_EACCES, TU_HOST_EEXIST, TU_HOST_ENOTDIR, TU_HOST_EISDIR, TU_HOST_ENOTEMPTY, TU_HOST_ENOSPC, TU_HOST_EBUSY, TU_HOST_EXDEV, TU_HOST_ENAMETOOLONG
+from tigruniversal.tu_host_api import TU_NODE_FILE, TU_NODE_DIR, TU_NODE_LINK, TU_NODE_OTHER, TU_HOST_O_READ, TU_HOST_O_WRITE, TU_HOST_O_CREATE, TU_HOST_O_EXCL, TU_HOST_O_TRUNC, TuHostStat, TuHostDirent, TuHostRoot
+
+@extern("C", dll="libc.so.6", name="read")
+def libc_read(fd: i32, buffer: int, count: int) -> int:
+    pass
+
+@extern("C", dll="libc.so.6", name="write")
+def libc_write(fd: i32, buffer: int, count: int) -> int:
+    pass
+
+@extern("C", dll="libc.so.6", name="open64")
+def libc_open(path: list[u8], flags: i32) -> i32:
+    pass
+
+@extern("C", dll="libc.so.6", name="close")
+def libc_close(fd: i32) -> i32:
+    pass
+
+@extern("C", dll="libc.so.6", name="lseek64")
+def libc_lseek(fd: i32, offset: int, whence: i32) -> int:
+    pass
+
+@extern("C", dll="libc.so.6", name="statx")
+def libc_statx(dirfd: i32, path: list[u8], flags: i32, mask: u32, out: int) -> i32:
+    pass
+
+@extern("C", dll="libc.so.6", name="isatty")
+def libc_isatty(fd: i32) -> i32:
+    pass
+
+@extern("C", dll="libc.so.6", name="ioctl")
+def libc_ioctl(fd: i32, request: int, arg: int) -> i32:
+    pass
+
+@extern("C", dll="libc.so.6", name="getrandom")
+def libc_getrandom(buffer: int, count: int, flags: u32) -> int:
+    pass
+
+@extern("C", dll="libc.so.6", name="clock_gettime")
+def libc_clock_gettime(clock: i32, out: int) -> i32:
+    pass
+
+@extern("C", dll="libc.so.6", name="nanosleep")
+def libc_nanosleep(request: int, remaining: int) -> i32:
+    pass
+
+@extern("C", dll="libc.so.6", name="getpid")
+def libc_getpid() -> i32:
+    pass
+
+@extern("C", dll="libc.so.6", name="signal")
+def libc_signal(number: i32, handler: int) -> int:
+    pass
+
+@extern("C", dll="libc.so.6", name="__errno_location")
+def libc_errno_location() -> int:
+    pass
+
+
+# A write to a closed pipe must return EPIPE (the runtime turns it into the guest's SIGPIPE), not
+# end this process: SIGPIPE (13) is set to SIG_IGN (1).
+tu_old_sigpipe: int = libc_signal(i32(13), 1)
+
+
+def tu_errno() -> int:
+    return mem.read_i32(libc_errno_location())
+
+
+def host_stream_kind(stream: int) -> int:
+    if stream < 0 or stream > 2:
+        return TU_STREAM_NONE
+    info: int = mem.alloc(256)
+    empty: list[u8] = "".encode_utf8z()
+    # AT_EMPTY_PATH, STATX_TYPE.
+    failed: bool = int(libc_statx(i32(stream), empty, i32(4096), u32(1), info)) != 0
+    kind: int = mem.read_u16(info + 28) & 61440
+    mem.free(info)
+    if failed:
+        return TU_STREAM_NONE
+    if kind == 32768:
+        return TU_STREAM_FILE
+    if kind == 4096 or kind == 49152:
+        return TU_STREAM_PIPE
+    if kind != 8192:
+        return TU_STREAM_NONE
+    if int(libc_isatty(i32(stream))) == 1:
+        return TU_STREAM_TERMINAL
+    return TU_STREAM_DEVICE
+
+
+def host_stream_read(stream: int, buffer: int, count: int) -> int:
+    """Bytes read into `buffer` (at most `count`), 0 at end of input."""
+    if host_stream_kind(stream) == TU_STREAM_NONE:
+        return 0
+    while True:
+        got: int = libc_read(i32(stream), buffer, min(count, 1073741824))
+        if got >= 0:
+            return got
+        error: int = tu_errno()
+        if error == 11:              # EAGAIN: the caller left the descriptor non-blocking
+            host_sleep_ms(1)
+        elif error != 4:             # EINTR
+            return TU_HOST_EIO
+
+
+def host_stream_write(stream: int, buffer: int, count: int) -> int:
+    """Bytes written, possibly fewer than `count`."""
+    if host_stream_kind(stream) == TU_STREAM_NONE:
+        return TU_HOST_EBADF
+    while True:
+        done: int = libc_write(i32(stream), buffer, min(count, 1073741824))
+        if done > 0 or (done == 0 and count == 0):
+            return done
+        if done == 0:
+            return TU_HOST_EIO
+        error: int = tu_errno()
+        if error == 32:              # EPIPE
+            return TU_HOST_EPIPE
+        if error == 9:               # EBADF: not open for writing
+            return TU_HOST_EBADF
+        if error == 11:
+            host_sleep_ms(1)
+        elif error != 4:
+            return TU_HOST_EIO
+
+
+def host_stream_seek(stream: int, offset: int, whence: int) -> int:
+    """`whence` 0 = start, 1 = current, 2 = end. Only files can seek."""
+    kind: int = host_stream_kind(stream)
+    if kind == TU_STREAM_NONE:
+        return TU_HOST_EBADF
+    if kind != TU_STREAM_FILE:
+        return TU_HOST_ESPIPE
+    if whence < 0 or whence > 2:
+        return TU_HOST_EINVAL
+    position: int = libc_lseek(i32(stream), offset, i32(whence))
+    if position < 0:
+        return TU_HOST_EINVAL
+    return position
+
+
+def host_terminal_size(stream: int, out: list[int]) -> int:
+    """Sets out[0] = rows, out[1] = columns (0 when unknown). TU_HOST_EINVAL if not a terminal."""
+    if host_stream_kind(stream) != TU_STREAM_TERMINAL:
+        return TU_HOST_EINVAL
+    info: int = mem.alloc(8)
+    out[0] = 0
+    out[1] = 0
+    if int(libc_ioctl(i32(stream), 21523, info)) == 0:      # TIOCGWINSZ
+        out[0] = mem.read_u16(info)
+        out[1] = mem.read_u16(info + 2)
+    mem.free(info)
+    return 0
+
+
+def host_random(buffer: int, count: int) -> int:
+    done: int = 0
+    while done < count:
+        got: int = libc_getrandom(buffer + done, min(count - done, 1048576), u32(0))
+        if got > 0:
+            done += got
+        elif got == 0 or tu_errno() != 4:
+            return TU_HOST_EIO
+    return count
+
+
+def tu_clock_ns(clock: int) -> int:
+    field: int = mem.alloc(16)
+    libc_clock_gettime(i32(clock), field)
+    total: int = mem.read_i64(field) * 1000000000 + mem.read_i64(field + 8)
+    mem.free(field)
+    return total
+
+
+def host_realtime_ns() -> int:
+    """Nanoseconds since 1970-01-01 UTC."""
+    return tu_clock_ns(0)
+
+
+def host_monotonic_ns() -> int:
+    return tu_clock_ns(1)
+
+
+def host_cpu_ns() -> int:
+    """Processor time used by this process."""
+    return tu_clock_ns(2)
+
+
+def host_sleep_ms(milliseconds: int) -> None:
+    left: int = max(0, min(milliseconds, 3600000))
+    field: int = mem.alloc(16)
+    mem.write_u64(field, left // 1000)
+    mem.write_u64(field + 8, left % 1000 * 1000000)
+    # On EINTR the remaining time is written back into the request.
+    while int(libc_nanosleep(field, field)) != 0 and tu_errno() == 4:
+        pass
+    mem.free(field)
+
+
+def host_process_id() -> int:
+    return int(libc_getpid())
+
+
+def host_read_file(path: str, limit: int) -> TuHostFile:
+    """Read a regular file of at most `limit` bytes."""
+    out: TuHostFile = TuHostFile()
+    name: list[u8] = path.encode_utf8z()
+    # A NUL in the text would name a different file. O_NONBLOCK (a FIFO must not hang), O_CLOEXEC.
+    fd: int = -1
+    if "\0" not in path:
+        fd = int(libc_open(name, i32(2048 | 524288)))
+    if fd < 0:
+        out.status = TU_HOST_ENOENT
+        return out
+    info: int = mem.alloc(256)
+    empty: list[u8] = "".encode_utf8z()
+    # STATX_TYPE | STATX_SIZE.
+    ok: bool = int(libc_statx(i32(fd), empty, i32(4096), u32(513), info)) == 0
+    kind: int = mem.read_u16(info + 28) & 61440
+    size: int = mem.read_i64(info + 40)
+    mem.free(info)
+    if not ok or kind != 32768 or size < 0 or size > limit:
+        libc_close(i32(fd))
+        out.status = TU_HOST_ETOOBIG
+        if ok and kind == 16384:
+            out.status = TU_HOST_ENOENT
+        return out
+    out.data = mem.alloc(size + 1)
+    while out.size < size:
+        got: int = libc_read(i32(fd), out.data + out.size, min(size - out.size, 1048576))
+        if got > 0:
+            out.size += got
+        elif got == 0 or tu_errno() != 4:
+            out.status = TU_HOST_EIO
+            mem.free(out.data)
+            out.data = 0
+            break
+    libc_close(i32(fd))
+    return out
+
+
+# --------------------------------------------------------------- file system ---
+# A path is walked one name at a time with openat and O_NOFOLLOW, so no symbolic link below the
+# root is ever followed and names match case-sensitively. A token is a file descriptor.
+
+@extern("C", dll="libc.so.6", name="openat64")
+def libc_openat(dirfd: i32, name: list[u8], flags: i32, mode: u32) -> i32:
+    pass
+
+# Not realpath: an unversioned import binds its oldest version, which refuses a NULL buffer.
+@extern("C", dll="libc.so.6", name="canonicalize_file_name")
+def libc_canonical(path: list[u8]) -> int:
+    pass
+
+@extern("C", dll="libc.so.6", name="free")
+def libc_free(block: int) -> None:
+    pass
+
+@extern("C", dll="libc.so.6", name="pread64")
+def libc_pread(fd: i32, buffer: int, count: int, offset: int) -> int:
+    pass
+
+@extern("C", dll="libc.so.6", name="pwrite64")
+def libc_pwrite(fd: i32, buffer: int, count: int, offset: int) -> int:
+    pass
+
+@extern("C", dll="libc.so.6", name="ftruncate64")
+def libc_ftruncate(fd: i32, size: int) -> i32:
+    pass
+
+@extern("C", dll="libc.so.6", name="fsync")
+def libc_fsync(fd: i32) -> i32:
+    pass
+
+@extern("C", dll="libc.so.6", name="fdopendir")
+def libc_fdopendir(fd: i32) -> int:
+    pass
+
+@extern("C", dll="libc.so.6", name="readdir64")
+def libc_readdir(directory: int) -> int:
+    pass
+
+@extern("C", dll="libc.so.6", name="closedir")
+def libc_closedir(directory: int) -> i32:
+    pass
+
+@extern("C", dll="libc.so.6", name="mkdirat")
+def libc_mkdirat(dirfd: i32, name: list[u8], mode: u32) -> i32:
+    pass
+
+@extern("C", dll="libc.so.6", name="unlinkat")
+def libc_unlinkat(dirfd: i32, name: list[u8], flags: i32) -> i32:
+    pass
+
+@extern("C", dll="libc.so.6", name="renameat")
+def libc_renameat(from_fd: i32, from_name: list[u8], to_fd: i32, to_name: list[u8]) -> i32:
+    pass
+
+@extern("C", dll="libc.so.6", name="renameat2")
+def libc_renameat2(from_fd: i32, from_name: list[u8], to_fd: i32, to_name: list[u8], flags: u32) -> i32:
+    pass
+
+
+def host_error() -> int:
+    """The TU_HOST_E* code of the last failed libc call."""
+    code: int = tu_errno()
+    if code == 2:
+        return TU_HOST_ENOENT
+    if code == 1 or code == 13 or code == 30 or code == 40:
+        return TU_HOST_EACCES
+    if code == 9:
+        return TU_HOST_EBADF
+    if code == 16 or code == 26:
+        return TU_HOST_EBUSY
+    if code == 17:
+        return TU_HOST_EEXIST
+    if code == 18:
+        return TU_HOST_EXDEV
+    if code == 20:
+        return TU_HOST_ENOTDIR
+    if code == 21:
+        return TU_HOST_EISDIR
+    if code == 22:
+        return TU_HOST_EINVAL
+    if code == 28 or code == 122:
+        return TU_HOST_ENOSPC
+    if code == 36:
+        return TU_HOST_ENAMETOOLONG
+    if code == 39:
+        return TU_HOST_ENOTEMPTY
+    return TU_HOST_EIO
+
+
+def host_openat(dirfd: int, name: str, flags: int) -> int:
+    """openat of one name without following it, or a TU_HOST_E* code."""
+    if "\0" in name or "/" in name or name == "..":
+        return TU_HOST_EINVAL
+    raw: list[u8] = name.encode_utf8z()
+    # O_NOFOLLOW | O_CLOEXEC; new files get 0666 less the umask.
+    fd: int = int(libc_openat(i32(dirfd), raw, i32(flags | 131072 | 524288), u32(438)))
+    if fd < 0:
+        return host_error()
+    return fd
+
+
+def host_stat_at(dirfd: int, name: str, out: TuHostStat) -> int:
+    """Status of `name` in `dirfd` (of `dirfd` itself for ""), never following a link."""
+    info: int = mem.alloc(256)
+    raw: list[u8] = name.encode_utf8z()
+    # AT_SYMLINK_NOFOLLOW | AT_EMPTY_PATH, STATX_BASIC_STATS.
+    if int(libc_statx(i32(dirfd), raw, i32(256 | 4096), u32(2047), info)) != 0:
+        status: int = host_error()
+        mem.free(info)
+        return status
+    kind: int = mem.read_u16(info + 28) & 61440
+    out.kind = TU_NODE_OTHER
+    if kind == 32768:
+        out.kind = TU_NODE_FILE
+    elif kind == 16384:
+        out.kind = TU_NODE_DIR
+    elif kind == 40960:
+        out.kind = TU_NODE_LINK
+    out.nlink = mem.read_u32(info + 16)
+    out.ino = mem.read_u64(info + 32) & 9223372036854775807
+    out.size = mem.read_i64(info + 40)
+    out.atime = host_time_ns(info + 64)
+    out.ctime = host_time_ns(info + 96)
+    out.mtime = host_time_ns(info + 112)
+    out.dev = (mem.read_u32(info + 136) << 32) | mem.read_u32(info + 140)
+    mem.free(info)
+    return 0
+
+
+def host_time_ns(field: int) -> int:
+    seconds: int = mem.read_i64(field)
+    if seconds < 0 or seconds > 9000000000:
+        return 0
+    return seconds * 1000000000 + mem.read_u32(field + 8)
+
+
+def host_walk(root: str, parts: list[str], count: int) -> int:
+    """A descriptor (O_PATH) of the directory `count` names below `root`, or a TU_HOST_E* code."""
+    name: list[u8] = root.encode_utf8z()
+    # O_PATH | O_DIRECTORY | O_CLOEXEC.
+    fd: int = int(libc_open(name, i32(2097152 | 65536 | 524288)))
+    if fd < 0:
+        return host_error()
+    i: int = 0
+    while i < count:
+        below: int = host_openat(fd, parts[i], 2097152)
+        libc_close(i32(fd))
+        if below < 0:
+            return below
+        fd = below
+        info: TuHostStat = TuHostStat()
+        status: int = host_stat_at(fd, "", info)
+        if status == 0 and info.kind == TU_NODE_LINK:
+            status = TU_HOST_EACCES
+        elif status == 0 and info.kind != TU_NODE_DIR:
+            status = TU_HOST_ENOTDIR
+        if status < 0:
+            libc_close(i32(fd))
+            return status
+        i += 1
+    return fd
+
+
+def host_fs_fstat(h: int, out: TuHostStat) -> int:
+    return host_stat_at(h, "", out)
+
+
+def host_fs_root(path: str) -> TuHostRoot:
+    """Canonical name of an existing directory chosen by the user (links in it are followed here)."""
+    out: TuHostRoot = TuHostRoot()
+    name: list[u8] = path.encode_utf8z()
+    block: int = 0
+    if "\0" not in path:
+        block = libc_canonical(name)
+    if block == 0:
+        out.status = TU_HOST_ENOENT
+        return out
+    final: str = host_text(block)
+    libc_free(block)
+    fd: int = host_walk(final, out_no_parts(), 0)
+    if fd < 0:
+        out.status = fd
+        return out
+    libc_close(i32(fd))
+    out.path = final
+    return out
+
+
+def out_no_parts() -> list[str]:
+    out: list[str] = []
+    return out
+
+
+def host_text(at: int) -> str:
+    """The NUL-terminated UTF-8 text at `at`."""
+    raw: list[u8] = []
+    i: int = 0
+    while mem.read_u8(at + i) != 0:
+        raw.append(u8(mem.read_u8(at + i)))
+        i += 1
+    return raw.decode_utf8()
+
+
+def host_fs_stat(root: str, parts: list[str], out: TuHostStat) -> int:
+    count: int = len(parts)
+    fd: int = host_walk(root, parts, max(0, count - 1))
+    if fd < 0:
+        return fd
+    name: str = ""
+    if count > 0:
+        name = parts[count - 1]
+    status: int = host_stat_at(fd, name, out)
+    libc_close(i32(fd))
+    return status
+
+
+def host_fs_open(root: str, parts: list[str], flags: int) -> int:
+    """An opaque token for a regular file, or a TU_HOST_E* code."""
+    count: int = len(parts)
+    if count == 0:
+        return TU_HOST_EISDIR
+    dirfd: int = host_walk(root, parts, count - 1)
+    if dirfd < 0:
+        return dirfd
+    # O_NONBLOCK: a FIFO must not hang the open.
+    how: int = 2048
+    if (flags & (TU_HOST_O_WRITE | TU_HOST_O_TRUNC)) != 0:
+        how = how | 1
+        if (flags & TU_HOST_O_READ) != 0:
+            how = 2048 | 2
+    if (flags & TU_HOST_O_CREATE) != 0:
+        how = how | 64
+    if (flags & TU_HOST_O_EXCL) != 0:
+        how = how | 128
+    fd: int = host_openat(dirfd, parts[count - 1], how)
+    libc_close(i32(dirfd))
+    if fd < 0:
+        return fd
+    info: TuHostStat = TuHostStat()
+    status: int = host_stat_at(fd, "", info)
+    if status == 0 and info.kind == TU_NODE_DIR:
+        status = TU_HOST_EISDIR
+    elif status == 0 and info.kind != TU_NODE_FILE:
+        status = TU_HOST_EACCES
+    # Only after the checks.
+    if status == 0 and (flags & TU_HOST_O_TRUNC) != 0:
+        status = host_fs_truncate(fd, 0)
+    if status < 0:
+        libc_close(i32(fd))
+        return status
+    return fd
+
+
+def host_fs_close(h: int) -> None:
+    libc_close(i32(h))
+
+
+def host_fs_pread(h: int, buffer: int, count: int, offset: int) -> int:
+    """Bytes read at `offset`, 0 at or past the end."""
+    got: int = libc_pread(i32(h), buffer, min(count, 1073741824), offset)
+    if got < 0:
+        return host_error()
+    return got
+
+
+def host_fs_pwrite(h: int, buffer: int, count: int, offset: int) -> int:
+    done: int = libc_pwrite(i32(h), buffer, min(count, 1073741824), offset)
+    if done < 0:
+        return host_error()
+    return done
+
+
+def host_fs_truncate(h: int, size: int) -> int:
+    if int(libc_ftruncate(i32(h), size)) != 0:
+        return host_error()
+    return 0
+
+
+def host_fs_sync(h: int) -> int:
+    libc_fsync(i32(h))
+    return 0
+
+
+def host_fs_list(root: str, parts: list[str], out: list[TuHostDirent]) -> int:
+    """Append the entries of a directory, without "." and ".."."""
+    path_fd: int = host_walk(root, parts, len(parts))
+    if path_fd < 0:
+        return path_fd
+    # O_DIRECTORY: an O_PATH descriptor cannot be read.
+    fd: int = host_openat(path_fd, ".", 65536)
+    libc_close(i32(path_fd))
+    if fd < 0:
+        return fd
+    directory: int = libc_fdopendir(i32(fd))
+    if directory == 0:
+        failed: int = host_error()
+        libc_close(i32(fd))
+        return failed
+    status: int = 0
+    while True:
+        mem.write_i32(libc_errno_location(), 0)
+        entry: int = libc_readdir(directory)
+        if entry == 0:
+            if tu_errno() != 0:
+                status = host_error()
+            break
+        # struct dirent64: d_ino 0, d_type 18, d_name 19.
+        name: str = host_text(entry + 19)
+        if name == "." or name == "..":
+            continue
+        d_type: int = mem.read_u8(entry + 18)
+        kind: int = TU_NODE_OTHER
+        if d_type == 8:
+            kind = TU_NODE_FILE
+        elif d_type == 4:
+            kind = TU_NODE_DIR
+        elif d_type == 10:
+            kind = TU_NODE_LINK
+        elif d_type == 0:
+            info: TuHostStat = TuHostStat()
+            if host_stat_at(fd, name, info) == 0:
+                kind = info.kind
+        out.append(TuHostDirent(name, kind, mem.read_u64(entry) & 9223372036854775807))
+    libc_closedir(directory)
+    return status
+
+
+def host_fs_mkdir(root: str, parts: list[str]) -> int:
+    count: int = len(parts)
+    if count == 0:
+        return TU_HOST_EEXIST
+    fd: int = host_walk(root, parts, count - 1)
+    if fd < 0:
+        return fd
+    name: list[u8] = parts[count - 1].encode_utf8z()
+    status: int = 0
+    if int(libc_mkdirat(i32(fd), name, u32(511))) != 0:
+        status = host_error()
+    libc_close(i32(fd))
+    return status
+
+
+def host_fs_remove(root: str, parts: list[str], directory: bool) -> int:
+    """unlink, or rmdir when `directory`. The root itself cannot be removed."""
+    count: int = len(parts)
+    if count == 0:
+        return TU_HOST_EBUSY
+    fd: int = host_walk(root, parts, count - 1)
+    if fd < 0:
+        return fd
+    info: TuHostStat = TuHostStat()
+    status: int = host_stat_at(fd, parts[count - 1], info)
+    if status == 0:
+        if info.kind == TU_NODE_LINK:
+            status = TU_HOST_EACCES
+        elif directory and info.kind != TU_NODE_DIR:
+            status = TU_HOST_ENOTDIR
+        elif not directory and info.kind == TU_NODE_DIR:
+            status = TU_HOST_EISDIR
+    if status == 0:
+        name: list[u8] = parts[count - 1].encode_utf8z()
+        flags: int = 0
+        if directory:
+            flags = 512              # AT_REMOVEDIR
+        if int(libc_unlinkat(i32(fd), name, i32(flags))) != 0:
+            status = host_error()
+    libc_close(i32(fd))
+    return status
+
+
+def host_rename_at(from_fd: int, from_name: str, to_fd: int, to_name: str, replace: bool) -> int:
+    old: list[u8] = from_name.encode_utf8z()
+    new: list[u8] = to_name.encode_utf8z()
+    if not replace:
+        if int(libc_renameat2(i32(from_fd), old, i32(to_fd), new, u32(1))) == 0:      # NOREPLACE
+            return 0
+        # A file system without the flag says EINVAL: check for the target, then rename.
+        if tu_errno() != 22:
+            return host_error()
+        info: TuHostStat = TuHostStat()
+        if host_stat_at(to_fd, to_name, info) == 0:
+            return TU_HOST_EEXIST
+    if int(libc_renameat(i32(from_fd), old, i32(to_fd), new)) != 0:
+        return host_error()
+    return 0
+
+
+def host_fs_rename(root: str, parts: list[str], to_root: str, to_parts: list[str], replace: bool) -> int:
+    """Rename within one host file system; `replace` permits overwriting a file."""
+    count: int = len(parts)
+    to_count: int = len(to_parts)
+    if count == 0 or to_count == 0:
+        return TU_HOST_EBUSY
+    from_fd: int = host_walk(root, parts, count - 1)
+    if from_fd < 0:
+        return from_fd
+    info: TuHostStat = TuHostStat()
+    status: int = host_stat_at(from_fd, parts[count - 1], info)
+    if status == 0 and info.kind == TU_NODE_LINK:
+        status = TU_HOST_EACCES
+    if status == 0:
+        to_fd: int = host_walk(to_root, to_parts, to_count - 1)
+        if to_fd < 0:
+            status = to_fd
+        else:
+            status = host_rename_at(from_fd, parts[count - 1], to_fd, to_parts[to_count - 1], replace)
+            libc_close(i32(to_fd))
+    libc_close(i32(from_fd))
+    return status

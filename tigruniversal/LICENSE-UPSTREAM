@@ -1,0 +1,8 @@
+The code in this module was written in Tigr for this project. The projects below were downloaded and
+available as design references while it was written (commits in planning/REFERENCES.md); none of their
+source files are distributed here.
+
+blink (ISC), box64 (MIT), FEX (MIT), litebox (MIT), cosmopolitan (ISC), gVisor (Apache-2.0),
+fadec (BSD-3-Clause), Zydis and Zycore (MIT), iced (MIT), asmjit (Zlib), libffi (MIT), musl (MIT).
+
+musl is also used unmodified, from Debian packages, to build test programs; it is not distributed.

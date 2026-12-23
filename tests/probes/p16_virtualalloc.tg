@@ -1,0 +1,30 @@
+import mem
+
+@extern("C", dll="kernel32.dll")
+def VirtualAlloc(address: int, size: int, kind: u32, protect: u32) -> int:
+    pass
+
+@extern("C", dll="kernel32.dll")
+def VirtualProtect(address: int, size: int, protect: u32, old: list[u32]) -> i32:
+    pass
+
+@extern("C", dll="kernel32.dll")
+def VirtualFree(address: int, size: int, kind: u32) -> i32:
+    pass
+
+@extern("C", dll="kernel32.dll")
+def GetLastError() -> u32:
+    pass
+
+# reserve 4 GiB of address space (MEM_RESERVE, PAGE_NOACCESS), commit one page inside it
+base: int = VirtualAlloc(0, 4294967296, u32(8192), u32(1))
+print("reserve 4GiB", base != 0)
+page: int = VirtualAlloc(base + 1048576, 4096, u32(4096), u32(4))
+print("commit inside", page == base + 1048576)
+mem.write_u64(page, 99)
+old: list[u32] = [u32(0)]
+ok: i32 = VirtualProtect(page, 4096, u32(32), old)
+print("protect RX", int(ok), "old", int(old[0]), "value", mem.read_u64(page))
+fixed: int = VirtualAlloc(4194304, 65536, u32(12288), u32(4))
+print("fixed 0x400000", fixed, "error", int(GetLastError()))
+print("free", int(VirtualFree(base, 0, u32(32768))))

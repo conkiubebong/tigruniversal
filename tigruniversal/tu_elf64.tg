@@ -1,0 +1,196 @@
+"""Bounded ELF64 parser for x86-64 executables.
+
+The image is a host memory block (`mem.alloc`) of `size` bytes. Malformed input sets `TuElf.error`;
+every offset is checked against `size` before it is read, so nothing traps.
+"""
+import mem
+
+from tigruniversal.tu_types import TU_PROT_R, TU_PROT_W, TU_PROT_X
+from tigruniversal.tu_gmem import TU_ADDR_MIN, TU_ADDR_MAX, TU_MEM_LIMIT, TU_PAGE
+
+TU_ET_EXEC: int = 2
+TU_ET_DYN: int = 3
+TU_PHENT: int = 56
+TU_MAX_PHNUM: int = 512
+
+
+class TuSegment:
+    vaddr: int
+    memsz: int
+    filesz: int
+    offset: int
+    prot: int
+
+    def __init__(self, vaddr: int, memsz: int, filesz: int, offset: int, prot: int) -> None:
+        self.vaddr = vaddr
+        self.memsz = memsz
+        self.filesz = filesz
+        self.offset = offset
+        self.prot = prot
+
+
+class TuElf:
+    """Parse result. Only meaningful when `error` is empty."""
+
+    error: str
+    etype: int
+    entry: int
+    phoff: int
+    phnum: int
+    interp: str
+    stack_prot: int
+    segments: list[TuSegment]
+
+    def __init__(self) -> None:
+        self.error = ""
+        self.etype = 0
+        self.entry = 0
+        self.phoff = 0
+        self.phnum = 0
+        self.interp = ""
+        self.stack_prot = TU_PROT_R | TU_PROT_W
+        self.segments = []
+
+
+def tu_prot_of(flags: int) -> int:
+    """ELF p_flags (X=1, W=2, R=4) to page permissions; on x86 W or X implies R."""
+    prot: int = 0
+    if (flags & 4) != 0:
+        prot = prot | TU_PROT_R
+    if (flags & 2) != 0:
+        prot = prot | TU_PROT_W | TU_PROT_R
+    if (flags & 1) != 0:
+        prot = prot | TU_PROT_X | TU_PROT_R
+    return prot
+
+
+def tu_file_range_ok(off: int, length: int, size: int) -> bool:
+    return off >= 0 and length >= 0 and off <= size and length <= size - off
+
+
+def tu_elf_read_interp(out: TuElf, data: int, size: int, off: int, length: int) -> None:
+    if out.interp != "":
+        out.error = "more than one PT_INTERP"
+        return
+    if length < 2 or length > TU_PAGE or not tu_file_range_ok(off, length, size):
+        out.error = "bad PT_INTERP size or offset"
+        return
+    if mem.read_u8(data + off + length - 1) != 0:
+        out.error = "PT_INTERP is not NUL terminated"
+        return
+    raw: list[u8] = []
+    i: int = 0
+    while i < length - 1:
+        b: int = mem.read_u8(data + off + i)
+        if b < 32 or b > 126:
+            out.error = "PT_INTERP path is not printable ASCII"
+            return
+        raw.append(u8(b))
+        i += 1
+    if len(raw) == 0:
+        out.error = "empty PT_INTERP"
+        return
+    out.interp = raw.decode_utf8()
+
+
+def tu_elf_add_load(out: TuElf, size: int, seg: TuSegment, align: int) -> None:
+    if not tu_file_range_ok(seg.offset, seg.filesz, size):
+        out.error = "PT_LOAD file range is outside the file"
+        return
+    if seg.memsz < 0 or seg.filesz > seg.memsz:
+        out.error = "PT_LOAD filesz exceeds memsz"
+        return
+    if seg.memsz > TU_MEM_LIMIT:
+        out.error = "PT_LOAD is larger than the memory quota"
+        return
+    if seg.vaddr < 0 or seg.vaddr > TU_ADDR_MAX - TU_PAGE - seg.memsz:
+        out.error = "PT_LOAD address is out of range"
+        return
+    if out.etype == TU_ET_EXEC and seg.vaddr < TU_ADDR_MIN:
+        out.error = "PT_LOAD address is below the lowest mappable address"
+        return
+    if align < 0 or (align > 1 and (align & (align - 1)) != 0):
+        out.error = "PT_LOAD alignment is not a power of two"
+        return
+    if seg.vaddr % TU_PAGE != seg.offset % TU_PAGE:
+        out.error = "PT_LOAD address and offset are not congruent modulo the page size"
+        return
+    if seg.memsz == 0:
+        return
+    n: int = len(out.segments)
+    if n > 0:
+        prev: TuSegment = out.segments[n - 1]
+        if seg.vaddr < prev.vaddr + prev.memsz:
+            out.error = "PT_LOAD segments overlap or are not sorted"
+            return
+    out.segments.append(seg)
+
+
+def tu_elf_parse(data: int, size: int) -> TuElf:
+    out: TuElf = TuElf()
+    if size < 64:
+        out.error = "file is shorter than an ELF64 header"
+        return out
+    if mem.read_u32(data) != 1179403647:
+        out.error = "not an ELF file"
+        return out
+    if mem.read_u8(data + 4) != 2:
+        out.error = "not ELF64"
+        return out
+    if mem.read_u8(data + 5) != 1:
+        out.error = "not little-endian"
+        return out
+    osabi: int = mem.read_u8(data + 7)
+    if mem.read_u8(data + 6) != 1 or mem.read_u32(data + 20) != 1:
+        out.error = "unknown ELF version"
+        return out
+    if osabi != 0 and osabi != 3:
+        out.error = "OS ABI is not System V or Linux"
+        return out
+    out.etype = mem.read_u16(data + 16)
+    if out.etype != TU_ET_EXEC and out.etype != TU_ET_DYN:
+        out.error = "not an executable (e_type is neither EXEC nor DYN)"
+        return out
+    if mem.read_u16(data + 18) != 62:
+        out.error = "machine is not x86-64"
+        return out
+    out.entry = mem.read_i64(data + 24)
+    if out.entry < 0 or out.entry >= TU_ADDR_MAX:
+        out.error = "entry point is out of range"
+        return out
+    out.phoff = mem.read_i64(data + 32)
+    out.phnum = mem.read_u16(data + 56)
+    if mem.read_u16(data + 54) != TU_PHENT:
+        out.error = "bad program header entry size"
+        return out
+    if out.phnum < 1 or out.phnum > TU_MAX_PHNUM:
+        out.error = "bad program header count"
+        return out
+    if not tu_file_range_ok(out.phoff, out.phnum * TU_PHENT, size):
+        out.error = "program headers are outside the file"
+        return out
+    total: int = 0
+    i: int = 0
+    while i < out.phnum:
+        p: int = data + out.phoff + i * TU_PHENT
+        kind: int = mem.read_u32(p)
+        flags: int = mem.read_u32(p + 4)
+        if kind == 1:
+            seg: TuSegment = TuSegment(mem.read_i64(p + 16), mem.read_i64(p + 40), mem.read_i64(p + 32), mem.read_i64(p + 8), tu_prot_of(flags))
+            memsz: int = seg.memsz
+            tu_elf_add_load(out, size, seg, mem.read_i64(p + 48))
+            if out.error == "":
+                total += memsz
+                if total > TU_MEM_LIMIT:
+                    out.error = "PT_LOAD segments exceed the memory quota"
+        elif kind == 3:
+            tu_elf_read_interp(out, data, size, mem.read_i64(p + 8), mem.read_i64(p + 32))
+        elif kind == 1685382481:
+            if (flags & 1) != 0:
+                out.stack_prot = TU_PROT_R | TU_PROT_W | TU_PROT_X
+        if out.error != "":
+            return out
+        i += 1
+    if len(out.segments) == 0:
+        out.error = "no loadable segment"
+    return out

@@ -1,0 +1,109 @@
+"""Hand assembled guests for the resource quota findings of tigruniversal/docs/FUZZ.md.
+
+fuzz_quota <output-dir>    writes mmap_big.elf, mprotect_copy.elf, rep_stos.elf, carve_loop.elf
+"""
+import fs
+import sys
+
+
+def le(out: list[int], v: int, n: int) -> None:
+    i: int = 0
+    while i < n:
+        out.append((v >> (8 * i)) & 255)
+        i += 1
+
+
+def emit(out: list[int], data: list[int]) -> None:
+    for b in data:
+        out.append(b)
+
+
+def elf(body: list[int]) -> list[int]:
+    out: list[int] = [127, 69, 76, 70, 2, 1, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0]
+    le(out, 2, 2)
+    le(out, 62, 2)
+    le(out, 1, 4)
+    le(out, 4194304 + 120, 8)
+    le(out, 64, 8)
+    le(out, 0, 8)
+    le(out, 0, 4)
+    le(out, 64, 2)
+    le(out, 56, 2)
+    le(out, 1, 2)
+    le(out, 0, 6)
+    le(out, 1, 4)
+    le(out, 5, 4)
+    le(out, 0, 8)
+    le(out, 4194304, 8)
+    le(out, 4194304, 8)
+    le(out, 120 + len(body), 8)
+    le(out, 120 + len(body), 8)
+    le(out, 4096, 8)
+    emit(out, body)
+    return out
+
+
+def mmap(size: int) -> list[int]:
+    """rax = mmap(0, size, RW, PRIVATE|ANON, -1, 0); exit(12) when it fails; rbx = rax."""
+    b: list[int] = [0xB8, 9, 0, 0, 0, 0x31, 0xFF, 0xBE]
+    le(b, size, 4)
+    emit(b, [0xBA, 3, 0, 0, 0, 0x41, 0xBA, 0x22, 0, 0, 0, 0x49, 0xC7, 0xC0, 0xFF, 0xFF, 0xFF, 0xFF, 0x45, 0x31, 0xC9, 0x0F, 0x05])
+    emit(b, [0x48, 0x85, 0xC0, 0x79, 12, 0xB8, 60, 0, 0, 0, 0xBF, 12, 0, 0, 0, 0x0F, 0x05, 0x48, 0x89, 0xC3])
+    return b
+
+
+def leave(b: list[int]) -> None:
+    emit(b, [0xB8, 60, 0, 0, 0, 0x31, 0xFF, 0x0F, 0x05])
+
+
+def main() -> None:
+    out: str = sys.argv[1]
+    # fd = open("/", 0); lseek(fd, 1 << 62, SEEK_SET); lseek(fd, 1 << 62, SEEK_CUR); exit(0)
+    seek: list[int] = [0xB8, 2, 0, 0, 0, 0x48, 0x8D, 0x3D, 0, 0, 0, 0, 0x31, 0xF6, 0x0F, 0x05, 0x89, 0xC7, 0x48, 0xBE]
+    le(seek, 4611686018427387904, 8)
+    emit(seek, [0x31, 0xD2, 0xB8, 8, 0, 0, 0, 0x0F, 0x05, 0xBA, 1, 0, 0, 0, 0xB8, 8, 0, 0, 0, 0x0F, 0x05])
+    leave(seek)
+    seek[8] = len(seek) - 12
+    emit(seek, [47, 0])
+    fs.write_bytes(out + "\\lseek_overflow.elf", elf(seek))
+
+    # for (;;) madvise(page, 4096, MADV_DONTNEED)
+    advise: list[int] = mmap(4096)
+    emit(advise, [0xB8, 28, 0, 0, 0, 0x48, 0x89, 0xDF, 0xBE, 0, 16, 0, 0, 0xBA, 4, 0, 0, 0, 0x0F, 0x05, 0xEB, 0xEA])
+    fs.write_bytes(out + "\\madvise_loop.elf", elf(advise))
+
+    big: list[int] = mmap(520093696)
+    leave(big)
+    fs.write_bytes(out + "\\mmap_big.elf", elf(big))
+
+    # mmap 300 MiB, then mprotect one page in the middle: carve() copies the rest.
+    copy: list[int] = mmap(314572800)
+    emit(copy, [0xB8, 10, 0, 0, 0, 0x48, 0x8D, 0xBB])
+    le(copy, 16777216, 4)
+    emit(copy, [0xBE, 0, 16, 0, 0, 0xBA, 1, 0, 0, 0, 0x0F, 0x05])
+    leave(copy)
+    fs.write_bytes(out + "\\mprotect_copy.elf", elf(copy))
+
+    # for (;;) rep stosb over 256 MiB: one "instruction" of the --max-insns budget each.
+    rep: list[int] = mmap(268435456)
+    emit(rep, [0x48, 0x89, 0xDF, 0xB9])
+    le(rep, 268435456, 4)
+    emit(rep, [0x31, 0xC0, 0xF3, 0xAA, 0xEB, 0xF2])
+    fs.write_bytes(out + "\\rep_stos.elf", elf(rep))
+
+    # The same with rep lodsb, which has no bulk path.
+    lods: list[int] = mmap(268435456)
+    emit(lods, [0x48, 0x89, 0xDE, 0xB9])
+    le(lods, 268435456, 4)
+    emit(lods, [0xF3, 0xAC, 0xEB, 0xF4])
+    fs.write_bytes(out + "\\rep_lods.elf", elf(lods))
+
+    # mprotect every second page from the top of a 256 MiB mapping.
+    carve: list[int] = mmap(268435456)
+    emit(carve, [0x4C, 0x8D, 0xAB])
+    le(carve, 268435456 - 4096, 4)
+    emit(carve, [0xB8, 10, 0, 0, 0, 0x4C, 0x89, 0xEF, 0xBE, 0, 16, 0, 0, 0xBA, 1, 0, 0, 0, 0x0F, 0x05, 0x49, 0x81, 0xED, 0, 32, 0, 0, 0xEB, 0xE3])
+    fs.write_bytes(out + "\\carve_loop.elf", elf(carve))
+
+
+main()

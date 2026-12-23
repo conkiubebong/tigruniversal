@@ -1,0 +1,879 @@
+"""Guest (SysV x64) calls into allowlisted host (Win64) functions (tigruniversal/docs/FFI.md).
+
+Nothing is callable without a manifest. The guest names a function and repeats its signature;
+it never sees or supplies a host address. Single host thread.
+"""
+import mem
+
+from tigruniversal.tu_types import TuCpu, TU_OK, TU_SYSCALL, TU_LIMIT, TU_FAULT_PAGE, TU_FAULT_GP
+from tigruniversal.tu_types import TU_FAULT_UNDEF, TU_FAULT_DIVIDE, TU_PROT_R, TU_PROT_W, TU_PROT_X
+from tigruniversal.tu_gmem import TuMem, TuRegion, tu_accessible, tu_copy_to_guest, tu_put, tu_user_range
+from tigruniversal.tu_interp import tu_run
+from tigruniversal.tu_linux import TuProc, tu_syscall, tu_fault_signal, tu_diag, tu_hex
+from tigruniversal.tu_host import host_read_file
+from tigruniversal.tu_host_api import TuHostFile
+from tigruniversal.tu_ffi_sig import TuType, TuSig, tu_ffi_parse, tu_ffi_squeeze, tu_ffi_identifier
+from tigruniversal.tu_ffi_sig import TU_T_VOID, TU_T_INT, TU_T_F32, TU_T_F64, TU_T_CSTR, TU_T_BUF
+from tigruniversal.tu_ffi_sig import TU_T_HANDLE, TU_T_CLOSE, TU_T_CALLBACK, TU_T_STRUCT
+from tigruniversal.tu_ffi_sig import TU_BUF_IN, TU_BUF_OUT, TU_FFI_SLOTS
+from tigruniversal.windows.tu_ffi_win import x_ffi_enter, tu_ffi_thread, tu_ffi_library, tu_ffi_symbol
+from tigruniversal.windows.tu_ffi_win import tu_ffi_call_thunk, tu_ffi_trampoline
+
+# Guest syscall numbers: rax. Outside every Linux range.
+TU_SYS_FFI_BIND: int = 1414070272          # 0x54490000: rdi = "lib!name", rsi = signature
+TU_SYS_FFI_CALL: int = 1414074368          # 0x54491000 + binding id
+TU_FFI_BINDINGS: int = 256
+
+TU_FFI_EPERM: int = 1
+TU_FFI_E2BIG: int = 7
+TU_FFI_EBADF: int = 9
+TU_FFI_ENOMEM: int = 12
+TU_FFI_EFAULT: int = 14
+TU_FFI_EINVAL: int = 22
+TU_FFI_ENOSYS: int = 38
+
+TU_FFI_BUFFER_MAX: int = 16777216
+TU_FFI_CALL_MAX: int = 67108864
+TU_FFI_STRING_MAX: int = 65536
+TU_FFI_HANDLES: int = 4096
+TU_FFI_DEPTH: int = 8
+# Return address of a guest callback: below TU_ADDR_MIN, so never mapped.
+TU_FFI_SENTINEL: int = 4096
+
+
+class TuFfiEntry:
+    """One allowlisted function: the manifest line."""
+
+    key: str
+    sig_text: str
+    sig: TuSig
+    address: int
+
+    def __init__(self, key: str, sig_text: str, sig: TuSig, address: int) -> None:
+        self.key = key
+        self.sig_text = sig_text
+        self.sig = sig
+        self.address = address
+
+
+class TuFfiCallback:
+    """A trampoline, and the guest function it runs while its host call is active."""
+
+    sig: TuType
+    code: int
+    target: int
+    # Argument values of the active host call (buffer lengths refer to them).
+    outer: list[int]
+
+    def __init__(self, sig: TuType) -> None:
+        self.sig = sig
+        self.code = 0
+        self.target = 0
+        self.outer = []
+
+
+class TuFfi:
+    entries: list[TuFfiEntry]
+    callbacks: list[TuFfiCallback]
+    # entry index -> callback slot of each parameter (-1 when it is not a callback)
+    slots: list[list[int]]
+    handle_ids: list[int]
+    handle_values: list[int]
+    handle_types: list[str]
+    next_handle: int
+    thunk: int
+    owner: int
+    depth: int
+    max_insns: int
+    # Exit code forced by a failure inside a callback, -1 when none.
+    abort_code: int
+    error: str
+
+    def __init__(self) -> None:
+        self.entries = []
+        self.callbacks = []
+        self.slots = []
+        self.handle_ids = []
+        self.handle_values = []
+        self.handle_types = []
+        self.next_handle = 1
+        self.thunk = 0
+        self.owner = tu_ffi_thread()
+        self.depth = 0
+        self.max_insns = 9223372036854775807
+        self.abort_code = -1
+        self.error = ""
+
+
+# The session and process of the innermost active host call, for the callback dispatcher.
+tu_ffi_sessions: list[TuFfi] = []
+tu_ffi_procs: list[TuProc] = []
+
+
+# ---------------------------------------------------------------- manifest
+
+def tu_ffi_words(line: str) -> list[str]:
+    """At most four words; the last keeps its blanks."""
+    out: list[str] = []
+    word: str = ""
+    for c in line:
+        if (c == " " or c == "\t" or c == "\r") and len(out) < 3:
+            if word != "":
+                out.append(word)
+                word = ""
+        else:
+            word = word + c
+    if word != "":
+        out.append(word)
+    return out
+
+
+def tu_ffi_denied(dll: str, name: str) -> bool:
+    """Functions that would hand the guest the loader or the raw system call layer."""
+    low: str = dll.lower()
+    if low == "ntdll.dll" or low == "ntdll" or low == "win32u.dll":
+        return True
+    return name.startswith("LoadLibrary") or name.startswith("GetProcAddress") or name.startswith("GetModuleHandle")
+
+
+def tu_ffi_bare_name(name: str) -> bool:
+    return name != "" and name.find("\\") < 0 and name.find("/") < 0 and name.find(":") < 0
+
+
+def tu_ffi_add_entry(f: TuFfi, entry: TuFfiEntry) -> None:
+    """Register a function and build a trampoline for each of its callback parameters."""
+    slots: list[int] = []
+    for t in entry.sig.params:
+        slot: int = -1
+        if t.kind == TU_T_CALLBACK:
+            cb: TuFfiCallback = TuFfiCallback(t)
+            floats: list[bool] = []
+            for q in t.params:
+                floats.append(q.kind == TU_T_F32 or q.kind == TU_T_F64)
+            slot = len(f.callbacks)
+            cb.code = tu_ffi_trampoline(callback_address(tu_ffi_dispatch), slot, floats)
+            f.callbacks.append(cb)
+        slots.append(slot)
+    f.slots.append(slots)
+    f.entries.append(entry)
+
+
+def tu_ffi_add_line(f: TuFfi, words: list[str], base: str, names: list[str], modules: list[int], files: list[str]) -> str:
+    """One manifest line; returns an error text or ""."""
+    if words[0] == "lib" and len(words) == 4:
+        alias: str = words[1]
+        path: str = tu_ffi_squeeze(words[3]) if words[2] == "system" else words[3].strip()
+        if not tu_ffi_identifier(alias) or alias in names:
+            return "bad or repeated library alias"
+        module: int = 0
+        if words[2] == "system" and tu_ffi_bare_name(path):
+            module = tu_ffi_library(path, True)
+        elif words[2] == "file":
+            if not (path[1:3] == ":\\" or path[1:3] == ":/"):
+                path = base + path
+            module = tu_ffi_library(path.replace("/", "\\"), False)
+        else:
+            return "expected: lib ALIAS system NAME.dll, or lib ALIAS file PATH"
+        if module == 0:
+            return "cannot load " + path
+        names.append(alias)
+        modules.append(module)
+        files.append(path)
+        return ""
+    if words[0] == "fn" and len(words) == 4:
+        alias2: str = words[1]
+        name: str = words[2]
+        if not (alias2 in names):
+            return "unknown library alias " + alias2
+        # Also rejects C++ (MSVC '?' and Itanium '_Z') names.
+        if not tu_ffi_identifier(name) or name.startswith("_Z"):
+            return "not a C function name: " + name
+        at: int = names.index(alias2)
+        parts: list[str] = files[at].replace("/", "\\").split("\\")
+        if tu_ffi_denied(parts[len(parts) - 1], name):
+            return "function is never allowed: " + name
+        sig: TuSig = tu_ffi_parse(words[3])
+        if sig.error != "":
+            return name + ": " + sig.error
+        address: int = tu_ffi_symbol(modules[at], name)
+        if address == 0:
+            return "no export " + name
+        key: str = alias2 + "!" + name
+        for e in f.entries:
+            if e.key == key:
+                return "repeated function " + key
+        if len(f.entries) >= TU_FFI_BINDINGS:
+            return "too many functions"
+        tu_ffi_add_entry(f, TuFfiEntry(key, tu_ffi_squeeze(words[3]), sig, address))
+        return ""
+    return "expected lib or fn"
+
+
+def tu_ffi_manifest(text: str, base: str) -> TuFfi:
+    """Parse an allowlist; `base` (ending in a separator, or "") resolves relative `file` paths.
+    Check `.error` before use."""
+    f: TuFfi = TuFfi()
+    names: list[str] = []
+    modules: list[int] = []
+    files: list[str] = []
+    number: int = 0
+    for line in text.split("\n"):
+        number += 1
+        words: list[str] = tu_ffi_words(line)
+        if len(words) == 0 or words[0].startswith("#"):
+            continue
+        problem: str = tu_ffi_add_line(f, words, base, names, modules, files)
+        if problem != "":
+            f.error = "ffi manifest line " + str(number) + ": " + problem
+            return f
+    f.thunk = tu_ffi_call_thunk()
+    return f
+
+
+def tu_ffi_load(path: str) -> TuFfi:
+    file: TuHostFile = host_read_file(path, 1048576)
+    if file.status != 0:
+        bad: TuFfi = TuFfi()
+        bad.error = "cannot read ffi manifest " + path
+        return bad
+    text: str = ""
+    i: int = 0
+    while i < file.size:
+        b: int = mem.read_u8(file.data + i)
+        if b >= 128:
+            mem.free(file.data)
+            non: TuFfi = TuFfi()
+            non.error = "ffi manifest must be ASCII: " + path
+            return non
+        text = text + chr(b)
+        i += 1
+    mem.free(file.data)
+    cut: int = -1
+    k: int = 0
+    while k < len(path):
+        c: str = path[k:k + 1]
+        if c == "\\" or c == "/":
+            cut = k
+        k += 1
+    base: str = path[0:cut + 1]
+    if base == "":
+        base = ".\\"
+    return tu_ffi_manifest(text, base)
+
+
+# ---------------------------------------------------------------- guest memory
+
+def tu_ffi_writable(m: TuMem, addr: int, size: int) -> bool:
+    """Writable and not executable (the engines cache translations of code pages)."""
+    if not tu_accessible(m, addr, size, TU_PROT_W):
+        return False
+    at: int = addr
+    while at < addr + size:
+        r: TuRegion = m.regions[m.find(at)]
+        if (r.prot & TU_PROT_X) != 0:
+            return False
+        at = r.base + r.size
+    return True
+
+
+def tu_ffi_copy_in(m: TuMem, addr: int, target: int, size: int) -> bool:
+    if not tu_accessible(m, addr, size, TU_PROT_R):
+        return False
+    done: int = 0
+    while done < size:
+        r: TuRegion = m.regions[m.find(addr + done)]
+        take: int = min(size - done, r.base + r.size - (addr + done))
+        mem.copy(target + done, r.host + (addr + done - r.base), take)
+        done += take
+    return True
+
+
+def tu_ffi_string(m: TuMem, addr: int, limit: int, out: list[int]) -> bool:
+    """Append the bytes of a NUL terminated guest string shorter than `limit`, and the NUL."""
+    i: int = 0
+    while i < limit:
+        if not tu_accessible(m, addr + i, 1, TU_PROT_R):
+            return False
+        b: int = m.load(addr + i, 1)
+        out.append(b)
+        if b == 0:
+            return True
+        i += 1
+    return False
+
+
+def tu_ffi_text(m: TuMem, addr: int) -> str:
+    """A short printable ASCII guest string, "" when it is not one."""
+    bytes: list[int] = []
+    if not tu_ffi_string(m, addr, 512, bytes):
+        return ""
+    text: str = ""
+    i: int = 0
+    while i + 1 < len(bytes):
+        if bytes[i] < 32 or bytes[i] > 126:
+            return ""
+        text = text + chr(bytes[i])
+        i += 1
+    return text
+
+
+def tu_ffi_extend(value: int, size: int, signed: bool) -> int:
+    """The low `size` bytes of `value`, extended to 64 bits."""
+    if size >= 8:
+        return value
+    span: int = 1 << (8 * size)
+    v: int = value & (span - 1)
+    if signed and v >= span // 2:
+        return v - span
+    return v
+
+
+def tu_ffi_fit(value: int, t: TuType) -> int:
+    if t.kind == TU_T_INT:
+        return tu_ffi_extend(value, t.size, t.signed)
+    if t.kind == TU_T_F32:
+        return value & 4294967295
+    return value
+
+
+def tu_ffi_term_value(arg: int, constant: int, values: list[int]) -> int:
+    if arg < 0:
+        return constant
+    return values[arg]
+
+
+def tu_ffi_length(t: TuType, values: list[int]) -> int:
+    """Buffer length in bytes, or -1 when negative or above the limit."""
+    a: int = tu_ffi_term_value(t.arg1, t.const1, values)
+    b: int = tu_ffi_term_value(t.arg2, t.const2, values)
+    if a < 0 or b < 0 or a > TU_FFI_BUFFER_MAX or b > TU_FFI_BUFFER_MAX:
+        return -1
+    if a != 0 and b > TU_FFI_BUFFER_MAX // a:
+        return -1
+    return a * b
+
+
+# ---------------------------------------------------------------- SysV argument reading
+
+class TuFfiReader:
+    """Next SysV argument of the calling guest."""
+
+    ints: int
+    floats: int
+    stack: int
+    ok: bool
+
+    def __init__(self, stack: int) -> None:
+        self.ints = 0
+        self.floats = 0
+        self.stack = stack
+        self.ok = True
+
+    def word(self, p: TuProc) -> int:
+        """Next stack eightbyte."""
+        at: int = self.stack
+        self.stack += 8
+        if not tu_accessible(p.m, at, 8, TU_PROT_R):
+            self.ok = False
+            return 0
+        return p.m.load(at, 8)
+
+    def integer(self, p: TuProc) -> int:
+        if self.ints < 6:
+            # rdi, rsi, rdx, r10 (rcx in a C call; `syscall` destroys rcx), r8, r9.
+            order: list[int] = [7, 6, 2, 10, 8, 9]
+            v: int = p.cpu.regs[order[self.ints]]
+            self.ints += 1
+            return v
+        return self.word(p)
+
+    def float_bits(self, p: TuProc) -> int:
+        if self.floats < 8:
+            v: int = p.cpu.xmm[2 * self.floats]
+            self.floats += 1
+            return v
+        return self.word(p)
+
+
+def tu_ffi_is_sse(t: TuType, eightbyte: int) -> bool:
+    """SysV class of one eightbyte of a struct: SSE only if every field in it is floating."""
+    i: int = 0
+    while i < len(t.params):
+        if t.offsets[i] // 8 == eightbyte and t.params[i].kind == TU_T_INT:
+            return False
+        i += 1
+    return True
+
+
+def tu_ffi_read_struct(p: TuProc, r: TuFfiReader, t: TuType, block: int) -> None:
+    words: int = (t.size + 7) // 8
+    in_regs: bool = t.size <= 16
+    if in_regs:
+        ni: int = 0
+        ns: int = 0
+        k: int = 0
+        while k < words:
+            if tu_ffi_is_sse(t, k):
+                ns += 1
+            else:
+                ni += 1
+            k += 1
+        in_regs = r.ints + ni <= 6 and r.floats + ns <= 8
+    i: int = 0
+    while i < words:
+        v: int = 0
+        if not in_regs:
+            v = r.word(p)
+        elif tu_ffi_is_sse(t, i):
+            v = r.float_bits(p)
+        else:
+            v = r.integer(p)
+        mem.write_u64(block + 8 * i, v)
+        i += 1
+
+
+# ---------------------------------------------------------------- one host call
+
+class TuFfiFrame:
+    """Host blocks owned by one call, and what to copy back."""
+
+    blocks: list[int]
+    out_guest: list[int]
+    out_host: list[int]
+    out_size: list[int]
+    total: int
+
+    def __init__(self) -> None:
+        self.blocks = []
+        self.out_guest = []
+        self.out_host = []
+        self.out_size = []
+        self.total = 0
+
+    def alloc(self, size: int) -> int:
+        """A zeroed block with a spare tail, or 0 beyond the per call quota."""
+        room: int = (size + 23) // 8 * 8
+        if self.total + room > TU_FFI_CALL_MAX:
+            return 0
+        self.total += room
+        b: int = mem.alloc(room)
+        mem.fill(b, 0, room)
+        self.blocks.append(b)
+        return b
+
+    def release(self) -> None:
+        for b in self.blocks:
+            mem.free(b)
+        self.blocks = []
+
+
+class TuFfiArgs:
+    """Marshalled arguments: Win64 slots, plus what happens after the call."""
+
+    slots: list[int]
+    closing: list[int]
+    used: list[int]
+    saved: list[int]
+    saved_outer: list[list[int]]
+    ret_guest: int
+    ret_host: int
+
+    def __init__(self) -> None:
+        self.slots = []
+        self.closing = []
+        self.used = []
+        self.saved = []
+        self.saved_outer = []
+        self.ret_guest = 0
+        self.ret_host = 0
+
+
+def tu_ffi_marshal(f: TuFfi, p: TuProc, index: int, frame: TuFfiFrame, a: TuFfiArgs) -> int:
+    """Read the SysV arguments into Win64 slots. Returns 0 or an errno; nothing is called and
+    no guest memory is changed."""
+    sig: TuSig = f.entries[index].sig
+    # rsp is guest controlled: out of range reads as an unmapped stack, never an overflow.
+    rsp: int = p.cpu.regs[4]
+    r: TuFfiReader = TuFfiReader(rsp + 8 if tu_user_range(rsp, 4096) else 0)
+    if sig.ret.kind == TU_T_STRUCT:
+        size: int = sig.ret.size
+        if size > 16:
+            a.ret_guest = r.integer(p)
+            if not tu_ffi_writable(p.m, a.ret_guest, size):
+                return TU_FFI_EFAULT
+        if size != 1 and size != 2 and size != 4 and size != 8:
+            a.ret_host = frame.alloc(size)
+            a.slots.append(a.ret_host)
+    # First every value (lengths may name a later argument), then the pointers.
+    values: list[int] = []
+    blocks: list[int] = []
+    for t in sig.params:
+        v: int = 0
+        block: int = 0
+        if t.kind == TU_T_STRUCT:
+            block = frame.alloc(t.size)
+            tu_ffi_read_struct(p, r, t, block)
+        elif t.kind == TU_T_F32 or t.kind == TU_T_F64:
+            v = tu_ffi_fit(r.float_bits(p), t)
+        else:
+            v = tu_ffi_fit(r.integer(p), t)
+        values.append(v)
+        blocks.append(block)
+    if not r.ok:
+        return TU_FFI_EFAULT
+    i: int = 0
+    while i < len(sig.params):
+        t2: TuType = sig.params[i]
+        value: int = values[i]
+        if t2.kind == TU_T_STRUCT:
+            if t2.size == 1 or t2.size == 2 or t2.size == 4 or t2.size == 8:
+                value = tu_ffi_extend(mem.read_u64(blocks[i]), t2.size, False)
+            else:
+                value = blocks[i]
+        elif t2.kind == TU_T_CSTR:
+            bytes: list[int] = []
+            if not tu_ffi_string(p.m, values[i], TU_FFI_STRING_MAX, bytes):
+                return TU_FFI_EFAULT
+            value = frame.alloc(len(bytes))
+            if value == 0:
+                return TU_FFI_ENOMEM
+            k: int = 0
+            while k < len(bytes):
+                mem.write_u8(value + k, bytes[k])
+                k += 1
+        elif t2.kind == TU_T_BUF:
+            length: int = tu_ffi_length(t2, values)
+            if length < 0:
+                return TU_FFI_E2BIG
+            guest: int = values[i]
+            if guest != 0 or length != 0:
+                if (t2.direction & TU_BUF_OUT) != 0 and not tu_ffi_writable(p.m, guest, length):
+                    return TU_FFI_EFAULT
+                value = frame.alloc(length)
+                if value == 0:
+                    return TU_FFI_ENOMEM
+                if (t2.direction & TU_BUF_IN) != 0 and not tu_ffi_copy_in(p.m, guest, value, length):
+                    return TU_FFI_EFAULT
+                if (t2.direction & TU_BUF_OUT) != 0:
+                    frame.out_guest.append(guest)
+                    frame.out_host.append(value)
+                    frame.out_size.append(length)
+        elif t2.kind == TU_T_HANDLE or t2.kind == TU_T_CLOSE:
+            if not (values[i] in f.handle_ids):
+                return TU_FFI_EBADF
+            at: int = f.handle_ids.index(values[i])
+            if f.handle_types[at] != t2.name:
+                return TU_FFI_EBADF
+            if t2.kind == TU_T_CLOSE:
+                if values[i] in a.closing:
+                    return TU_FFI_EBADF
+                a.closing.append(values[i])
+            value = f.handle_values[at]
+        elif t2.kind == TU_T_CALLBACK:
+            value = 0
+            if values[i] != 0:
+                slot: int = f.slots[index][i]
+                a.used.append(slot)
+                a.saved.append(values[i])
+                value = f.callbacks[slot].code
+        a.slots.append(value)
+        i += 1
+    if sig.ret.kind == TU_T_HANDLE and len(f.handle_ids) >= TU_FFI_HANDLES:
+        return TU_FFI_ENOMEM
+    # Arm the callbacks only now that the call will happen.
+    j: int = 0
+    while j < len(a.used):
+        cb: TuFfiCallback = f.callbacks[a.used[j]]
+        previous: int = cb.target
+        cb.target = a.saved[j]
+        a.saved[j] = previous
+        a.saved_outer.append(cb.outer)
+        cb.outer = values
+        j += 1
+    return 0
+
+
+def tu_ffi_return(f: TuFfi, p: TuProc, sig: TuSig, a: TuFfiArgs, rax: int, xmm0: int) -> None:
+    t: TuType = sig.ret
+    result: int = 0
+    if t.kind == TU_T_INT:
+        result = tu_ffi_extend(rax, t.size, t.signed)
+    elif t.kind == TU_T_F32:
+        p.cpu.xmm[0] = xmm0 & 4294967295
+        p.cpu.xmm[1] = 0
+    elif t.kind == TU_T_F64:
+        p.cpu.xmm[0] = xmm0
+        p.cpu.xmm[1] = 0
+    elif t.kind == TU_T_HANDLE:
+        if rax != 0:
+            result = f.next_handle
+            f.next_handle += 1
+            f.handle_ids.append(result)
+            f.handle_values.append(rax)
+            f.handle_types.append(t.name)
+    elif t.kind == TU_T_STRUCT:
+        if t.size > 16:
+            # A callback may have changed the mapping since the check.
+            if tu_ffi_writable(p.m, a.ret_guest, t.size):
+                tu_copy_to_guest(p.m, a.ret_guest, a.ret_host, t.size)
+            result = a.ret_guest
+        else:
+            words: list[int] = [rax, 0]
+            if a.ret_host != 0:
+                words[0] = mem.read_u64(a.ret_host)
+                words[1] = mem.read_u64(a.ret_host + 8) if t.size > 8 else 0
+            ni: int = 0
+            ns: int = 0
+            k: int = 0
+            while k < (t.size + 7) // 8:
+                if tu_ffi_is_sse(t, k):
+                    p.cpu.xmm[2 * ns] = words[k]
+                    p.cpu.xmm[2 * ns + 1] = 0
+                    ns += 1
+                elif ni == 0:
+                    result = words[k]
+                    ni += 1
+                else:
+                    p.cpu.regs[2] = words[k]
+                k += 1
+    p.cpu.regs[0] = result
+
+
+def tu_ffi_call(f: TuFfi, p: TuProc, index: int) -> int:
+    """Returns 0 with the result registers set, or an errno."""
+    if f.depth >= TU_FFI_DEPTH:
+        return TU_FFI_ENOMEM
+    frame: TuFfiFrame = TuFfiFrame()
+    a: TuFfiArgs = TuFfiArgs()
+    problem: int = tu_ffi_marshal(f, p, index, frame, a)
+    if problem != 0:
+        frame.release()
+        return problem
+    entry: TuFfiEntry = f.entries[index]
+    block: int = frame.alloc(32 + 8 * TU_FFI_SLOTS)
+    mem.write_u64(block, entry.address)
+    i: int = 0
+    while i < len(a.slots):
+        mem.write_u64(block + 32 + 8 * i, a.slots[i])
+        i += 1
+    tu_ffi_sessions.append(f)
+    tu_ffi_procs.append(p)
+    f.depth += 1
+    x_ffi_enter(f.thunk, block)
+    f.depth -= 1
+    tu_ffi_sessions.pop()
+    tu_ffi_procs.pop()
+    j: int = len(a.used) - 1
+    while j >= 0:
+        f.callbacks[a.used[j]].target = a.saved[j]
+        f.callbacks[a.used[j]].outer = a.saved_outer[j]
+        j -= 1
+    k: int = 0
+    while k < len(frame.out_guest):
+        if tu_ffi_writable(p.m, frame.out_guest[k], frame.out_size[k]):
+            tu_copy_to_guest(p.m, frame.out_guest[k], frame.out_host[k], frame.out_size[k])
+        k += 1
+    for h in a.closing:
+        if h in f.handle_ids:
+            at: int = f.handle_ids.index(h)
+            f.handle_ids.pop(at)
+            f.handle_values.pop(at)
+            f.handle_types.pop(at)
+    tu_ffi_return(f, p, entry.sig, a, mem.read_u64(block + 8), mem.read_u64(block + 16))
+    frame.release()
+    return 0
+
+
+def tu_ffi_bind(f: TuFfi, p: TuProc, name_at: int, sig_at: int) -> int:
+    """Binding id, or -errno."""
+    name: str = tu_ffi_text(p.m, name_at)
+    sig: str = tu_ffi_squeeze(tu_ffi_text(p.m, sig_at))
+    i: int = 0
+    while i < len(f.entries):
+        if f.entries[i].key == name:
+            if f.entries[i].sig_text != sig:
+                tu_diag("ffi: signature mismatch for " + name + ": " + sig)
+                return -TU_FFI_EINVAL
+            return i
+        i += 1
+    tu_diag("ffi: not in the allowlist: " + name)
+    return -TU_FFI_EPERM
+
+
+def tu_ffi_syscall(f: TuFfi, p: TuProc) -> bool:
+    """Handle the pending syscall if it is an FFI one. Status goes to rcx (0 or errno), which
+    `syscall` clobbers anyway; a refused call returns 0 and touches nothing else."""
+    nr: int = p.cpu.regs[0]
+    if nr == TU_SYS_FFI_BIND:
+        p.cpu.regs[0] = tu_ffi_bind(f, p, p.cpu.regs[7], p.cpu.regs[6])
+        return True
+    if nr < TU_SYS_FFI_CALL or nr >= TU_SYS_FFI_CALL + TU_FFI_BINDINGS:
+        return False
+    index: int = nr - TU_SYS_FFI_CALL
+    status: int = TU_FFI_ENOSYS
+    if index < len(f.entries):
+        status = tu_ffi_call(f, p, index)
+    if status != 0:
+        tu_diag("ffi: call refused, errno " + str(status))
+        p.cpu.regs[0] = 0
+    p.cpu.regs[1] = status
+    return True
+
+
+# ---------------------------------------------------------------- guest execution
+
+def tu_ffi_budget(f: TuFfi, p: TuProc) -> int:
+    return f.max_insns - max(p.cpu.insns, p.syscalls)
+
+
+def tu_ffi_step(f: TuFfi, p: TuProc, code: int, signals: bool) -> int:
+    """React to a stop of tu_run as tu_run_guest does; -1 to continue, else the exit code."""
+    if code == TU_SYSCALL:
+        p.syscalls += 1
+        if not tu_ffi_syscall(f, p):
+            tu_syscall(p)
+        return f.abort_code
+    if code == TU_FAULT_PAGE:
+        reason: int = 2 if p.m.find(p.cpu.fault_addr) >= 0 else 1
+        p.syscalls += 1
+        if signals and tu_fault_signal(p, 11, reason, p.cpu.fault_addr):
+            return -1
+        tu_diag("page fault at " + tu_hex(p.cpu.fault_addr) + ", rip " + tu_hex(p.cpu.rip))
+        return 139
+    if code == TU_FAULT_GP:
+        p.syscalls += 1
+        if signals and tu_fault_signal(p, 11, 128, 0):
+            return -1
+        tu_diag("general protection fault, rip " + tu_hex(p.cpu.rip))
+        return 139
+    if code == TU_FAULT_UNDEF:
+        tu_diag("unsupported instruction at " + tu_hex(p.cpu.rip) + ": " + p.cpu.fault_info)
+        return 132
+    if code == TU_FAULT_DIVIDE:
+        p.syscalls += 1
+        if signals and tu_fault_signal(p, 8, 1, p.cpu.rip):
+            return -1
+        tu_diag("divide error, rip " + tu_hex(p.cpu.rip))
+        return 136
+    if code != TU_OK:
+        tu_diag("instruction limit reached, rip " + tu_hex(p.cpu.rip))
+        return 124
+    return -1
+
+
+def tu_ffi_run_guest(p: TuProc, f: TuFfi, max_insns: int) -> int:
+    """tu_run_guest with the FFI syscalls enabled."""
+    f.max_insns = max_insns
+    while not p.exited:
+        left: int = tu_ffi_budget(f, p)
+        if left <= 0:
+            tu_diag("instruction limit reached, rip " + tu_hex(p.cpu.rip))
+            return 124
+        stop: int = tu_ffi_step(f, p, tu_run(p.cpu, p.m, left), True)
+        if stop >= 0:
+            return stop
+    return p.exit_code
+
+
+def tu_ffi_run_callback(f: TuFfi, p: TuProc) -> bool:
+    """Run until the callback returns to the sentinel. False if the guest cannot continue."""
+    while not p.exited and f.abort_code < 0:
+        left: int = tu_ffi_budget(f, p)
+        if left <= 0:
+            tu_diag("instruction limit reached in a callback")
+            f.abort_code = 124
+            return False
+        code: int = tu_run(p.cpu, p.m, left)
+        if code == TU_FAULT_PAGE and p.cpu.rip == TU_FFI_SENTINEL:
+            return True
+        stop: int = tu_ffi_step(f, p, code, False)
+        if stop >= 0:
+            f.abort_code = stop
+            return False
+    return False
+
+
+def tu_ffi_enter_callback(f: TuFfi, p: TuProc, cb: TuFfiCallback, args: int) -> int:
+    cpu: TuCpu = p.cpu
+    regs: list[int] = []
+    for v in cpu.regs:
+        regs.append(v)
+    rip: int = cpu.rip
+    flags: list[bool] = [cpu.cf, cpu.pf, cpu.af, cpu.zf, cpu.sf, cpu.of, cpu.df]
+    fp: TuCpu = TuCpu()
+    fp.copy_fp(cpu)
+    # Below the red zone of the interrupted frame.
+    sp: int = (cpu.regs[4] - 256) // 16 * 16 if tu_user_range(cpu.regs[4], 0) else 0
+    order: list[int] = [7, 6, 2, 1, 8, 9]
+    ints: int = 0
+    floats: int = 0
+    ok: bool = True
+    i: int = 0
+    while i < len(cb.sig.params):
+        t: TuType = cb.sig.params[i]
+        value: int = mem.read_u64(args + 8 * i)
+        if t.kind == TU_T_F32 or t.kind == TU_T_F64:
+            cpu.xmm[2 * floats] = tu_ffi_fit(value, t)
+            cpu.xmm[2 * floats + 1] = 0
+            floats += 1
+        else:
+            if t.kind == TU_T_BUF:
+                # The host pointer never reaches the guest: it gets a copy on its own stack.
+                length: int = tu_ffi_length(t, cb.outer)
+                if length < 0 or length > 65536 or value == 0:
+                    ok = False
+                    break
+                sp -= (length + 15) // 16 * 16
+                if not tu_ffi_writable(p.m, sp, length) or not tu_copy_to_guest(p.m, sp, value, length):
+                    ok = False
+                    break
+                value = sp
+            else:
+                value = tu_ffi_fit(value, t)
+            cpu.regs[order[ints]] = value
+            ints += 1
+        i += 1
+    result: int = 0
+    if ok and tu_put(p.m, sp - 8, 8, TU_FFI_SENTINEL):
+        cpu.regs[4] = sp - 8
+        cpu.rip = cb.target
+        cpu.df = False
+        if tu_ffi_run_callback(f, p):
+            r: TuType = cb.sig.ret[0]
+            if r.kind == TU_T_INT:
+                result = tu_ffi_extend(cpu.regs[0], r.size, r.signed)
+            elif r.kind == TU_T_F32 or r.kind == TU_T_F64:
+                result = tu_ffi_fit(cpu.xmm[0], r)
+    else:
+        tu_diag("ffi: cannot set up a callback frame")
+        f.abort_code = 139
+    i = 0
+    while i < len(regs):
+        cpu.regs[i] = regs[i]
+        i += 1
+    cpu.rip = rip
+    cpu.cf = flags[0]
+    cpu.pf = flags[1]
+    cpu.af = flags[2]
+    cpu.zf = flags[3]
+    cpu.sf = flags[4]
+    cpu.of = flags[5]
+    cpu.df = flags[6]
+    cpu.copy_fp(fp)
+    return result
+
+
+@callback("C")
+def tu_ffi_dispatch(slot: int, args: int) -> int:
+    """Target of every trampoline. Outside an active host call, or on another thread, returns 0
+    without touching the guest."""
+    if len(tu_ffi_sessions) == 0:
+        return 0
+    f: TuFfi = tu_ffi_sessions[len(tu_ffi_sessions) - 1]
+    if tu_ffi_thread() != f.owner:
+        return 0
+    p: TuProc = tu_ffi_procs[len(tu_ffi_procs) - 1]
+    index: int = slot & 4294967295
+    if index >= len(f.callbacks) or f.callbacks[index].target == 0 or p.exited or f.abort_code >= 0:
+        return 0
+    return tu_ffi_enter_callback(f, p, f.callbacks[index], args)

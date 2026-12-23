@@ -1,0 +1,6 @@
+from win32.process import run
+
+a: list[str] = ["/c", "exit 7"]
+print("cmd exit", run("cmd.exe", a, 5000))
+b: list[str] = ["-n", "10", "127.0.0.1"]
+print("ping with 300ms timeout", run("ping.exe", b, 300))

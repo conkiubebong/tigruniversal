@@ -1,0 +1,60 @@
+import mem
+
+@extern("C", indirect=True)
+def call2(code: int, a: int, b: int) -> int:
+    pass
+
+@extern("C", dll="kernel32.dll")
+def GetCurrentProcess() -> int:
+    pass
+
+@extern("C", dll="kernel32.dll")
+def FlushInstructionCache(process: int, base: int, size: int) -> i32:
+    pass
+
+@extern("C", dll="kernel32.dll")
+def VirtualQuery(address: int, info: list[u8], length: int) -> int:
+    pass
+
+def emit(at: int, code: list[u8]) -> None:
+    i: int = 0
+    while i < len(code):
+        mem.write_u8(at + i, int(code[i]))
+        i += 1
+
+def protection(at: int) -> int:
+    info: bytearray = bytearray(48)
+    VirtualQuery(at, info, 48)
+    return info.read_u32_le(36)
+
+page: int = mem.map(4096, 3)
+print("protect rw", protection(page))
+# mov rax,rcx; add rax,rdx; ret
+add_code: list[u8] = [0x48, 0x89, 0xC8, 0x48, 0x01, 0xD0, 0xC3]
+emit(page, add_code)
+# mov rax,rcx; mul rdx; mov rax,rdx; ret
+mulhi_code: list[u8] = [0x48, 0x89, 0xC8, 0x48, 0xF7, 0xE2, 0x48, 0x89, 0xD0, 0xC3]
+emit(page + 64, mulhi_code)
+mem.protect(page, 4096, 5)
+print("protect rx", protection(page))
+FlushInstructionCache(GetCurrentProcess(), page, 4096)
+print("add", call2(page, 40, 2))
+print("mulhi", call2(page + 64, -1, -1))
+# patch: W^X round trip
+mem.protect(page, 4096, 3)
+mem.write_u8(page + 4, 0x29)
+mem.protect(page, 4096, 5)
+FlushInstructionCache(GetCurrentProcess(), page, 4096)
+print("patched sub", call2(page, 40, 2))
+mem.unmap(page, 4096)
+
+code: int = mem.map(4096, 3)
+emit(code, add_code)
+mem.protect(code, 4096, 5)
+i: int = 0
+acc: int = 0
+while i < 10000000:
+    acc = call2(code, acc, 1)
+    i += 1
+print("10M indirect calls", acc)
+mem.unmap(code, 4096)

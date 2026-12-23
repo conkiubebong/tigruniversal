@@ -1,0 +1,16 @@
+import fs
+
+def load(path: str) -> int:
+    data: list[int] = fs.read_bytes(path)
+    return len(data)
+
+try:
+    print(load("no_such_file.bin"))
+except OSError as e:
+    print("caught OSError", e)
+try:
+    text: str = fs.read_text("no_such_file.txt")
+    print(len(text))
+except OSError as e:
+    print("caught OSError read_text", e)
+print("end")

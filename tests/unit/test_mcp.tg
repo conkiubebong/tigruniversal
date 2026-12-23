@@ -1,0 +1,428 @@
+"""MCP self-tests (mcp/SPEC.md). Drives the real server process.
+
+Usage (from the project root): test_mcp.exe <server.exe> <stubworker.exe> [runtime.exe]
+The stub replaces the runtime only for the isolation cases; the last section
+uses the real fixtures and the real runtime, and SKIPs when it is not built.
+"""
+
+import sys
+from proc_command import ProcCommand, ProcResult
+from proc_windows import proc_run
+from tigr_json_value import SjVal, SjResult, sj_parse, sj_dumps, sj_get, sj_has, SJ_OBJ, SJ_STR, SJ_INT
+from win32.file import exists, make_dirs, write_all, list_dir, is_dir
+from win32.path import join, full_path
+from win32.clock import unix_millis
+from sha256 import sha256_hex
+from proc_windows import proc_getenv, GetCurrentProcessId, DeleteFileW
+from test_mcp_net import net_start, net_bound, net_pending, closesocket
+
+@extern("C", dll="user32.dll")
+def GetDesktopWindow() -> int:
+    pass
+
+@extern("C", dll="kernel32.dll")
+def GlobalAddAtomW(name: list[u16]) -> u16:
+    pass
+
+@extern("C", dll="kernel32.dll")
+def GlobalDeleteAtom(atom: u16) -> u16:
+    pass
+
+failures: int = 0
+passes: int = 0
+skips: int = 0
+SERVER: list[str] = []
+WORK: str = "work\\test-mcp"
+INIT: str = "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"initialize\",\"params\":{\"protocolVersion\":\"2025-06-18\",\"capabilities\":{},\"clientInfo\":{\"name\":\"t\",\"version\":\"1\"}}}"
+READY: str = "{\"jsonrpc\":\"2.0\",\"method\":\"notifications/initialized\"}"
+
+
+def check(name: str, ok: bool) -> None:
+    global failures
+    global passes
+    if ok:
+        passes += 1
+    else:
+        print("FAIL " + name)
+        failures += 1
+
+
+def bytes_of(text: str) -> list[int]:
+    raw: list[u8] = text.encode_utf8z()
+    out: list[int] = []
+    for i in range(len(raw) - 1):
+        out.append(int(raw[i]))
+    return out
+
+
+def session(options: list[str], lines: list[str]) -> list[SjVal]:
+    """Start the server, feed the lines, return every stdout line as JSON."""
+    cmd: ProcCommand = ProcCommand(SERVER[0])
+    cmd.add_args(["--stdio", "--artifact-root", join(WORK, "runs")])
+    cmd.add_args(options)
+    cmd.input(bytes_of("\n".join(lines) + "\n"))
+    cmd.timeout(300000)
+    cmd.limit_output(4194304)
+    r: ProcResult = proc_run(cmd)
+    check("server exits 0 at end of input", r.started and not r.timed_out and r.code == 0)
+    out: list[SjVal] = []
+    for line in r.out_text().split("\n"):
+        if line == "":
+            continue
+        parsed: SjResult = sj_parse(line)
+        check("stdout carries only JSON-RPC", parsed.ok and sj_get(parsed.val, "jsonrpc").s == "2.0")
+        out.append(parsed.val)
+    return out
+
+
+def call(id: int, tool: str, args: str) -> str:
+    return "{\"jsonrpc\":\"2.0\",\"id\":" + str(id) + ",\"method\":\"tools/call\",\"params\":{\"name\":\"" + tool + "\",\"arguments\":" + args + "}}"
+
+
+def run_test(id: int, test: str, host: str) -> str:
+    return call(id, "universal_run_test", "{\"test_id\":\"" + test + "\",\"host_profile\":\"" + host + "\"}")
+
+
+def reply(replies: list[SjVal], id: str) -> SjVal:
+    for r in replies:
+        if sj_dumps(sj_get(r, "id")) == id:
+            return r
+    check("a reply exists for id " + id, False)
+    return SjVal(SJ_OBJ)
+
+
+def error_code(replies: list[SjVal], id: str) -> str:
+    return sj_get(sj_get(reply(replies, id), "error"), "code").num
+
+
+def body(replies: list[SjVal], id: str) -> SjVal:
+    return sj_get(sj_get(reply(replies, id), "result"), "structuredContent")
+
+
+def is_error(replies: list[SjVal], id: str) -> bool:
+    return sj_get(sj_get(reply(replies, id), "result"), "isError").b
+
+
+def status(replies: list[SjVal], id: str) -> str:
+    return sj_get(body(replies, id), "status").s
+
+
+def reason(replies: list[SjVal], id: str) -> str:
+    return sj_get(body(replies, id), "reason").s
+
+
+def entry(id: str, sha: str, file: str, stdout: str, code: int) -> str:
+    return "{\"id\":\"" + id + "\",\"file\":\"" + file + "\",\"category\":\"valid\",\"sha256\":\"" + sha + "\",\"args\":[],\"runtime_args\":[],\"expected_exit\":" + str(code) + ",\"expected_stdout_len\":" + str(len(stdout)) + ",\"expected_stdout_sha256\":\"" + sha256_hex(bytes_of(stdout)) + "\",\"expectation_source\":\"stub\"}"
+
+
+def stub_root() -> str:
+    root: str = join(WORK, "stubfx")
+    make_dirs(root)
+    content: list[int] = bytes_of("stub")
+    sha: str = sha256_hex(content)
+    items: list[str] = []
+    for name in ["ok", "sleep", "flood", "hog", "env", "chatter"]:
+        write_all(join(root, name + ".elf"), content)
+        out: str = "ok\n"
+        if name == "env":
+            out = "clean\n"
+        items.append(entry(name, sha, name + ".elf", out, 0))
+    write_all(join(root, "tampered.elf"), bytes_of("changed"))
+    items.append(entry("tampered", sha, "tampered.elf", "ok\n", 0))
+    items.append(entry("gone", sha, "gone.elf", "ok\n", 0))
+    write_all(join(root, "manifest.json"), bytes_of("{\"fixtures\":[" + ",".join(items) + "]}"))
+    bad: str = join(WORK, "badfx")
+    make_dirs(bad)
+    write_all(join(bad, "manifest.json"), bytes_of("{\"fixtures\":[" + entry("evil", sha, "..\\\\stubfx\\\\ok.elf", "ok\n", 0) + "]}"))
+    return root
+
+
+def test_protocol(root: str, stub: str) -> None:
+    opts: list[str] = ["--fixture-root", root, "--runtime", stub]
+    big: str = "{\"jsonrpc\":\"2.0\",\"id\":90,\"method\":\"ping\",\"params\":{\"pad\":\"" + "x" * 70000 + "\"}}"
+    r: list[SjVal] = session(opts, [
+        "{\"jsonrpc\":\"2.0\",\"id\":10,\"method\":\"tools/list\"}",
+        "{\"jsonrpc\":\"2.0\",\"id\":11,\"method\":\"initialize\",\"params\":{\"protocolVersion\":\"1999-01-01\"}}",
+        "{\"jsonrpc\":\"2.0\",\"id\":12,\"method\":\"initialize\",\"params\":{\"protocolVersion\":\"2024-11-05\"}}",
+        INIT,
+        READY,
+        "{\"jsonrpc\":\"2.0\",\"method\":\"notifications/unknown\"}",
+        "{\"jsonrpc\":\"2.0\",\"method\":\"tools/call\",\"params\":{\"name\":\"universal_capabilities\"}}",
+        "{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"tools/list\"}",
+        "{not json",
+        "[{\"jsonrpc\":\"2.0\",\"id\":13,\"method\":\"ping\"}]",
+        "{\"jsonrpc\":\"2.0\",\"id\":{},\"method\":\"ping\"}",
+        "{\"jsonrpc\":\"1.0\",\"id\":14,\"method\":\"ping\"}",
+        "{\"jsonrpc\":\"2.0\",\"id\":15,\"method\":\"nope\"}",
+        call(16, "universal_shell", "{}"),
+        call(17, "universal_run_test", "{\"test_id\":\"ok\"}"),
+        call(18, "universal_run_test", "{\"test_id\":\"ok\",\"host_profile\":\"windows-x64\",\"network\":true}"),
+        call(19, "universal_benchmark", "{\"test_id\":\"ok\",\"iterations\":0}"),
+        call(20, "universal_benchmark", "{\"test_id\":\"ok\",\"iterations\":21}"),
+        call(21, "universal_benchmark", "{\"test_id\":\"ok\",\"iterations\":\"3\"}"),
+        run_test(22, "../../outside", "windows-x64"),
+        run_test(23, "C:\\\\Windows\\\\cmd", "windows-x64"),
+        call(24, "universal_report", "{\"run_id\":\"run-..\\\\..\"}"),
+        big,
+        "{\"jsonrpc\":\"2.0\",\"id\":\"seven\",\"method\":\"ping\"}",
+        "{\"jsonrpc\":\"2.0\",\"id\":7,\"method\":\"ping\"}",
+        call(25, "universal_capabilities", "{}")
+    ])
+    check("tools before initialize rejected", error_code(r, "10") == "-32002")
+    check("unsupported version negotiated to latest", sj_get(sj_get(reply(r, "11"), "result"), "protocolVersion").s == "2025-06-18")
+    check("older supported version echoed", sj_get(sj_get(reply(r, "12"), "result"), "protocolVersion").s == "2024-11-05")
+    info: SjVal = sj_get(reply(r, "1"), "result")
+    check("initialize serverInfo and tools capability", sj_has(info, "serverInfo") and sj_has(sj_get(info, "capabilities"), "tools"))
+    tools: SjVal = sj_get(sj_get(reply(r, "2"), "result"), "tools")
+    check("seven tools", len(tools.items) == 7)
+    for t in tools.items:
+        schema: SjVal = sj_get(t, "inputSchema")
+        check("schema closed " + sj_get(t, "name").s, sj_get(schema, "type").s == "object" and sj_has(schema, "additionalProperties") and not sj_get(schema, "additionalProperties").b)
+    codes: list[str] = []
+    for m in r:
+        if sj_get(m, "id").kind != SJ_STR and sj_get(m, "id").kind != SJ_INT:
+            codes.append(sj_get(sj_get(m, "error"), "code").num)
+    check("malformed, batch, bad id and oversized frame errors in order", ",".join(codes) == "-32700,-32600,-32600,-32700")
+    check("notifications get no response", len(r) == 23)
+    check("wrong jsonrpc version", error_code(r, "14") == "-32600")
+    check("unknown method", error_code(r, "15") == "-32601")
+    check("unknown tool", error_code(r, "16") == "-32602")
+    for id in ["17", "18", "19", "20", "21"]:
+        check("invalid params " + id, error_code(r, id) == "-32602")
+    check("path traversal rejected", error_code(r, "22") == "-32602")
+    check("absolute path rejected", error_code(r, "23") == "-32602")
+    check("run_id traversal rejected", error_code(r, "24") == "-32602")
+    check("pipelined string and integer ids", sj_has(reply(r, "\"seven\""), "result") and sj_has(reply(r, "7"), "result"))
+    check("network reported disabled", sj_get(body(r, "25"), "network").s.startswith("disabled"))
+    check("sandbox reported", sj_get(body(r, "25"), "sandbox").s.startswith("appcontainer"))
+
+
+def test_isolation(root: str, stub: str) -> None:
+    opts: list[str] = ["--fixture-root", root, "--runtime", stub, "--timeout-ms", "1500", "--memory-mb", "128"]
+    r: list[SjVal] = session(opts, [INIT, READY,
+        run_test(2, "ok", "windows-x64"),
+        run_test(3, "sleep", "windows-x64"),
+        run_test(4, "flood", "windows-x64"),
+        run_test(5, "hog", "windows-x64"),
+        run_test(6, "env", "windows-x64"),
+        run_test(7, "nothere", "windows-x64"),
+        run_test(8, "gone", "windows-x64"),
+        run_test(9, "tampered", "windows-x64"),
+        run_test(10, "ok", "linux-x64"),
+        call(11, "universal_run_suite", "{\"suite\":\"smoke\",\"host_profile\":\"macos-arm64\"}"),
+        call(12, "universal_benchmark", "{\"test_id\":\"ok\",\"iterations\":3}"),
+        call(13, "universal_report", "{\"run_id\":\"run-0-0\"}"),
+        call(14, "universal_compare", "{\"test_id\":\"ok\"}"),
+        run_test(15, "chatter", "windows-x64")
+    ])
+    check("a child that keeps writing still times out", status(r, "15") == "FAIL" and reason(r, "15").startswith("timeout"))
+    check("valid call passes", status(r, "2") == "PASS" and not is_error(r, "2"))
+    check("timeout fails", status(r, "3") == "FAIL" and reason(r, "3").startswith("timeout"))
+    check("timeout is bounded", int(sj_get(sj_get(body(r, "3"), "metrics"), "wall_ms").num) < 10000)
+    check("oversized output fails", status(r, "4") == "FAIL" and reason(r, "4").startswith("output limit"))
+    check("oversized output is bounded", len(sj_dumps(reply(r, "4"))) < 16384)
+    check("memory limit enforced", reason(r, "5").startswith("exit code 77"))
+    check("memory limit reported", sj_get(sj_get(body(r, "5"), "metrics"), "memory_limit_applied").b)
+    check("worker environment is cleared", status(r, "6") == "PASS")
+    check("unknown fixture is an error", is_error(r, "7"))
+    check("missing fixture file is an error", is_error(r, "8") and reason(r, "8").startswith("fixture file is missing"))
+    check("tampered fixture is not run", is_error(r, "9") and reason(r, "9").find("mismatch") >= 0)
+    check("unavailable host skips", status(r, "10") == "SKIP")
+    check("unavailable host suite skips", status(r, "11") == "SKIP")
+    check("benchmark", status(r, "12") == "PASS" and sj_get(sj_get(body(r, "12"), "metrics"), "iterations_passed").num == "3")
+    check("unknown run_id is an error", is_error(r, "13"))
+    check("compare shows expectation", sj_has(body(r, "14"), "expected"))
+    run_id: str = sj_get(body(r, "2"), "run_id").s
+    artifacts: SjVal = sj_get(body(r, "2"), "artifacts")
+    check("artifacts written", len(artifacts.items) == 4)
+    for a in artifacts.items:
+        check("artifact exists " + a.s, exists(a.s))
+    later: list[SjVal] = session(opts, [INIT, READY, call(2, "universal_report", "{\"run_id\":\"" + run_id + "\"}")])
+    check("report by run_id", not is_error(later, "2") and sj_get(body(later, "2"), "run_id").s == run_id)
+
+    none: list[SjVal] = session(["--fixture-root", root, "--runtime", join(WORK, "no-such.exe")], [INIT, READY, run_test(2, "ok", "windows-x64")])
+    check("missing runtime skips", status(none, "2") == "SKIP")
+    bad: list[SjVal] = session(["--fixture-root", join(WORK, "badfx"), "--runtime", stub], [INIT, READY, run_test(2, "evil", "windows-x64")])
+    check("manifest with a path escape is refused", is_error(bad, "2"))
+
+
+# ------------------------------------------------------------------ sandbox
+
+def escaped(text: str) -> str:
+    return text.replace("\\", "\\\\")
+
+
+def probe(id: str, file: str, args: list[str], stdout: str) -> str:
+    quoted: list[str] = []
+    for a in args:
+        quoted.append("\"" + escaped(a) + "\"")
+    content: str = sha256_hex(bytes_of("stub"))
+    return "{\"id\":\"" + id + "\",\"file\":\"" + file + "\",\"category\":\"valid\",\"sha256\":\"" + content + "\",\"args\":[" + ",".join(quoted) + "],\"runtime_args\":[],\"expected_exit\":0,\"expected_stdout_len\":" + str(len(stdout)) + ",\"expected_stdout_sha256\":\"" + sha256_hex(bytes_of(stdout)) + "\",\"expectation_source\":\"stub\"}"
+
+
+def control(stub: str, file: str, args: list[str]) -> str:
+    """The same stub and targets without the sandbox: what it manages to do."""
+    cmd: ProcCommand = ProcCommand(stub)
+    cmd.add_args([full_path(join(join(WORK, "sandboxfx"), file))])
+    cmd.add_args(args)
+    cmd.current_dir(full_path(join(WORK, "outside")))
+    cmd.timeout(60000)
+    r: ProcResult = proc_run(cmd)
+    return r.out_text()
+
+
+def count_files(dir: str, name: str) -> int:
+    """Files called `name` anywhere below `dir`."""
+    found: int = 0
+    for e in list_dir(dir):
+        if is_dir(join(dir, e)):
+            found += count_files(join(dir, e), name)
+        elif e == name:
+            found += 1
+    return found
+
+
+def profiles() -> int:
+    n: int = 0
+    for e in list_dir(proc_getenv("LOCALAPPDATA") + "\\Packages"):
+        if e.lower().startswith("tigruniversal.worker."):
+            n += 1
+    return n
+
+
+def test_sandbox(stub: str) -> None:
+    root: str = join(WORK, "sandboxfx")
+    outside: str = full_path(join(WORK, "outside"))
+    runs: str = full_path(join(WORK, "sandbox-runs-" + str(unix_millis())))
+    make_dirs(root)
+    make_dirs(outside)
+    secret: str = join(outside, "secret.txt")
+    write_all(secret, bytes_of("secret"))
+    stale: list[u16] = join(outside, "written.txt").encode_utf16z()
+    DeleteFileW(stale)
+    check("winsock starts", net_start())
+    tcp: list[int] = net_bound(False)
+    udp: list[int] = net_bound(True)
+    check("loopback listeners", len(tcp) == 2 and len(udp) == 2)
+    atom_name: str = "TigrUniversalSandboxAtom"
+    atom_wide: list[u16] = atom_name.encode_utf16z()
+    # global atoms need the window station connection that calling user32 makes
+    GetDesktopWindow()
+    atom: u16 = GlobalAddAtomW(atom_wide)
+    check("atom added", int(atom) != 0)
+    # id, stub behaviour, targets: each must succeed unconfined and be blocked confined.
+    ids: list[str] = ["write_abs", "read_abs", "child", "process", "registry", "atom", "tcp"]
+    files: list[str] = ["write.elf", "read.elf", "child.elf", "process.elf", "registry.elf", "atom.elf", "tcp.elf"]
+    targets: list[list[str]] = [[join(outside, "written.txt")], [secret], [], [str(int(GetCurrentProcessId()))], ["Software\\TigrUniversalSandboxProbe"], [atom_name], ["127.0.0.1", str(tcp[1])]]
+    items: list[str] = []
+    for i in range(len(ids)):
+        items.append(probe(ids[i], files[i], targets[i], "blocked\n"))
+    # Paths relative to the worker's cwd, <run>\sandbox-<tag>\out.
+    up: str = ".." + "\\"
+    relative: list[str] = [up + "in\\runtime.exe", up + "in\\planted.txt", up + "planted.txt", up + up + "planted.txt"]
+    for k in range(len(relative)):
+        items.append(probe("write_rel" + str(k), "write.elf", [relative[k]], "blocked\n"))
+    items.append(probe("inside", "inside.elf", [], "allowed\n"))
+    items.append(probe("limits", "limits.elf", [], "limited\n"))
+    items.append(probe("profile", "profile.elf", [], "blocked\n"))
+    items.append(probe("udp", "udp.elf", ["127.0.0.1", str(udp[1])], "sent\n"))
+    # TEST-NET-1 (RFC 5737): no real host; unconfined it times out, confined it is refused.
+    items.append(probe("remote", "remote.elf", ["192.0.2.1", "80"], "blocked\n"))
+    items.append(probe("dns", "dns.elf", ["example.com"], "blocked\n"))
+    items.append(probe("mark", "mark.elf", [], "ok\n"))
+    for file in ["write.elf", "read.elf", "child.elf", "process.elf", "registry.elf", "atom.elf", "tcp.elf", "inside.elf", "limits.elf", "profile.elf", "udp.elf", "remote.elf", "dns.elf", "mark.elf"]:
+        write_all(join(root, file), bytes_of("stub"))
+    write_all(join(root, "manifest.json"), bytes_of("{\"fixtures\":[" + ",".join(items) + "]}"))
+
+    before: int = profiles()
+    opts: list[str] = ["--fixture-root", root, "--runtime", stub, "--artifact-root", runs, "--memory-mb", "128", "--timeout-ms", "40000"]
+    confined: list[str] = ["write_abs", "read_abs", "child", "process", "registry", "atom", "tcp", "write_rel0", "write_rel1", "write_rel2", "write_rel3", "inside", "limits", "profile", "udp", "remote"]
+    lines: list[str] = [INIT, READY]
+    for n in range(len(confined)):
+        lines.append(run_test(n + 2, confined[n], "windows-x64"))
+    lines.append(run_test(90, "dns", "windows-x64"))
+    r: list[SjVal] = session(opts, lines)
+    for m in range(len(confined)):
+        key: str = str(m + 2)
+        passed: bool = status(r, key) == "PASS"
+        if not passed:
+            print("  " + confined[m] + ": " + reason(r, key) + " / " + sj_get(body(r, key), "stdout_preview").s + " / " + sj_get(body(r, key), "stderr_preview").s)
+        check("sandbox " + confined[m], passed)
+    check("no TCP connection reached the listener", not net_pending(tcp[0]))
+    check("no datagram reached the receiver", not net_pending(udp[0]))
+    check("nothing written outside", not exists(join(outside, "written.txt")) and count_files(runs, "planted.txt") == 0)
+    check("the write inside landed in the run directory", count_files(runs, "inside.txt") == 1)
+    check("staged runtime copies removed", count_files(runs, "runtime.exe") == 0)
+    check("profiles removed", profiles() == before)
+    # Recorded, not required: resolution is done by the DNS client service.
+    print("confined DNS lookup of example.com: " + sj_get(body(r, "90"), "stdout_preview").s.replace("\n", "") + " (" + sj_get(body(r, "90"), "stderr_preview").s.replace("\n", "") + ") " + reason(r, "90"))
+
+    for c in range(len(ids)):
+        check("control " + ids[c] + " is possible unconfined", control(stub, files[c], targets[c]) == "allowed\n")
+    check("control TCP reaches the listener", net_pending(tcp[0]))
+    control(stub, "udp.elf", ["127.0.0.1", str(udp[1])])
+    check("control UDP reaches the receiver", net_pending(udp[0]))
+    check("control limits", control(stub, "limits.elf", []) == "unlimited\n")
+    GlobalDeleteAtom(atom)
+    closesocket(tcp[0])
+    closesocket(udp[0])
+
+    # Fail closed: whichever step cannot be established, the worker never runs.
+    for step in ["identity", "profile", "network", "directory", "job", "spawn", "verify"]:
+        dir: str = runs + "-" + step
+        forced: list[SjVal] = session(["--fixture-root", root, "--runtime", stub, "--artifact-root", dir, "--sandbox-fault", step], [INIT, READY,
+            run_test(2, "mark", "windows-x64"),
+            call(3, "universal_benchmark", "{\"test_id\":\"mark\",\"iterations\":2}")
+        ])
+        refused: bool = status(forced, "2") == "FAIL" and is_error(forced, "2") and reason(forced, "2").startswith("sandbox unavailable")
+        check("fail closed: " + step, refused and status(forced, "3") == "FAIL" and is_error(forced, "3"))
+        check("never ran: " + step, count_files(dir, "ran.txt") == 0)
+    ran: list[SjVal] = session(["--fixture-root", root, "--runtime", stub, "--artifact-root", runs + "-none"], [INIT, READY, run_test(2, "mark", "windows-x64")])
+    check("without a fault the same worker runs", status(ran, "2") == "PASS" and count_files(runs + "-none", "ran.txt") == 1)
+    check("profiles removed after refusals", profiles() == before)
+
+
+def test_real(runtime: str) -> None:
+    global skips
+    opts: list[str] = ["--fixture-root", "tests\\fixtures", "--runtime", runtime]
+    r: list[SjVal] = session(opts, [INIT, READY,
+        call(2, "universal_run_suite", "{\"suite\":\"full\",\"host_profile\":\"windows-x64\"}"),
+        call(3, "universal_inspect", "{\"fixture_id\":\"hello\"}"),
+        run_test(4, "net_socket", "windows-x64")
+    ])
+    if not exists(runtime):
+        check("real suite skips without a runtime", status(r, "2") == "SKIP")
+        skips += 1
+        print("SKIP real runtime section: " + runtime + " is not built")
+        return
+    print("real runtime, full suite: " + status(r, "2") + " (" + reason(r, "2") + ")")
+    for c in sj_get(body(r, "2"), "results").items:
+        if sj_get(c, "status").s != "PASS":
+            print("  " + sj_get(c, "test_id").s + " " + sj_get(c, "status").s + ": " + sj_get(c, "reason").s)
+    print("real runtime, inspect hello: " + status(r, "3"))
+    print("real runtime, denied network: " + status(r, "4"))
+    check("real suite reports a verdict", status(r, "2") == "PASS" or status(r, "2") == "FAIL")
+
+
+def main() -> int:
+    if len(sys.argv) < 3:
+        print("usage: test_mcp <server.exe> <stubworker.exe> [runtime.exe]")
+        return 2
+    SERVER.append(full_path(sys.argv[1]))
+    stub: str = full_path(sys.argv[2])
+    runtime: str = "work\\bin\\tigruniversal.exe"
+    if len(sys.argv) > 3:
+        runtime = sys.argv[3]
+    make_dirs(WORK)
+    root: str = stub_root()
+    test_protocol(root, stub)
+    test_isolation(root, stub)
+    test_sandbox(stub)
+    test_real(full_path(runtime))
+    print("mcp self-tests: " + str(passes) + " passed, " + str(failures) + " failed, " + str(skips) + " skipped")
+    if failures > 0:
+        return 1
+    return 0
+
+
+sys.exit(main())

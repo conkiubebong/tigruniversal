@@ -1,0 +1,100 @@
+"""Map a parsed PE32+ image into a guest address space and apply base relocations.
+
+Imports are not bound and TLS callbacks are not run: that belongs to the guest ABI.
+"""
+import mem
+
+from tigruniversal.tu_types import TU_PROT_R
+from tigruniversal.tu_gmem import TuMem, TU_PAGE, TU_MEM_LIMIT, tu_copy_to_guest
+from tigruniversal.tu_pe import TuPe, TuPeSection, tu_pe_align, TU_PE_RELOCS_STRIPPED
+
+
+class TuPeMapped:
+    """`error` empty: the image occupies `size` bytes at `base`."""
+
+    error: str
+    base: int
+    size: int
+
+    def __init__(self, error: str, base: int, size: int) -> None:
+        self.error = error
+        self.base = base
+        self.size = size
+
+
+def tu_pe_page_prots(pe: TuPe, total: int) -> list[int]:
+    """Permissions of every page; low-alignment images may share a page between sections."""
+    out: list[int] = []
+    pages: int = total // TU_PAGE
+    headers: int = tu_pe_align(pe.size_of_headers, TU_PAGE) // TU_PAGE
+    i: int = 0
+    while i < pages:
+        if i < headers:
+            out.append(TU_PROT_R)
+        else:
+            out.append(0)
+        i += 1
+    for s in pe.sections:
+        p: int = s.rva // TU_PAGE
+        last: int = tu_pe_align(s.rva + s.span, TU_PAGE) // TU_PAGE
+        while p < last:
+            out[p] = out[p] | s.prot
+            p += 1
+    return out
+
+
+def tu_pe_relocate(pe: TuPe, m: TuMem, base: int) -> None:
+    delta: u64 = i64(base - pe.image_base).cast_unsigned()
+    scratch: int = mem.alloc(8)
+    i: int = 0
+    while i < len(pe.reloc_rvas):
+        at: int = base + pe.reloc_rvas[i]
+        width: int = 8
+        if pe.reloc_types[i] == 3:
+            width = 4
+        old: int = m.load_as(at, width, 0)
+        new: u64 = i64(old).cast_unsigned().wrapping_add(delta)
+        mem.write_i64(scratch, int(new.cast_signed()))
+        tu_copy_to_guest(m, at, scratch, width)
+        i += 1
+    mem.free(scratch)
+
+
+def tu_pe_map(pe: TuPe, data: int, size: int, m: TuMem, base: int) -> TuPeMapped:
+    """Map `pe` (parsed from the same `data`, `size`) at `base`, or its preferred base when 0.
+
+    On error nothing stays mapped.
+    """
+    if pe.error != "":
+        return TuPeMapped(pe.error, 0, 0)
+    if base == 0:
+        base = pe.image_base
+    total: int = tu_pe_align(pe.size_of_image, TU_PAGE)
+    if base % 65536 != 0 or not m.valid_range(base, total):
+        return TuPeMapped("image base is misaligned or out of range", 0, 0)
+    if m.overlaps(base, total):
+        return TuPeMapped("image range is already mapped", 0, 0)
+    if m.used + total > TU_MEM_LIMIT:
+        return TuPeMapped("image exceeds the memory quota", 0, 0)
+    if base != pe.image_base and (pe.characteristics & TU_PE_RELOCS_STRIPPED) != 0:
+        return TuPeMapped("relocations are stripped: only the preferred base works", 0, 0)
+    prots: list[int] = tu_pe_page_prots(pe, total)
+    first: int = 0
+    while first < len(prots):
+        end: int = first + 1
+        while end < len(prots) and prots[end] == prots[first]:
+            end += 1
+        if not m.map(base + first * TU_PAGE, (end - first) * TU_PAGE, prots[first]):
+            m.unmap(base, total)
+            return TuPeMapped("cannot map the image", 0, 0)
+        first = end
+    ok: bool = tu_copy_to_guest(m, base, data, min(pe.size_of_headers, size))
+    for s in pe.sections:
+        if s.raw_len > 0:
+            ok = tu_copy_to_guest(m, base + s.rva, data + s.raw_off, s.raw_len) and ok
+    if not ok:
+        m.unmap(base, total)
+        return TuPeMapped("cannot copy the image", 0, 0)
+    if base != pe.image_base:
+        tu_pe_relocate(pe, m, base)
+    return TuPeMapped("", base, total)

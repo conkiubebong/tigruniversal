@@ -1,0 +1,200 @@
+"""ELF loader fuzzer: mutated fixtures and synthesized headers through tu_load, then a short run.
+
+fuzz_elf --fixtures DIR [--seed S] [--start I] [--count N] [--trace 1]
+"""
+import mem
+
+from tigruniversal.tu_types import TU_OK, TU_SYSCALL, TU_PROT_X
+from tigruniversal.tu_elf64 import TuElf, tu_elf_parse
+from tigruniversal.tu_linux import TuProc, tu_load
+from tigruniversal.tu_interp import tu_step
+from tigruniversal.tu_host import host_read_file
+from tigruniversal.tu_host_api import TuHostFile
+from fz_common import FzRng, fz_arg, fz_text_arg, fz_log, fz_mem_problem
+
+
+def put(out: list[int], at: int, value: int, size: int) -> None:
+    i: int = 0
+    while i < size:
+        if at + i < len(out):
+            out[at + i] = (value >> (8 * i)) & 255
+        i += 1
+
+
+def field_value(g: FzRng, size: int) -> int:
+    k: int = g.below(6)
+    if k == 0:
+        return g.edge()
+    if k == 1:
+        return size + g.below(9) - 4
+    if k == 2:
+        return g.below(20000)
+    if k == 3:
+        return 4194304 + g.below(64) * 4096 + (g.below(5) - 2)
+    if k == 4:
+        return 140737488355328 - g.below(16) * 4096 + (g.below(5) - 2)
+    return g.next()
+
+
+def synth(g: FzRng) -> list[int]:
+    """A well formed header with random but plausible program headers."""
+    phnum: int = 1 + g.below(6)
+    if g.one_in(40):
+        phnum = 500 + g.below(20)
+    size: int = 64 + 56 * phnum + g.below(9000)
+    out: list[int] = []
+    i: int = 0
+    while i < size:
+        out.append(144)
+        i += 1
+    put(out, 0, 1179403647, 4)
+    put(out, 4, 258, 2)
+    put(out, 6, 1, 2)
+    put(out, 8, 0, 8)
+    put(out, 16, 2 + g.below(2), 2)
+    put(out, 18, 62, 2)
+    put(out, 20, 1, 4)
+    put(out, 32, 64, 8)
+    put(out, 54, 56, 2)
+    put(out, 56, phnum, 2)
+    vaddr: int = g.pick([65536, 4194304, 0, 4096, 93824992231424, 140737479962624, 140737488347136, 140737484152832])
+    i = 0
+    while i < phnum:
+        at: int = 64 + 56 * i
+        kind: int = g.pick([1, 1, 1, 1, 1, 3, 1685382481, 4, 6])
+        offset: int = g.below(size)
+        if g.one_in(2):
+            offset = 0
+        filesz: int = g.below(size - offset + 1)
+        memsz: int = filesz + g.pick([0, 0, 1, 4095, 4096, 100000])
+        if g.one_in(200):
+            memsz = g.pick([536870912, 536870911, 528482304])
+        va: int = vaddr + offset % 4096
+        if g.one_in(3):
+            va = vaddr
+        align: int = g.pick([0, 1, 16, 4096, 2097152])
+        if kind == 3:
+            offset = 64 + g.below(32)
+            filesz = g.below(40)
+        put(out, at, kind, 4)
+        put(out, at + 4, g.below(8), 4)
+        put(out, at + 8, offset, 8)
+        put(out, at + 16, va, 8)
+        put(out, at + 32, filesz, 8)
+        put(out, at + 40, memsz, 8)
+        put(out, at + 48, align, 8)
+        step: int = g.pick([0, 4096, 8192, 1048576])
+        vaddr += step + (memsz // 4096) * 4096
+        i += 1
+    entry: int = g.pick([65536, 4194304, 4194304 + 176, 0, 176]) + g.below(32)
+    put(out, 24, entry, 8)
+    if g.one_in(3):
+        put(out, 64 + g.below(56 * phnum), g.next(), g.pick([1, 2, 4, 8]))
+    return out
+
+
+def mutate(g: FzRng, base: list[int]) -> list[int]:
+    out: list[int] = []
+    for b in base:
+        out.append(b)
+    n: int = 1 + g.below(5)
+    k: int = 0
+    while k < n:
+        how: int = g.below(8)
+        size: int = len(out)
+        if size == 0:
+            break
+        if how == 0:
+            put(out, g.below(min(size, 64)), g.next(), 1)
+        elif how == 1:
+            put(out, g.pick([24, 32, 40]), field_value(g, size), 8)
+        elif how == 2:
+            put(out, g.pick([16, 18, 52, 54, 56, 58, 60, 62]), g.value(), 2)
+        elif how == 3:
+            phnum: int = 1
+            if size > 57:
+                phnum = out[56] + 256 * out[57]
+            slot: int = g.below(max(1, min(phnum, 8)))
+            put(out, 64 + 56 * slot + g.pick([0, 4]), g.pick([0, 1, 2, 3, 6, 7, 1685382481, 4294967295, 8, 5]), 4)
+        elif how == 4:
+            slot2: int = g.below(4)
+            put(out, 64 + 56 * slot2 + g.pick([8, 16, 24, 32, 40, 48]), field_value(g, size), 8)
+        elif how == 5:
+            keep: int = g.below(size + 1)
+            while len(out) > keep:
+                out.pop()
+        elif how == 6:
+            at: int = g.below(size)
+            put(out, at, g.next(), 8)
+        else:
+            extra: int = g.below(200)
+            while extra > 0:
+                out.append(g.below(256))
+                extra -= 1
+        k += 1
+    return out
+
+
+def check(data: list[int], case: int) -> int:
+    """0 rejected, 1 loaded; invariant violations are logged."""
+    size: int = len(data)
+    block: int = mem.alloc(size + 1)
+    i: int = 0
+    while i < size:
+        mem.write_u8(block + i, data[i])
+        i += 1
+    argv: list[str] = ["guest", "a"]
+    env: list[str] = []
+    p: TuProc = tu_load(block, size, argv, env)
+    mem.free(block)
+    problem: str = fz_mem_problem(p.m)
+    if problem != "":
+        fz_log("BUG case " + str(case) + " memory table: " + problem)
+    if p.error != "":
+        p.m.release()
+        return 0
+    steps: int = 0
+    code: int = TU_OK
+    while (code == TU_OK or code == TU_SYSCALL) and steps < 40:
+        code = tu_step(p.cpu, p.m)
+        steps += 1
+    p.m.release()
+    return 1
+
+
+def main() -> None:
+    root: str = fz_text_arg("--fixtures", "tests\\fixtures")
+    seed: int = fz_arg("--seed", 1)
+    start: int = fz_arg("--start", 0)
+    count: int = fz_arg("--count", 20000)
+    trace: int = fz_arg("--trace", 0)
+    bases: list[list[int]] = []
+    for name in ["hello.elf", "argv.elf", "exit42.elf", "loop.elf"]:
+        f: TuHostFile = host_read_file(root + "\\" + name, 1048576)
+        if f.status != 0:
+            continue
+        b: list[int] = []
+        i: int = 0
+        while i < f.size:
+            b.append(mem.read_u8(f.data + i))
+            i += 1
+        mem.free(f.data)
+        bases.append(b)
+    fz_log("elf seed " + str(seed) + " bases " + str(len(bases)))
+    loaded: int = 0
+    case: int = start
+    while case < start + count:
+        g: FzRng = FzRng(seed, case)
+        data: list[int] = []
+        if len(bases) == 0 or g.one_in(2):
+            data = synth(g)
+        else:
+            data = mutate(g, bases[g.below(len(bases))])
+        if trace != 0:
+            fz_log("case " + str(case) + " size " + str(len(data)))
+        loaded += check(data, case)
+        case += 1
+    fz_log("elf done cases " + str(count) + " loaded " + str(loaded))
+
+
+main()

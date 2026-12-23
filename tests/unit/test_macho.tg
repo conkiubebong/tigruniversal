@@ -1,0 +1,295 @@
+"""Mach-O and fat parser and mapper: synthetic images, hostile variants and random input."""
+import mem
+
+from tigruniversal.tu_gmem import TuMem
+from tigruniversal.tu_macho import TuMacho, TuFat, tu_macho_parse, tu_fat_parse, tu_fat_pick
+from tigruniversal.tu_macho_image import tu_macho_map
+from tigruniversal.tu_macho_info import tu_macho_json, tu_fat_json
+
+SIZE: int = 8192
+BASE: int = 4294967296
+FAT: int = 40960
+
+def check(name: str, ok: bool) -> None:
+    global failures
+    if not ok:
+        print("FAIL " + name)
+        failures += 1
+
+def put(block: int, at: int, width: int, value: int) -> None:
+    i: int = 0
+    while i < width:
+        mem.write_u8(block + at + i, (value >> (8 * i)) & 255)
+        i += 1
+
+def be(block: int, at: int, value: int) -> None:
+    put(block, at, 1, value >> 24)
+    put(block, at + 1, 1, value >> 16)
+    put(block, at + 2, 1, value >> 8)
+    put(block, at + 3, 1, value)
+
+def text(block: int, at: int, value: str) -> None:
+    i: int = 0
+    for ch in value:
+        put(block, at + i, 1, ord(ch))
+        i += 1
+
+def segment(b: int, at: int, size: int, name: str, addr: int, vmsize: int, off: int, filesize: int, prot: int, nsects: int) -> None:
+    put(b, at, 4, 25)
+    put(b, at + 4, 4, size)
+    text(b, at + 8, name)
+    put(b, at + 24, 8, addr)
+    put(b, at + 32, 8, vmsize)
+    put(b, at + 40, 8, off)
+    put(b, at + 48, 8, filesize)
+    put(b, at + 56, 4, prot)
+    put(b, at + 60, 4, prot)
+    put(b, at + 64, 4, nsects)
+
+def image() -> int:
+    """PIE executable: __PAGEZERO, __TEXT (r-x, file 0..4096), __DATA (rw-, 4096..8192 + bss)."""
+    b: int = mem.alloc(SIZE)
+    mem.fill(b, 0, SIZE)
+    put(b, 0, 4, 4277009103)
+    put(b, 4, 4, 16777223)
+    put(b, 8, 4, 3)
+    put(b, 12, 4, 2)
+    put(b, 16, 4, 7)
+    put(b, 20, 4, 440)
+    put(b, 24, 4, 2097152)
+    segment(b, 32, 72, "__PAGEZERO", 0, BASE, 0, 0, 0, 0)
+    segment(b, 104, 152, "__TEXT", BASE, 4096, 0, 4096, 5, 1)
+    text(b, 176, "__text")
+    text(b, 192, "__TEXT")
+    put(b, 208, 8, BASE + 2048)
+    put(b, 216, 8, 16)
+    put(b, 224, 4, 2048)
+    segment(b, 256, 72, "__DATA", BASE + 4096, 8192, 4096, 4096, 3, 0)
+    put(b, 328, 4, 12)
+    put(b, 332, 4, 56)
+    put(b, 336, 4, 24)
+    put(b, 344, 4, 65536)
+    text(b, 352, "/usr/lib/libSystem.B.dylib")
+    put(b, 384, 4, 2147483672)
+    put(b, 388, 4, 40)
+    put(b, 392, 4, 24)
+    text(b, 408, "@rpath/a.dylib")
+    put(b, 424, 4, 14)
+    put(b, 428, 4, 24)
+    put(b, 432, 4, 12)
+    text(b, 436, "/usr/lib/dy")
+    put(b, 448, 4, 2147483688)
+    put(b, 452, 4, 24)
+    put(b, 456, 8, 2048)
+    put(b, 2048, 1, 195)
+    put(b, 4096, 8, 1234605616436508552)
+    return b
+
+def universal() -> int:
+    """Two copies of the image: x86-64 at 16384, arm64 at 32768."""
+    one: int = image()
+    f: int = mem.alloc(FAT)
+    mem.fill(f, 0, FAT)
+    be(f, 0, 3405691582)
+    be(f, 4, 2)
+    be(f, 8, 16777223)
+    be(f, 12, 3)
+    be(f, 16, 16384)
+    be(f, 20, SIZE)
+    be(f, 24, 14)
+    be(f, 28, 16777228)
+    be(f, 36, 32768)
+    be(f, 40, SIZE)
+    be(f, 44, 14)
+    mem.copy(f + 16384, one, SIZE)
+    mem.copy(f + 32768, one, SIZE)
+    put(f, 32768 + 4, 4, 16777228)
+    mem.free(one)
+    return f
+
+def rejects(name: str, at: int, width: int, value: int) -> None:
+    b: int = image()
+    put(b, at, width, value)
+    e: TuMacho = tu_macho_parse(b, SIZE)
+    check(name, e.error != "")
+    mem.free(b)
+
+def fat_rejects(name: str, at: int, value: int) -> None:
+    f: int = universal()
+    be(f, at, value)
+    check(name, tu_fat_parse(f, FAT).error != "")
+    mem.free(f)
+
+class Rng:
+    s: int
+
+    def __init__(self, seed: int) -> None:
+        self.s = seed
+
+    def below(self, n: int) -> int:
+        self.s = (self.s * 1103515245 + 12345) % 2147483648
+        return (self.s // 65536) % n
+
+def parse_and_map(b: int, size: int) -> bool:
+    p: TuMacho = tu_macho_parse(b, size)
+    if p.error != "":
+        return False
+    for slide in [0, 1048576]:
+        total: int = 0
+        for s in p.segments:
+            if s.maxprot != 0 or s.initprot != 0 or s.filesize > 0:
+                total += min(s.vmsize, 1073741824)
+        if total <= 1048576:
+            m: TuMem = TuMem()
+            error: str = tu_macho_map(p, b, size, m, slide)
+            check("fuzz map leaves nothing behind on error", error == "" or m.used == 0)
+            m.release()
+    return True
+
+failures: int = 0
+good: int = image()
+e: TuMacho = tu_macho_parse(good, SIZE)
+check("valid: " + e.error, e.error == "")
+check("header", e.cputype == 16777223 and e.filetype == 2 and e.ncmds == 7)
+check("segments", len(e.segments) == 3 and e.segments[1].name == "__TEXT" and e.segments[1].initprot == 5 and len(e.segments[1].sections) == 1)
+check("dylibs", len(e.dylibs) == 2 and e.dylibs[0].path == "/usr/lib/libSystem.B.dylib" and e.dylibs[0].kind == 12 and e.dylibs[0].current == 65536 and e.dylibs[1].path == "@rpath/a.dylib" and e.dylibs[1].kind == 2147483672)
+check("dylinker and entry", e.dylinker == "/usr/lib/dy" and e.entry == BASE + 2048)
+check("json", tu_macho_json(e).find("__DATA") >= 0)
+
+m: TuMem = TuMem()
+error: str = tu_macho_map(e, good, SIZE, m, 0)
+check("map: " + error, error == "" and m.used == 12288)
+check("pagezero unmapped", m.find(0) < 0 and m.find(65536) < 0)
+check("prot", m.range_prot(BASE, 4096) == 5 and m.range_prot(BASE + 4096, 8192) == 3)
+check("content", m.fetch(BASE + 2048) == 195 and m.load(BASE + 4096, 8) == 1234605616436508552 and m.load(BASE + 8192, 8) == 0 and not m.faulted)
+check("twice", tu_macho_map(e, good, SIZE, m, 0) != "" and m.used == 12288)
+m.release()
+check("slide", tu_macho_map(e, good, SIZE, m, 1048576) == "" and m.range_prot(BASE + 1048576, 4096) == 5)
+m.release()
+check("unaligned slide", tu_macho_map(e, good, SIZE, m, 8) != "")
+check("slide out of range", tu_macho_map(e, good, SIZE, m, -BASE) != "" and m.used == 0)
+put(good, 24, 4, 0)
+fixed: TuMacho = tu_macho_parse(good, SIZE)
+check("no PIE, no slide", tu_macho_map(fixed, good, SIZE, m, 1048576) != "" and m.used == 0)
+put(good, 24, 4, 2097152)
+
+n: int = 0
+while n < SIZE:
+    t: TuMacho = tu_macho_parse(good, n)
+    check("truncated " + str(n), t.error != "")
+    n += 1
+mem.free(good)
+
+rejects("magic", 0, 4, 4277009102)
+rejects("cpu", 4, 4, 7)
+rejects("ncmds huge", 16, 4, 4294967295)
+rejects("ncmds beyond area", 16, 4, 8)
+rejects("sizeofcmds huge", 20, 4, 4294967295)
+rejects("cmdsize zero", 36, 4, 0)
+rejects("cmdsize odd", 36, 4, 73)
+rejects("cmdsize huge", 36, 4, 4096)
+rejects("segment short", 36, 4, 64)
+rejects("nsects", 168, 4, 4294967295)
+rejects("vmaddr negative", 128, 8, -4096)
+rejects("vmaddr unaligned", 128, 8, BASE + 8)
+rejects("vmsize huge", 136, 8, 9223372036854771712)
+rejects("fileoff past end", 144, 8, 1048576)
+rejects("filesize negative", 152, 8, -1)
+rejects("filesize over vmsize", 136, 8, 0 + 4)
+rejects("overlap", 280, 8, BASE)
+rejects("section outside", 208, 8, 0)
+rejects("section offset", 224, 4, 8000)
+rejects("dylib offset", 336, 4, 56)
+rejects("dylib offset small", 336, 4, 4)
+rejects("dylib unterminated", 392, 4, 39)
+rejects("entry outside", 456, 8, 1048576)
+rejects("entry not executable", 456, 8, 4096)
+
+f: int = universal()
+fat: TuFat = tu_fat_parse(f, FAT)
+check("fat: " + fat.error, fat.error == "" and fat.fat and len(fat.slices) == 2)
+if len(fat.slices) == 2:
+    k: int = tu_fat_pick(fat, 16777228)
+    check("fat pick", k == 1 and tu_fat_pick(fat, 7) == -1)
+    arm: TuMacho = tu_macho_parse(f + fat.slices[1].offset, fat.slices[1].size)
+    check("arm slice: " + arm.error, arm.error == "" and arm.cputype == 16777228)
+    check("fat json", tu_fat_json(fat).find("arm64") >= 0)
+thin: int = image()
+one: TuFat = tu_fat_parse(thin, SIZE)
+check("thin", one.error == "" and not one.fat and len(one.slices) == 1 and one.slices[0].size == SIZE)
+mem.free(thin)
+n = 0
+while n < 64:
+    check("fat truncated " + str(n), tu_fat_parse(f, n).error != "")
+    n += 1
+check("fat short of last slice", tu_fat_parse(f, FAT - 1).error != "")
+mem.free(f)
+fat_rejects("fat count zero", 4, 0)
+fat_rejects("fat count java", 4, 3000)
+fat_rejects("fat offset in table", 16, 0)
+fat_rejects("fat offset past end", 16, 65536)
+fat_rejects("fat size", 20, 4294967295)
+fat_rejects("fat align", 24, 63)
+fat_rejects("fat overlap", 36, 16384)
+f = universal()
+be(f, 28, 16777223)
+be(f, 32, 3)
+check("fat repeated arch", tu_fat_parse(f, FAT).error != "")
+mem.free(f)
+
+# Every header and command byte set to boundary values: never trap.
+good = image()
+i: int = 0
+while i < 472:
+    old: int = mem.read_u8(good + i)
+    for v in [0, 1, 127, 128, 255]:
+        put(good, i, 1, v)
+        parse_and_map(good, SIZE)
+    put(good, i, 1, old)
+    i += 1
+mem.free(good)
+
+rng: Rng = Rng(20261223)
+accepted: int = 0
+round_: int = 0
+while round_ < 4000:
+    c: int = image()
+    j: int = 1 + rng.below(8)
+    while j > 0:
+        at: int = rng.below(472)
+        if rng.below(3) == 0:
+            put(c, at, 4, rng.below(32768) * rng.below(32768))
+        else:
+            put(c, at, 1, rng.below(256))
+        j -= 1
+    if parse_and_map(c, SIZE):
+        accepted += 1
+    mem.free(c)
+    round_ += 1
+check("some corrupted images still parse", accepted > 0)
+
+round_ = 0
+while round_ < 2000:
+    length: int = 32 + rng.below(480)
+    z: int = mem.alloc(length)
+    i = 0
+    while i < length:
+        put(z, i, 1, rng.below(256))
+        i += 1
+    if rng.below(2) == 0:
+        put(z, 0, 4, 4277009103)
+        put(z, 4, 4, 16777223)
+        put(z, 16, 4, rng.below(20))
+        put(z, 20, 4, rng.below(length))
+        if length >= 40:
+            put(z, 32, 4, rng.below(60))
+            put(z, 36, 4, 8 * rng.below(40))
+    else:
+        be(z, 0, 3405691582)
+        be(z, 4, 1 + rng.below(4))
+    parse_and_map(z, length)
+    tu_fat_parse(z, length)
+    mem.free(z)
+    round_ += 1
+
+print("macho failures " + str(failures))

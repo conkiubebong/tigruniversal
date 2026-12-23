@@ -1,0 +1,63 @@
+import mem
+
+@extern("C", dll="kernel32.dll")
+def TlsAlloc() -> u32:
+    pass
+
+@extern("C", dll="kernel32.dll")
+def TlsSetValue(index: u32, value: int) -> i32:
+    pass
+
+@extern("C", dll="kernel32.dll")
+def TlsGetValue(index: u32) -> int:
+    pass
+
+@extern("C", dll="kernel32.dll")
+def Sleep(ms: u32) -> None:
+    pass
+
+# block layout: 0 counter, 8 cas counter, 16 tls slot, 24 tls failures, 32 plain counter
+# arg record: 0 shared block, 8 thread id
+@callback("C")
+def worker(arg: int) -> int:
+    shared: int = mem.read_u64(arg)
+    ident: int = mem.read_u64(arg + 8)
+    slot: u32 = u32(mem.read_u64(shared + 16))
+    TlsSetValue(slot, ident)
+    i: int = 0
+    while i < 200000:
+        mem.atomic_add(shared, 1)
+        old: int = mem.atomic_load(shared + 8)
+        while mem.atomic_cas(shared + 8, old, old + 1) != old:
+            old = mem.atomic_load(shared + 8)
+        mem.write_u64(shared + 32, mem.read_u64(shared + 32) + 1)
+        i += 1
+    Sleep(u32(20))
+    if TlsGetValue(slot) != ident:
+        mem.atomic_add(shared + 24, 1)
+    return 0
+
+shared: int = mem.alloc(64)
+slot: u32 = TlsAlloc()
+mem.write_u64(shared + 16, int(slot))
+args: list[int] = []
+handles: list[int] = []
+n: int = 0
+while n < 4:
+    a: int = mem.alloc(16)
+    mem.write_u64(a, shared)
+    mem.write_u64(a + 8, n + 100)
+    args.append(a)
+    handles.append(mem.thread_create(callback_address(worker), a))
+    n += 1
+n = 0
+while n < 4:
+    mem.thread_join(handles[n])
+    mem.free(args[n])
+    n += 1
+mem.fence()
+print("atomic_add", mem.atomic_load(shared))
+print("cas", mem.atomic_load(shared + 8))
+print("tls_failures", mem.atomic_load(shared + 24))
+print("plain (expected racy, <=800000)", mem.read_u64(shared + 32))
+mem.free(shared)

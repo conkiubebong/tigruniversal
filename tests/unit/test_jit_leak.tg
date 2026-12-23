@@ -1,0 +1,54 @@
+"""Flushing the code caches must not grow memory (tigruniversal/docs/FUZZ.md finding 3). Windows only; the
+test_jit* name keeps it out of the Linux host run."""
+import mem
+
+from tigruniversal.tu_types import TuCpu, TU_SYSCALL, TU_PROT_R, TU_PROT_X, TU_ENGINE_DBT, TU_ENGINE_INTERP
+from tigruniversal.tu_gmem import TuMem
+from tigruniversal.tu_interp import tu_run
+
+CODE: int = 4194304
+
+
+@extern("C", dll="kernel32.dll")
+def GetCurrentProcess() -> int:
+    pass
+
+
+@extern("C", dll="psapi.dll")
+def GetProcessMemoryInfo(process: int, counters: int, size: u32) -> i32:
+    pass
+
+
+def peak_mb() -> int:
+    c: int = mem.alloc(72)
+    mem.fill(c, 0, 72)
+    GetProcessMemoryInfo(GetCurrentProcess(), c, u32(72))
+    v: int = mem.read_u64(c + 64) // 1048576
+    mem.free(c)
+    return v
+
+
+failures: int = 0
+total: int = 0
+for engine in [TU_ENGINE_INTERP, TU_ENGINE_DBT]:
+    m: TuMem = TuMem()
+    cpu: TuCpu = TuCpu()
+    cpu.engine = engine
+    m.map(CODE, 4096, TU_PROT_R | TU_PROT_X)
+    m.write_bytes(CODE, [0xB8, 28, 0, 0, 0, 0x0F, 0x05], 0)     # mov eax, 28 (madvise); syscall
+    before: int = 0
+    ok: bool = True
+    k: int = 0
+    while k < 2100:
+        if k == 100:
+            before = peak_mb()
+        cpu.rip = CODE
+        ok = ok and tu_run(cpu, m, 10) == TU_SYSCALL
+        k += 1
+    grown: int = peak_mb() - before
+    total += 1
+    if not ok or grown > 16:
+        print("FAIL flush after madvise (engine " + str(engine) + "): grew " + str(grown) + " MiB")
+        failures += 1
+
+print("jit leak checks " + str(total) + " failures " + str(failures))

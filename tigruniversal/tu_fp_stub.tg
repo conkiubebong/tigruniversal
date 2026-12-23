@@ -1,0 +1,205 @@
+"""Host execution of one FP/SIMD instruction (ADR "FP/SIMD" in tigruniversal/docs/INTERFACES.md).
+
+A stub is built only from the fixed bytes below plus one instruction whose prefix, opcode and
+ModRM come from the callers' whitelists (tu_fp_sse, tu_fp_x87); the only guest-derived byte is a
+validated imm8. Operands live in the private scratch block, never in guest memory. The code area
+is W^X: a page is writable only while a stub is being written into it. The host-dependent part
+is tu_fp_host.
+"""
+import mem
+
+from tigruniversal.tu_types import TuCpu, TU_OK, TU_FAULT_UNDEF
+from tigruniversal.tu_fp_host import x_fp_invoke, x_fp_entry, x_fp_code_alloc, x_fp_code_write
+
+# Scratch layout.
+FP_DST: int = 0      # xmm0 in/out (16 bytes)
+FP_SRC: int = 16     # xmm1 in, and the memory operand of x87/MMX instructions (16 bytes)
+FP_GPR: int = 32     # rax in/out
+FP_FLAGS: int = 40   # rflags in/out
+FP_MXCSR: int = 48
+FP_IMG: int = 64     # FSAVE image (108 bytes)
+FP_BUF: int = 192    # staging area for FXSAVE (512 bytes)
+
+FP_SLOT: int = 128
+FP_SLOTS: int = 8192
+FP_HASH: int = 16384
+
+
+class TuStubCache:
+    code: int
+    scratch: int
+    used: int
+    keys: list[int]
+    slots: list[int]
+
+    def __init__(self) -> None:
+        self.code = x_fp_code_alloc(FP_SLOT * FP_SLOTS)
+        self.scratch = mem.alloc(1024)
+        mem.fill(self.scratch, 0, 1024)
+        self.used = 0
+        self.keys = []
+        self.slots = []
+        i: int = 0
+        while i < FP_HASH:
+            self.keys.append(-1)
+            self.slots.append(0)
+            i += 1
+
+
+x_cache: TuStubCache = TuStubCache()
+
+
+def x_scratch() -> int:
+    return x_cache.scratch
+
+
+def x_body(fpu: bool, escape: bool, pfx: int, wide: bool, op: int, modrm: int, imm: int) -> list[int]:
+    out: list[int] = x_fp_entry()
+    head: list[int] = [0x0F, 0xAE, 0x59, 52, 0xD9, 0x79, 56]         # stmxcsr, fnstcw (host)
+    for a in head:
+        out.append(a)
+    if fpu:
+        out.append(0xDD)                                             # frstor [rcx+64]
+        out.append(0x61)
+        out.append(FP_IMG)
+    pre: list[int] = [0x0F, 0xAE, 0x51, FP_MXCSR,                    # ldmxcsr (guest)
+                      0xF3, 0x0F, 0x6F, 0x41, FP_DST, 0xF3, 0x0F, 0x6F, 0x49, FP_SRC,
+                      0x48, 0x8B, 0x41, FP_GPR, 0xFF, 0x71, FP_FLAGS, 0x9D]
+    for b in pre:
+        out.append(b)
+    if pfx == 1:
+        out.append(0x66)
+    elif pfx == 2:
+        out.append(0xF3)
+    elif pfx == 3:
+        out.append(0xF2)
+    if wide:
+        out.append(0x48)
+    if escape:
+        out.append(0x0F)
+    out.append(op)
+    if modrm >= 0:
+        out.append(modrm)
+        if (modrm >> 6) == 1:
+            out.append(FP_SRC)                                       # [rcx+16]
+    if imm >= 0:
+        out.append(imm & 255)
+    post: list[int] = [0x9C, 0x41, 0x58, 0x4C, 0x89, 0x41, FP_FLAGS, 0x48, 0x89, 0x41, FP_GPR,
+                       0xF3, 0x0F, 0x7F, 0x41, FP_DST, 0x0F, 0xAE, 0x59, FP_MXCSR]
+    for c in post:
+        out.append(c)
+    if fpu:
+        out.append(0xDD)                                             # fnsave [rcx+64]
+        out.append(0x71)
+        out.append(FP_IMG)
+    tail: list[int] = [0xD9, 0x69, 56, 0x0F, 0xAE, 0x51, 52, 0xC3]   # fldcw, ldmxcsr (host), ret
+    for t in tail:
+        out.append(t)
+    return out
+
+
+def x_stub(fpu: bool, escape: bool, pfx: int, wide: bool, op: int, modrm: int, imm: int) -> int:
+    """Address of the stub for this template; built on first use."""
+    key: int = pfx | (op << 3) | ((modrm + 1) << 11) | ((imm + 1) << 20)
+    if fpu:
+        key = key | (1 << 29)
+    if escape:
+        key = key | (1 << 30)
+    if wide:
+        key = key | (1 << 31)
+    h: int = (key ^ (key >> 7) ^ (key >> 17)) & (FP_HASH - 1)
+    while x_cache.keys[h] != -1:
+        if x_cache.keys[h] == key:
+            return x_cache.slots[h]
+        h = (h + 1) & (FP_HASH - 1)
+    if x_cache.used == FP_SLOTS:
+        i: int = 0
+        while i < FP_HASH:
+            x_cache.keys[i] = -1
+            i += 1
+        x_cache.used = 0
+        h = (key ^ (key >> 7) ^ (key >> 17)) & (FP_HASH - 1)
+    at: int = x_cache.code + x_cache.used * FP_SLOT
+    page: int = at - (at - x_cache.code) % 4096
+    code: list[int] = x_body(fpu, escape, pfx, wide, op, modrm, imm)
+    x_fp_code_write(page, at, code)
+    x_cache.used += 1
+    x_cache.keys[h] = key
+    x_cache.slots[h] = at
+    return at
+
+
+def x_flags_in(cpu: TuCpu) -> None:
+    f: int = 514
+    if cpu.cf:
+        f = f | 1
+    if cpu.pf:
+        f = f | 4
+    if cpu.af:
+        f = f | 16
+    if cpu.zf:
+        f = f | 64
+    if cpu.sf:
+        f = f | 128
+    if cpu.of:
+        f = f | 2048
+    mem.write_u64(x_cache.scratch + FP_FLAGS, f)
+
+
+def x_flags_out(cpu: TuCpu) -> None:
+    f: int = mem.read_u64(x_cache.scratch + FP_FLAGS)
+    cpu.cf = (f & 1) != 0
+    cpu.pf = (f & 4) != 0
+    cpu.af = (f & 16) != 0
+    cpu.zf = (f & 64) != 0
+    cpu.sf = (f & 128) != 0
+    cpu.of = (f & 2048) != 0
+
+
+def x_run(cpu: TuCpu, stub: int) -> int:
+    """Run with the guest MXCSR, all exceptions masked on the host. An exception the guest has
+    unmasked is reported as unsupported and leaves MXCSR unchanged."""
+    s: int = x_cache.scratch
+    mem.write_u32(s + FP_MXCSR, (cpu.mxcsr & 65472) | 8064)
+    x_fp_invoke(stub, s)
+    raised: int = mem.read_u32(s + FP_MXCSR) & 63
+    if (raised & ~(cpu.mxcsr >> 7) & 63) != 0:
+        return TU_FAULT_UNDEF
+    cpu.mxcsr = cpu.mxcsr | raised
+    return TU_OK
+
+
+# ---------------------------------------------------------------- x87 state
+
+def x_img_load(cpu: TuCpu) -> None:
+    s: int = x_cache.scratch + FP_IMG
+    i: int = 0
+    while i < 14:
+        mem.write_u64(s + 8 * i, cpu.fpu[i])
+        i += 1
+
+
+def x_img_save(cpu: TuCpu) -> None:
+    """Commit the scratch image. The host instruction and data pointers are never shown."""
+    s: int = x_cache.scratch + FP_IMG
+    mem.write_u32(s + 12, 0)
+    mem.write_u64(s + 16, 0)
+    mem.write_u16(s + 24, 0)
+    i: int = 0
+    while i < 14:
+        cpu.fpu[i] = mem.read_u64(s + 8 * i)
+        i += 1
+
+
+def x_img_pending() -> bool:
+    """An unmasked exception flag is set in the scratch image."""
+    s: int = x_cache.scratch + FP_IMG
+    return (mem.read_u16(s + 4) & ~mem.read_u16(s) & 63) != 0
+
+
+def x_img_normalize(cpu: TuCpu) -> None:
+    """Let the host recompute tags and summary bits of an edited scratch image (FNSTSW AX body,
+    which never traps)."""
+    mem.write_u32(x_cache.scratch + FP_MXCSR, 8064)
+    x_fp_invoke(x_stub(True, False, 0, False, 0xDF, 0xE0, -1), x_cache.scratch)
+    x_img_save(cpu)

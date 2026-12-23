@@ -1,0 +1,549 @@
+"""Bounded PE32+ parser (x86-64 and ARM64): headers, sections, imports, base relocations, TLS.
+
+The file is a host memory block (`mem.alloc`) of `size` bytes. Malformed input sets `TuPe.error`;
+every offset is checked before it is read, so nothing traps. No Win32 behaviour is emulated.
+"""
+import mem
+
+from tigruniversal.tu_types import TU_PROT_R, TU_PROT_W, TU_PROT_X
+from tigruniversal.tu_gmem import TU_ADDR_MAX, TU_MEM_LIMIT, TU_PAGE
+from tigruniversal.tu_elf64 import tu_file_range_ok
+
+TU_PE_AMD64: int = 34404
+TU_PE_ARM64: int = 43620
+TU_PE_RELOCS_STRIPPED: int = 1
+TU_PE_DLL: int = 8192
+
+TU_PE_DIR_IMPORT: int = 1
+TU_PE_DIR_RELOC: int = 5
+TU_PE_DIR_TLS: int = 9
+TU_PE_DIR_DELAY: int = 13
+
+TU_PE_MAX_SECTIONS: int = 96
+TU_PE_MAX_DLLS: int = 1024
+TU_PE_MAX_IMPORTS: int = 65536
+TU_PE_MAX_NAME: int = 4096
+TU_PE_MAX_NAME_BYTES: int = 4194304
+TU_PE_MAX_RELOCS: int = 2097152
+TU_PE_MAX_CALLBACKS: int = 1024
+
+
+class TuPeSection:
+    """`span` is the section's size in memory; `raw_len` of it comes from the file."""
+
+    name: str
+    rva: int
+    vsize: int
+    span: int
+    raw_off: int
+    raw_len: int
+    flags: int
+    prot: int
+
+    def __init__(self, name: str, rva: int, vsize: int, span: int, raw_off: int, raw_len: int, flags: int, prot: int) -> None:
+        self.name = name
+        self.rva = rva
+        self.vsize = vsize
+        self.span = span
+        self.raw_off = raw_off
+        self.raw_len = raw_len
+        self.flags = flags
+        self.prot = prot
+
+
+class TuPeImport:
+    """One IAT slot. `name` is empty for an import by ordinal (`ordinal` >= 0 then)."""
+
+    dll: str
+    name: str
+    ordinal: int
+    hint: int
+    iat_rva: int
+    delayed: bool
+
+    def __init__(self, dll: str, name: str, ordinal: int, hint: int, iat_rva: int, delayed: bool) -> None:
+        self.dll = dll
+        self.name = name
+        self.ordinal = ordinal
+        self.hint = hint
+        self.iat_rva = iat_rva
+        self.delayed = delayed
+
+
+class TuPe:
+    """Parse result. Only meaningful when `error` is empty. All addresses but `image_base` are RVAs."""
+
+    error: str
+    machine: int
+    characteristics: int
+    subsystem: int
+    dll_characteristics: int
+    image_base: int
+    entry_rva: int
+    section_align: int
+    file_align: int
+    size_of_image: int
+    size_of_headers: int
+    stack_reserve: int
+    stack_commit: int
+    heap_reserve: int
+    heap_commit: int
+    dir_rva: list[int]
+    dir_size: list[int]
+    sections: list[TuPeSection]
+    imports: list[TuPeImport]
+    reloc_rvas: list[int]
+    reloc_types: list[int]
+    has_tls: bool
+    tls_start: int
+    tls_end: int
+    tls_index: int
+    tls_zero_fill: int
+    tls_flags: int
+    tls_callbacks: list[int]
+
+    def __init__(self) -> None:
+        self.error = ""
+        self.machine = 0
+        self.characteristics = 0
+        self.subsystem = 0
+        self.dll_characteristics = 0
+        self.image_base = 0
+        self.entry_rva = 0
+        self.section_align = 0
+        self.file_align = 0
+        self.size_of_image = 0
+        self.size_of_headers = 0
+        self.stack_reserve = 0
+        self.stack_commit = 0
+        self.heap_reserve = 0
+        self.heap_commit = 0
+        self.dir_rva = [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]
+        self.dir_size = [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]
+        self.sections = []
+        self.imports = []
+        self.reloc_rvas = []
+        self.reloc_types = []
+        self.has_tls = False
+        self.tls_start = 0
+        self.tls_end = 0
+        self.tls_index = 0
+        self.tls_zero_fill = 0
+        self.tls_flags = 0
+        self.tls_callbacks = []
+
+
+def tu_pe_align(value: int, align: int) -> int:
+    return (value + align - 1) // align * align
+
+
+def tu_pe_power_of_two(v: int) -> bool:
+    return v > 0 and (v & (v - 1)) == 0
+
+
+def tu_pe_prot_of(flags: int) -> int:
+    """Section characteristics (EXECUTE, READ, WRITE) to page permissions; W or X implies R."""
+    prot: int = 0
+    if (flags & 1073741824) != 0:
+        prot = prot | TU_PROT_R
+    if (flags & 2147483648) != 0:
+        prot = prot | TU_PROT_W | TU_PROT_R
+    if (flags & 536870912) != 0:
+        prot = prot | TU_PROT_X | TU_PROT_R
+    return prot
+
+
+class TuPeReader:
+    """Reads the image by RVA, as the loader would see it (zero beyond a section's file data).
+
+    `ok` turns False on any read outside the headers and sections.
+    """
+
+    data: int
+    size: int
+    pe: TuPe
+    ok: bool
+    last: int
+    name_bytes: int
+
+    def __init__(self, data: int, size: int, pe: TuPe) -> None:
+        self.data = data
+        self.size = size
+        self.pe = pe
+        self.ok = True
+        self.last = 0
+        self.name_bytes = 0
+
+    def byte(self, rva: int) -> int:
+        if rva < 0 or rva >= self.pe.size_of_image:
+            self.ok = False
+            return 0
+        if rva < self.pe.size_of_headers:
+            return mem.read_u8(self.data + rva)
+        count: int = len(self.pe.sections)
+        if self.last < count:
+            c: TuPeSection = self.pe.sections[self.last]
+            if rva >= c.rva and rva - c.rva < c.span:
+                if rva - c.rva < c.raw_len:
+                    return mem.read_u8(self.data + c.raw_off + (rva - c.rva))
+                return 0
+        i: int = 0
+        while i < count:
+            s: TuPeSection = self.pe.sections[i]
+            if rva >= s.rva and rva - s.rva < s.span:
+                self.last = i
+                if rva - s.rva < s.raw_len:
+                    return mem.read_u8(self.data + s.raw_off + (rva - s.rva))
+                return 0
+            i += 1
+        self.ok = False
+        return 0
+
+    def value(self, rva: int, width: int) -> int:
+        """Little-endian; an 8 byte value keeps its bit pattern."""
+        v: int = 0
+        i: int = 0
+        while i < width:
+            b: int = self.byte(rva + i)
+            if i == 7 and b >= 128:
+                b -= 256
+            v = v | (b << (8 * i))
+            i += 1
+        return v
+
+    def text(self, rva: int) -> str:
+        """NUL terminated printable ASCII, "" (and `ok` False) otherwise."""
+        raw: list[u8] = []
+        while len(raw) <= TU_PE_MAX_NAME and self.name_bytes <= TU_PE_MAX_NAME_BYTES:
+            b: int = self.byte(rva + len(raw))
+            if not self.ok:
+                return ""
+            if b == 0:
+                if len(raw) == 0:
+                    break
+                return raw.decode_utf8()
+            if b < 32 or b > 126:
+                break
+            raw.append(u8(b))
+            self.name_bytes += 1
+        self.ok = False
+        return ""
+
+
+def tu_pe_section_name(data: int, at: int) -> str:
+    raw: list[u8] = []
+    i: int = 0
+    while i < 8:
+        b: int = mem.read_u8(data + at + i)
+        if b == 0:
+            break
+        if b < 33 or b > 126:
+            b = 63
+        raw.append(u8(b))
+        i += 1
+    if len(raw) == 0:
+        return ""
+    return raw.decode_utf8()
+
+
+def tu_pe_sections(out: TuPe, data: int, size: int, table: int, count: int) -> None:
+    image_end: int = tu_pe_align(out.size_of_image, TU_PAGE)
+    low: int = out.size_of_headers
+    i: int = 0
+    while i < count:
+        h: int = table + 40 * i
+        vsize: int = mem.read_u32(data + h + 8)
+        rva: int = mem.read_u32(data + h + 12)
+        raw_size: int = mem.read_u32(data + h + 16)
+        raw_off: int = mem.read_u32(data + h + 20)
+        flags: int = mem.read_u32(data + h + 36)
+        span: int = vsize
+        if span == 0:
+            span = raw_size
+        span = tu_pe_align(span, out.section_align)
+        if rva % out.section_align != 0 or rva < low or span > image_end - rva:
+            out.error = "section " + str(i) + " is misaligned, overlapping or outside the image"
+            return
+        if out.section_align >= TU_PAGE:
+            raw_off = raw_off // 512 * 512
+        raw_len: int = min(raw_size, span)
+        if raw_off == 0:
+            raw_len = 0
+        if not tu_file_range_ok(raw_off, raw_len, size):
+            out.error = "section " + str(i) + " data is outside the file"
+            return
+        out.sections.append(TuPeSection(tu_pe_section_name(data, h), rva, vsize, span, raw_off, raw_len, flags, tu_pe_prot_of(flags)))
+        low = rva + span
+        i += 1
+
+
+def tu_pe_thunks(out: TuPe, r: TuPeReader, dll: str, names: int, iat: int, delayed: bool) -> None:
+    """Walk one lookup table; `names` and `iat` are its RVAs."""
+    i: int = 0
+    while True:
+        v: int = r.value(names + 8 * i, 8)
+        if not r.ok:
+            out.error = "import lookup table is outside the image"
+            return
+        if v == 0:
+            return
+        slot: int = iat + 8 * i
+        if slot > out.size_of_image - 8:
+            out.error = "import address table is outside the image"
+            return
+        if len(out.imports) >= TU_PE_MAX_IMPORTS:
+            out.error = "too many imports"
+            return
+        if v < 0:
+            out.imports.append(TuPeImport(dll, "", v & 65535, 0, slot, delayed))
+        else:
+            if v > 2147483647:
+                out.error = "bad import lookup entry"
+                return
+            hint: int = r.value(v, 2)
+            name: str = r.text(v + 2)
+            if not r.ok:
+                out.error = "bad imported symbol name"
+                return
+            out.imports.append(TuPeImport(dll, name, -1, hint, slot, delayed))
+        i += 1
+
+
+def tu_pe_imports(out: TuPe, r: TuPeReader) -> None:
+    at: int = out.dir_rva[TU_PE_DIR_IMPORT]
+    if at == 0:
+        return
+    i: int = 0
+    while i <= TU_PE_MAX_DLLS:
+        lookup: int = r.value(at + 20 * i, 4)
+        name_rva: int = r.value(at + 20 * i + 12, 4)
+        iat: int = r.value(at + 20 * i + 16, 4)
+        if not r.ok:
+            out.error = "import directory is outside the image"
+            return
+        if name_rva == 0 or iat == 0:
+            return
+        dll: str = r.text(name_rva)
+        if not r.ok:
+            out.error = "bad imported library name"
+            return
+        if lookup == 0:
+            lookup = iat
+        tu_pe_thunks(out, r, dll, lookup, iat, False)
+        if out.error != "":
+            return
+        i += 1
+    out.error = "too many import descriptors"
+
+
+def tu_pe_delay_imports(out: TuPe, r: TuPeReader) -> None:
+    at: int = out.dir_rva[TU_PE_DIR_DELAY]
+    if at == 0:
+        return
+    i: int = 0
+    while i <= TU_PE_MAX_DLLS:
+        attrs: int = r.value(at + 32 * i, 4)
+        name_rva: int = r.value(at + 32 * i + 4, 4)
+        iat: int = r.value(at + 32 * i + 12, 4)
+        names: int = r.value(at + 32 * i + 16, 4)
+        if not r.ok:
+            out.error = "delay import directory is outside the image"
+            return
+        if name_rva == 0:
+            return
+        if (attrs & 1) == 0 or iat == 0 or names == 0:
+            out.error = "unsupported delay import descriptor"
+            return
+        dll: str = r.text(name_rva)
+        if not r.ok:
+            out.error = "bad delay imported library name"
+            return
+        tu_pe_thunks(out, r, dll, names, iat, True)
+        if out.error != "":
+            return
+        i += 1
+    out.error = "too many delay import descriptors"
+
+
+def tu_pe_relocs(out: TuPe, r: TuPeReader) -> None:
+    at: int = out.dir_rva[TU_PE_DIR_RELOC]
+    total: int = out.dir_size[TU_PE_DIR_RELOC]
+    if at == 0 or total == 0:
+        return
+    if at > out.size_of_image or total > out.size_of_image - at:
+        out.error = "relocation directory is outside the image"
+        return
+    done: int = 0
+    while done < total:
+        if total - done < 8:
+            out.error = "truncated relocation block"
+            return
+        page: int = r.value(at + done, 4)
+        block: int = r.value(at + done + 4, 4)
+        if not r.ok or block < 8 or block % 2 != 0 or block > total - done or page % TU_PAGE != 0:
+            out.error = "bad relocation block"
+            return
+        k: int = 8
+        while k < block:
+            entry: int = r.value(at + done + k, 2)
+            kind: int = entry >> 12
+            k += 2
+            if kind == 0:
+                continue
+            if kind != 10 and kind != 3:
+                out.error = "unsupported relocation type " + str(kind)
+                return
+            width: int = 8
+            if kind == 3:
+                width = 4
+            target: int = page + (entry & 4095)
+            if target > out.size_of_image - width:
+                out.error = "relocation target is outside the image"
+                return
+            if len(out.reloc_rvas) >= TU_PE_MAX_RELOCS:
+                out.error = "too many relocations"
+                return
+            out.reloc_rvas.append(target)
+            out.reloc_types.append(kind)
+        if not r.ok:
+            out.error = "relocation directory is outside the image"
+            return
+        done += block
+
+
+def tu_pe_va(out: TuPe, va: int) -> int:
+    """RVA of a preferred-base address inside the image (the end is allowed), else -1."""
+    if va < out.image_base or va >= TU_ADDR_MAX or va - out.image_base > out.size_of_image:
+        return -1
+    return va - out.image_base
+
+
+def tu_pe_tls(out: TuPe, r: TuPeReader) -> None:
+    at: int = out.dir_rva[TU_PE_DIR_TLS]
+    if at == 0:
+        return
+    start: int = r.value(at, 8)
+    end: int = r.value(at + 8, 8)
+    index: int = r.value(at + 16, 8)
+    callbacks: int = r.value(at + 24, 8)
+    zero: int = r.value(at + 32, 4)
+    flags: int = r.value(at + 36, 4)
+    if not r.ok:
+        out.error = "TLS directory is outside the image"
+        return
+    if start != 0 or end != 0:
+        out.tls_start = tu_pe_va(out, start)
+        out.tls_end = tu_pe_va(out, end)
+        if out.tls_start < 0 or out.tls_end < out.tls_start:
+            out.error = "bad TLS template range"
+            return
+    out.tls_index = tu_pe_va(out, index)
+    if out.tls_index < 0 or out.tls_index > out.size_of_image - 4:
+        out.error = "bad TLS index address"
+        return
+    if zero > TU_MEM_LIMIT:
+        out.error = "TLS zero fill is larger than the memory quota"
+        return
+    out.has_tls = True
+    out.tls_zero_fill = zero
+    out.tls_flags = flags
+    if callbacks == 0:
+        return
+    table: int = tu_pe_va(out, callbacks)
+    if table < 0:
+        out.error = "bad TLS callback table address"
+        return
+    while len(out.tls_callbacks) <= TU_PE_MAX_CALLBACKS:
+        va: int = r.value(table + 8 * len(out.tls_callbacks), 8)
+        if not r.ok:
+            out.error = "TLS callback table is outside the image"
+            return
+        if va == 0:
+            return
+        rva: int = tu_pe_va(out, va)
+        if rva < 0 or rva >= out.size_of_image:
+            out.error = "TLS callback is outside the image"
+            return
+        out.tls_callbacks.append(rva)
+    out.error = "too many TLS callbacks"
+
+
+def tu_pe_parse(data: int, size: int) -> TuPe:
+    out: TuPe = TuPe()
+    if size < 64 or mem.read_u16(data) != 23117:
+        out.error = "not a PE file (no MZ header)"
+        return out
+    pe: int = mem.read_u32(data + 60)
+    if not tu_file_range_ok(pe, 24, size) or mem.read_u32(data + pe) != 17744:
+        out.error = "PE signature is missing"
+        return out
+    out.machine = mem.read_u16(data + pe + 4)
+    if out.machine != TU_PE_AMD64 and out.machine != TU_PE_ARM64:
+        out.error = "machine is neither x86-64 nor ARM64"
+        return out
+    count: int = mem.read_u16(data + pe + 6)
+    opt_size: int = mem.read_u16(data + pe + 20)
+    out.characteristics = mem.read_u16(data + pe + 22)
+    if (out.characteristics & 2) == 0:
+        out.error = "not an executable image"
+        return out
+    opt: int = pe + 24
+    if opt_size < 112 or not tu_file_range_ok(opt, opt_size, size):
+        out.error = "optional header is truncated"
+        return out
+    if mem.read_u16(data + opt) != 523:
+        out.error = "not PE32+"
+        return out
+    out.entry_rva = mem.read_u32(data + opt + 16)
+    out.image_base = mem.read_i64(data + opt + 24)
+    out.section_align = mem.read_u32(data + opt + 32)
+    out.file_align = mem.read_u32(data + opt + 36)
+    out.size_of_image = mem.read_u32(data + opt + 56)
+    out.size_of_headers = mem.read_u32(data + opt + 60)
+    out.subsystem = mem.read_u16(data + opt + 68)
+    out.dll_characteristics = mem.read_u16(data + opt + 70)
+    out.stack_reserve = mem.read_i64(data + opt + 72)
+    out.stack_commit = mem.read_i64(data + opt + 80)
+    out.heap_reserve = mem.read_i64(data + opt + 88)
+    out.heap_commit = mem.read_i64(data + opt + 96)
+    if not tu_pe_power_of_two(out.section_align) or not tu_pe_power_of_two(out.file_align) or out.file_align > out.section_align:
+        out.error = "bad section or file alignment"
+        return out
+    if out.size_of_image < 1 or out.size_of_image > TU_MEM_LIMIT:
+        out.error = "image size is zero or larger than the memory quota"
+        return out
+    if out.image_base < 0 or out.image_base % 65536 != 0 or out.image_base > TU_ADDR_MAX - TU_MEM_LIMIT:
+        out.error = "bad image base"
+        return out
+    if count > TU_PE_MAX_SECTIONS:
+        out.error = "too many sections"
+        return out
+    table: int = opt + opt_size
+    if not tu_file_range_ok(table, 40 * count, size):
+        out.error = "section table is outside the file"
+        return out
+    if out.size_of_headers < table + 40 * count or out.size_of_headers > size or out.size_of_headers > out.size_of_image:
+        out.error = "bad size of headers"
+        return out
+    if out.entry_rva >= out.size_of_image:
+        out.error = "entry point is outside the image"
+        return out
+    dirs: int = mem.read_u32(data + opt + 108)
+    dirs = min(dirs, min(16, (opt_size - 112) // 8))
+    i: int = 0
+    while i < dirs:
+        out.dir_rva[i] = mem.read_u32(data + opt + 112 + 8 * i)
+        out.dir_size[i] = mem.read_u32(data + opt + 116 + 8 * i)
+        i += 1
+    tu_pe_sections(out, data, size, table, count)
+    if out.error != "":
+        return out
+    r: TuPeReader = TuPeReader(data, size, out)
+    tu_pe_imports(out, r)
+    if out.error == "":
+        tu_pe_delay_imports(out, r)
+    if out.error == "":
+        tu_pe_relocs(out, r)
+    if out.error == "":
+        tu_pe_tls(out, r)
+    return out

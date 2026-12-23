@@ -1,0 +1,316 @@
+"""Typed FFI signatures (tigruniversal/docs/FFI.md). Anything not spelled out here is rejected."""
+
+TU_T_VOID: int = 0
+TU_T_INT: int = 1
+TU_T_F32: int = 2
+TU_T_F64: int = 3
+TU_T_CSTR: int = 4
+TU_T_BUF: int = 5
+TU_T_HANDLE: int = 6
+TU_T_CLOSE: int = 7
+TU_T_CALLBACK: int = 8
+TU_T_STRUCT: int = 9
+
+TU_BUF_IN: int = 1
+TU_BUF_OUT: int = 2
+
+# Win64 argument slots of one host call.
+TU_FFI_SLOTS: int = 16
+TU_FFI_STRUCT_MAX: int = 64
+
+
+class TuType:
+    """`size` is the byte size of a scalar or struct. A buffer length is term1 * term2, each a
+    constant or (when `arg >= 0`) the value of that argument. `params`/`ret` describe a callback,
+    `params` the fields of a struct."""
+
+    kind: int
+    size: int
+    signed: bool
+    name: str
+    direction: int
+    arg1: int
+    const1: int
+    arg2: int
+    const2: int
+    params: list[TuType]
+    offsets: list[int]
+    ret: list[TuType]
+
+    def __init__(self, kind: int, size: int) -> None:
+        self.kind = kind
+        self.size = size
+        self.signed = False
+        self.name = ""
+        self.direction = 0
+        self.arg1 = -1
+        self.const1 = 0
+        self.arg2 = -1
+        self.const2 = 1
+        self.params = []
+        self.offsets = []
+        self.ret = []
+
+
+class TuSig:
+    params: list[TuType]
+    ret: TuType
+    error: str
+
+    def __init__(self) -> None:
+        self.params = []
+        self.ret = TuType(TU_T_VOID, 0)
+        self.error = ""
+
+
+def tu_ffi_squeeze(text: str) -> str:
+    """Without blanks: the form signatures are compared in."""
+    out: str = ""
+    for c in text:
+        if c != " " and c != "\t" and c != "\r":
+            out = out + c
+    return out
+
+
+def tu_ffi_number(text: str) -> int:
+    """Decimal of at most 9 digits, or -1."""
+    if len(text) == 0 or len(text) > 9:
+        return -1
+    value: int = 0
+    for c in text:
+        d: int = ord(c) - 48
+        if d < 0 or d > 9:
+            return -1
+        value = value * 10 + d
+    return value
+
+
+def tu_ffi_identifier(text: str) -> bool:
+    if len(text) == 0 or len(text) > 128:
+        return False
+    for c in text:
+        o: int = ord(c)
+        if not ((o >= 48 and o <= 57) or (o >= 65 and o <= 90) or (o >= 97 and o <= 122) or o == 95):
+            return False
+    return True
+
+
+def tu_ffi_close_of(text: str, open_at: int) -> int:
+    """Position of the bracket closing the one at `open_at`, or -1."""
+    depth: int = 0
+    i: int = open_at
+    while i < len(text):
+        c: str = text[i:i + 1]
+        if c == "(" or c == "{":
+            depth += 1
+        elif c == ")" or c == "}":
+            depth -= 1
+            if depth == 0:
+                return i
+        i += 1
+    return -1
+
+
+def tu_ffi_split(text: str) -> list[str]:
+    """Split at top level commas; "" gives no parts."""
+    parts: list[str] = []
+    if text == "":
+        return parts
+    depth: int = 0
+    start: int = 0
+    i: int = 0
+    while i < len(text):
+        c: str = text[i:i + 1]
+        if c == "(" or c == "{":
+            depth += 1
+        elif c == ")" or c == "}":
+            depth -= 1
+        elif c == "," and depth == 0:
+            parts.append(text[start:i])
+            start = i + 1
+        i += 1
+    parts.append(text[start:len(text)])
+    return parts
+
+
+def tu_ffi_scalar(text: str) -> TuType:
+    """i8..u64, f32, f64; kind TU_T_VOID when `text` is none of them."""
+    if text == "f32":
+        return TuType(TU_T_F32, 4)
+    if text == "f64":
+        return TuType(TU_T_F64, 8)
+    head: str = text[0:1]
+    tail: str = text[1:len(text)]
+    size: int = 0
+    if tail == "8":
+        size = 1
+    elif tail == "16":
+        size = 2
+    elif tail == "32":
+        size = 4
+    elif tail == "64":
+        size = 8
+    if size == 0 or (head != "i" and head != "u"):
+        return TuType(TU_T_VOID, 0)
+    t: TuType = TuType(TU_T_INT, size)
+    t.signed = head == "i"
+    return t
+
+
+def tu_ffi_struct(body: str) -> TuType:
+    """Fields of scalars with natural alignment; kind TU_T_VOID when unsupported."""
+    t: TuType = TuType(TU_T_STRUCT, 0)
+    end: int = 0
+    widest: int = 1
+    for part in tu_ffi_split(body):
+        f: TuType = tu_ffi_scalar(part)
+        if f.kind == TU_T_VOID:
+            return TuType(TU_T_VOID, 0)
+        at: int = (end + f.size - 1) // f.size * f.size
+        t.offsets.append(at)
+        end = at + f.size
+        widest = max(widest, f.size)
+        t.params.append(f)
+        if end > TU_FFI_STRUCT_MAX:
+            return TuType(TU_T_VOID, 0)
+    if len(t.params) == 0:
+        return TuType(TU_T_VOID, 0)
+    t.size = (end + widest - 1) // widest * widest
+    return t
+
+
+def tu_ffi_term(t: TuType, text: str, second: bool) -> bool:
+    arg: int = -1
+    value: int = 0
+    if text.startswith("$"):
+        arg = tu_ffi_number(text[1:len(text)])
+        if arg < 0:
+            return False
+    else:
+        value = tu_ffi_number(text)
+        if value < 0:
+            return False
+    if second:
+        t.arg2 = arg
+        t.const2 = value
+    else:
+        t.arg1 = arg
+        t.const1 = value
+    return True
+
+
+def tu_ffi_buffer(direction: int, length: str) -> TuType:
+    t: TuType = TuType(TU_T_BUF, 0)
+    t.direction = direction
+    star: int = length.find("*")
+    ok: bool = False
+    if star < 0:
+        ok = tu_ffi_term(t, length, False)
+    else:
+        ok = tu_ffi_term(t, length[0:star], False) and tu_ffi_term(t, length[star + 1:len(length)], True)
+    if not ok:
+        return TuType(TU_T_VOID, 0)
+    return t
+
+
+def tu_ffi_type(text: str) -> TuType:
+    """One parameter type, kind TU_T_VOID when unknown. Callbacks are parsed by the caller."""
+    if text == "cstr":
+        return TuType(TU_T_CSTR, 0)
+    if text.startswith("{") and text.endswith("}"):
+        return tu_ffi_struct(text[1:len(text) - 1])
+    if text.startswith("in(") and text.endswith(")"):
+        return tu_ffi_buffer(TU_BUF_IN, text[3:len(text) - 1])
+    if text.startswith("out(") and text.endswith(")"):
+        return tu_ffi_buffer(TU_BUF_OUT, text[4:len(text) - 1])
+    if text.startswith("inout(") and text.endswith(")"):
+        return tu_ffi_buffer(TU_BUF_IN | TU_BUF_OUT, text[6:len(text) - 1])
+    if text.startswith("handle:") or text.startswith("close:"):
+        colon: int = text.find(":")
+        name: str = text[colon + 1:len(text)]
+        if not tu_ffi_identifier(name):
+            return TuType(TU_T_VOID, 0)
+        h: TuType = TuType(TU_T_CLOSE if text.startswith("close:") else TU_T_HANDLE, 8)
+        h.name = name
+        return h
+    return tu_ffi_scalar(text)
+
+
+def tu_ffi_lengths_ok(t: TuType, outer: list[TuType]) -> bool:
+    """Length terms must name integer arguments."""
+    for a in [t.arg1, t.arg2]:
+        if a >= len(outer):
+            return False
+        if a >= 0 and outer[a].kind != TU_T_INT:
+            return False
+    return True
+
+
+def tu_ffi_callback(text: str) -> TuType:
+    """cb(params)->ret: register scalars and in(..) pointers only."""
+    bad: TuType = TuType(TU_T_VOID, 0)
+    close: int = tu_ffi_close_of(text, 2)
+    if close < 0 or text[close + 1:close + 3] != "->":
+        return bad
+    t: TuType = TuType(TU_T_CALLBACK, 8)
+    ints: int = 0
+    floats: int = 0
+    for part in tu_ffi_split(text[3:close]):
+        p: TuType = tu_ffi_type(part)
+        if p.kind == TU_T_INT or (p.kind == TU_T_BUF and p.direction == TU_BUF_IN):
+            ints += 1
+        elif p.kind == TU_T_F32 or p.kind == TU_T_F64:
+            floats += 1
+        else:
+            return bad
+        t.params.append(p)
+    result: str = text[close + 3:len(text)]
+    r: TuType = TuType(TU_T_VOID, 0)
+    if result != "void":
+        r = tu_ffi_scalar(result)
+        if r.kind == TU_T_VOID:
+            return bad
+    t.ret.append(r)
+    if ints > 6 or floats > 8 or len(t.params) > TU_FFI_SLOTS:
+        return bad
+    return t
+
+
+def tu_ffi_parse(text: str) -> TuSig:
+    s: TuSig = TuSig()
+    sig: str = tu_ffi_squeeze(text)
+    if sig.find("...") >= 0:
+        s.error = "variadic functions are not supported"
+        return s
+    if not sig.startswith("("):
+        s.error = "signature must be (params)->result"
+        return s
+    close: int = tu_ffi_close_of(sig, 0)
+    if close < 0 or sig[close + 1:close + 3] != "->":
+        s.error = "signature must be (params)->result"
+        return s
+    for part in tu_ffi_split(sig[1:close]):
+        p: TuType = tu_ffi_callback(part) if part.startswith("cb(") else tu_ffi_type(part)
+        if p.kind == TU_T_VOID:
+            s.error = "unsupported parameter type: " + part
+            return s
+        s.params.append(p)
+    result: str = sig[close + 3:len(sig)]
+    if result != "void":
+        r: TuType = tu_ffi_type(result)
+        if r.kind != TU_T_INT and r.kind != TU_T_F32 and r.kind != TU_T_F64 and r.kind != TU_T_HANDLE and r.kind != TU_T_STRUCT:
+            s.error = "unsupported result type: " + result
+            return s
+        s.ret = r
+    for p in s.params:
+        if p.kind == TU_T_BUF and not tu_ffi_lengths_ok(p, s.params):
+            s.error = "buffer length must name an integer argument"
+            return s
+        if p.kind == TU_T_CALLBACK:
+            for q in p.params:
+                if q.kind == TU_T_BUF and not tu_ffi_lengths_ok(q, s.params):
+                    s.error = "buffer length must name an integer argument"
+                    return s
+    if len(s.params) >= TU_FFI_SLOTS:
+        s.error = "too many parameters"
+    return s

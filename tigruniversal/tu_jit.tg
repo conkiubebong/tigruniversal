@@ -1,0 +1,1337 @@
+"""x86-64 to x86-64 block translator (`--engine dbt`). The dispatcher is in tu_interp.
+
+Guest registers and XMM stay in the storage of `cpu.regs` / `cpu.xmm`; a translated instruction
+loads what it needs into scratch registers, runs the same operation on the host CPU and writes
+the result back. Guest code never runs as it is.
+
+Invariants:
+- Only pages without W are translated (tu_decode keeps track of them and flushes on change).
+- Every guest address goes through a software TLB filled from the region table, so generated
+  code never faults. Anything unusual (miss that cannot be filled, fault, rare instruction)
+  leaves the block before changing guest state and the interpreter executes that instruction.
+- Guest flags are in the context at every instruction boundary where they can be observed.
+- The code cache is never writable and executable at the same time.
+"""
+import mem
+
+from tigruniversal.tu_types import TuCpu, TU_OK, TU_PROT_R, TU_PROT_W
+from tigruniversal.tu_gmem import TuMem
+from tigruniversal.tu_decode import TuInsn, x_decode, x_code_stable
+from tigruniversal.tu_fp_host import x_fp_entry
+
+# Context offsets.
+J_REGS: int = 0
+J_XMM: int = 8
+J_FLAGS: int = 16       # byte 0 = OF, byte 1 = SF:ZF:0:AF:0:PF:1:CF (LAHF layout)
+J_RIP: int = 24
+J_BUDGET: int = 32
+J_REASON: int = 40
+J_RESUME: int = 48
+J_ENTRY: int = 56
+J_HOSTMX: int = 64
+J_MXCSR: int = 72
+J_FS: int = 80
+J_GS: int = 88
+J_ADDR: int = 96
+J_NEED: int = 104       # permission * 256 + size
+J_REFUND: int = 112
+J_TLB_R: int = 256      # 1024 tags, then 1024 addends
+J_TLB_RA: int = 8448
+J_TLB_W: int = 16640
+J_TLB_WA: int = 24832
+J_JT: int = 33024       # 16384 guest addresses, then 16384 host addresses
+J_JC: int = 164096
+J_SIZE: int = 295168
+
+# Exit reasons.
+J_NEXT: int = 1
+J_SPENT: int = 2
+J_MISS: int = 3
+J_STEP: int = 4
+
+J_CACHE: int = 16777216
+J_BLOCK_MAX: int = 64
+
+
+@extern("C", indirect=True)
+def x_jit_invoke(code: int, context: int) -> int:
+    pass
+
+
+class TuInfo:
+    """How one instruction uses the flags and whether it can leave the block."""
+
+    ok: bool
+    reads: bool
+    kills: bool
+    exits: bool
+    ends: bool
+
+    def __init__(self) -> None:
+        self.ok = True
+        self.reads = False
+        self.kills = False
+        self.exits = False
+        self.ends = False
+
+
+class TuJit:
+    ctx: int
+    cache: int
+    used: int
+    base_used: int
+    enter: int
+    leave: int
+    blocks: dict[int, int]
+    out: list[int]
+    at: int              # host address of out[0]
+    rip: int             # instruction being translated
+    index: int           # its position in the block
+    count: int           # instructions in the block
+    miss_at: list[int]   # (position of rel32, address, need, refund, rip, retry offset) per miss
+    step_at: list[int]   # (position of rel32, refund, rip) per conditional interpreter exit
+    retry: int
+    live: bool
+
+    def __init__(self) -> None:
+        self.ctx = mem.alloc(J_SIZE)
+        mem.fill(self.ctx, 0, J_SIZE)
+        self.cache = mem.map(J_CACHE, 3)
+        self.blocks = {}
+        self.out = []
+        self.miss_at = []
+        self.step_at = []
+        self.rip = 0
+        self.index = 0
+        self.count = 0
+        self.retry = 0
+        self.live = True
+        self.at = self.cache
+        self.enter = self.cache
+        # entry: save the callee-saved registers, load r15/r14/r13 and MXCSR, jump to the block
+        self.b(x_fp_entry())                                # argument into rcx on System V hosts
+        self.b([0x53, 0x55, 0x56, 0x57, 0x41, 0x54, 0x41, 0x55, 0x41, 0x56, 0x41, 0x57])
+        self.b([0x49, 0x89, 0xCF])                          # mov r15, rcx
+        self.b([0x4D, 0x8B, 0xB7])                          # mov r14, [r15+J_REGS]
+        self.d32(J_REGS)
+        self.b([0x4D, 0x8B, 0xAF])                          # mov r13, [r15+J_XMM]
+        self.d32(J_XMM)
+        self.b([0x41, 0x0F, 0xAE, 0x9F])                    # stmxcsr [r15+J_HOSTMX]
+        self.d32(J_HOSTMX)
+        self.b([0x41, 0x0F, 0xAE, 0x97])                    # ldmxcsr [r15+J_MXCSR]
+        self.d32(J_MXCSR)
+        self.b([0x41, 0xFF, 0xA7])                          # jmp [r15+J_ENTRY]
+        self.d32(J_ENTRY)
+        self.leave = self.cache + len(self.out)
+        self.b([0x41, 0x0F, 0xAE, 0x9F])                    # stmxcsr [r15+J_MXCSR]
+        self.d32(J_MXCSR)
+        self.b([0x41, 0x0F, 0xAE, 0x97])                    # ldmxcsr [r15+J_HOSTMX]
+        self.d32(J_HOSTMX)
+        self.b([0x41, 0x5F, 0x41, 0x5E, 0x41, 0x5D, 0x41, 0x5C, 0x5F, 0x5E, 0x5D, 0x5B, 0xC3])
+        i: int = 0
+        while i < len(self.out):
+            mem.write_u8(self.cache + i, self.out[i])
+            i += 1
+        self.base_used = (len(self.out) + 15) // 16 * 16
+        self.used = self.base_used
+        mem.protect(self.cache, J_CACHE, 5)
+        self.flush()
+
+    def flush(self) -> None:
+        """Forget every translation."""
+        self.blocks = {}
+        self.used = self.base_used
+        mem.fill(self.ctx + J_JT, 255, 131072)
+
+    def flush_tlb(self) -> None:
+        mem.fill(self.ctx + J_TLB_R, 255, 8192)
+        mem.fill(self.ctx + J_TLB_W, 255, 8192)
+
+    def fill_tlb(self, m: TuMem) -> bool:
+        """Serve the last miss; False when the interpreter has to execute the instruction."""
+        addr: int = mem.read_i64(self.ctx + J_ADDR)
+        need: int = mem.read_i64(self.ctx + J_NEED)
+        size: int = need & 255
+        prot: int = need >> 8
+        if (addr & 4095) + size > 4096:
+            return False
+        i: int = m.find(addr)
+        if i < 0 or (m.regions[i].prot & prot) != prot:
+            return False
+        page: int = addr & -4096
+        slot: int = 8 * ((addr >> 12) & 1023)
+        tags: int = J_TLB_R
+        adds: int = J_TLB_RA
+        if (prot & TU_PROT_W) != 0:
+            tags = J_TLB_W
+            adds = J_TLB_WA
+        mem.write_u64(self.ctx + tags + slot, page)
+        mem.write_u64(self.ctx + adds + slot, m.regions[i].host - m.regions[i].base)
+        return True
+
+    # ------------------------------------------------------------ bytes
+
+    def b(self, data: list[int]) -> None:
+        for v in data:
+            self.out.append(v)
+
+    def d8(self, v: int) -> None:
+        self.out.append(v & 255)
+
+    def d32(self, v: int) -> None:
+        self.out.append(v & 255)
+        self.out.append((v >> 8) & 255)
+        self.out.append((v >> 16) & 255)
+        self.out.append((v >> 24) & 255)
+
+    def d64(self, v: int) -> None:
+        self.d32(v)
+        self.d32(v >> 32)
+
+    def here(self) -> int:
+        return self.at + len(self.out)
+
+    def patch(self, pos: int) -> None:
+        """Point the rel32 at out[pos] to the current position."""
+        rel: int = len(self.out) - (pos + 4)
+        self.out[pos] = rel & 255
+        self.out[pos + 1] = (rel >> 8) & 255
+        self.out[pos + 2] = (rel >> 16) & 255
+        self.out[pos + 3] = (rel >> 24) & 255
+
+    def jmp_abs(self, target: int) -> None:
+        self.d8(0xE9)
+        self.d32(target - (self.here() + 4))
+
+    # ------------------------------------------------------------ operands
+    # An r/m operand is (base, off): base 14 = guest registers, 13 = XMM, 15 = context,
+    # 6 = [rsi] (translated guest memory).
+
+    def op(self, pre: int, w: int, code: list[int], reg: int, base: int, off: int) -> None:
+        """[66] [pre] [REX] code modrm; `w` selects 66 (2) or REX.W (8)."""
+        if w == 2:
+            self.d8(0x66)
+        if pre != 0:
+            self.d8(pre)
+        rex: int = 0x40
+        if w == 8:
+            rex = rex | 8
+        if reg >= 8:
+            rex = rex | 4
+        if base >= 8:
+            rex = rex | 1
+        if rex != 0x40:
+            self.d8(rex)
+        self.b(code)
+        mod: int = 0x80
+        if off == 0 and (base & 7) != 5:
+            mod = 0
+        elif off >= -128 and off < 128:
+            mod = 0x40
+        self.d8(mod | ((reg & 7) << 3) | (base & 7))
+        if mod == 0x40:
+            self.d8(off)
+        elif mod == 0x80:
+            self.d32(off)
+
+    def reg_off(self, d: TuInsn, r: int, w: int) -> int:
+        """Offset of guest register `r` in the register file (AH..BH are byte 1 of 0..3)."""
+        if w == 1 and not d.has_rex and r >= 4 and r < 8:
+            return 8 * (r - 4) + 1
+        return 8 * r
+
+    def load(self, host: int, guest: int) -> None:
+        self.op(0, 8, [0x8B], host, 14, 8 * guest)          # mov host, [r14+8*guest]
+
+    def store(self, guest: int, host: int) -> None:
+        self.op(0, 8, [0x89], host, 14, 8 * guest)
+
+    def load_reg(self, d: TuInsn, w: int) -> None:
+        """The reg-field operand into rdx (8 bytes; only the low `w` are meaningful)."""
+        self.op(0, 8, [0x8B], 2, 14, self.reg_off(d, d.reg, w))
+
+    def store_reg(self, d: TuInsn, w: int) -> None:
+        """rdx into the reg-field operand. For w == 4, rdx must already be zero-extended."""
+        off: int = self.reg_off(d, d.reg, w)
+        if w == 1:
+            self.op(0, 1, [0x88], 2, 14, off)
+        elif w == 2:
+            self.op(0, 2, [0x89], 2, 14, off)
+        else:
+            self.op(0, 8, [0x89], 2, 14, off)
+
+    def zero_upper(self, d: TuInsn, w: int, r: int) -> None:
+        """A 32-bit register write clears bits 63:32 (mov imm32 leaves the host flags)."""
+        if w == 4:
+            self.op(0, 4, [0xC7], 0, 14, 8 * r + 4)
+            self.d32(0)
+
+    def done_rm(self, d: TuInsn, w: int) -> None:
+        if not d.is_mem:
+            self.zero_upper(d, w, d.rm)
+
+    def rm_base(self, d: TuInsn) -> int:
+        return 6 if d.is_mem else 14
+
+    def rm_off(self, d: TuInsn, w: int) -> int:
+        return 0 if d.is_mem else self.reg_off(d, d.rm, w)
+
+    # ------------------------------------------------------------ flags
+
+    def flags_in(self) -> None:
+        self.op(0, 2, [0x8B], 0, 15, J_FLAGS)               # mov ax, [ctx]
+        self.b([0x04, 0x7F, 0x9E])                          # add al, 127 (OF); sahf
+
+    def flags_out(self, logic: bool) -> None:
+        if not self.live:
+            return
+        self.b([0x9F, 0x0F, 0x90, 0xC0])                    # lahf; seto al
+        if logic:
+            self.b([0x80, 0xE4, 0xEF])                      # and ah, ~AF
+        self.op(0, 2, [0x89], 0, 15, J_FLAGS)
+
+    def flags_cf_of(self) -> None:
+        """MUL/IMUL: only CF and OF (equal) change."""
+        if not self.live:
+            return
+        self.b([0x0F, 0x90, 0xC0])                          # seto al
+        self.op(0, 1, [0x88], 0, 15, J_FLAGS)
+        self.op(0, 1, [0x80], 4, 15, J_FLAGS + 1)           # and byte, ~CF
+        self.d8(0xFE)
+        self.op(0, 1, [0x08], 0, 15, J_FLAGS + 1)           # or byte, al
+
+    # ------------------------------------------------------------ memory
+
+    def address(self, d: TuInsn, segment: bool) -> None:
+        """Effective address of `d` into rsi."""
+        if d.rip_rel or d.base < 0 and d.index < 0:
+            off: int = d.disp
+            if d.rip_rel:
+                off = int(i64(off).wrapping_add(i64(d.next)))
+            elif d.moffs:
+                off = d.imm
+            if d.p67:
+                off = off & 4294967295
+            self.b([0x48, 0xBE])                            # mov rsi, imm64
+            self.d64(off)
+        else:
+            if d.base >= 0:
+                self.load(6, d.base)
+            else:
+                self.b([0x31, 0xF6])                        # xor esi, esi
+            if d.index >= 0:
+                self.load(0, d.index)
+                self.b([0x48, 0x8D, 0x34, (d.scale << 6) | 6])   # lea rsi, [rsi+rax*s]
+            if d.disp != 0:
+                self.b([0x48, 0x8D, 0xB6])
+                self.d32(d.disp)
+            if d.p67:
+                self.b([0x89, 0xF6])                        # mov esi, esi
+        if segment and d.seg == 0x64:
+            self.op(0, 8, [0x03], 6, 15, J_FS)
+        elif segment and d.seg == 0x65:
+            self.op(0, 8, [0x03], 6, 15, J_GS)
+
+    def translate(self, prot: int, size: int) -> None:
+        """Guest address in rsi to a host address in rsi; clobbers rax, rdi and host flags."""
+        tags: int = J_TLB_R
+        adds: int = J_TLB_RA
+        if (prot & TU_PROT_W) != 0:
+            tags = J_TLB_W
+            adds = J_TLB_WA
+        self.b([0x48, 0x89, 0xF0, 0x48, 0xC1, 0xE8, 0x0C, 0x25, 0xFF, 0x03, 0x00, 0x00])
+        self.b([0x48, 0x8D, 0x7E, size - 1, 0x48, 0x81, 0xE7, 0x00, 0xF0, 0xFF, 0xFF])
+        self.b([0x49, 0x3B, 0xBC, 0xC7])                    # cmp rdi, [r15+rax*8+tags]
+        self.d32(tags)
+        self.b([0x0F, 0x85])
+        self.miss_at.append(len(self.out))
+        self.miss_at.append(prot * 256 + size)
+        self.miss_at.append(self.count - self.index)
+        self.miss_at.append(self.rip)
+        self.miss_at.append(self.retry)
+        self.d32(0)
+        self.b([0x49, 0x03, 0xB4, 0xC7])                    # add rsi, [r15+rax*8+adds]
+        self.d32(adds)
+
+    def rm_ready(self, d: TuInsn, prot: int, size: int) -> None:
+        if d.is_mem:
+            self.address(d, True)
+            self.translate(prot, size)
+
+    def step_if(self, cc: int) -> None:
+        """Hand the instruction to the interpreter when host condition `cc` holds."""
+        self.b([0x0F, 0x80 + cc])
+        self.step_at.append(len(self.out))
+        self.step_at.append(self.count - self.index)
+        self.step_at.append(self.rip)
+        self.d32(0)
+
+    def set_context(self, off: int, value: int) -> None:
+        self.op(0, 8, [0xC7], 0, 15, off)
+        self.d32(value)
+
+    def step_exit(self, refund: int, rip: int) -> None:
+        if refund != 0:
+            self.op(0, 8, [0x81], 0, 15, J_BUDGET)          # add qword [budget], refund
+            self.d32(refund)
+        self.b([0x48, 0xB8])
+        self.d64(rip)
+        self.op(0, 8, [0x89], 0, 15, J_RIP)
+        self.set_context(J_REASON, J_STEP)
+        self.jmp_abs(self.leave)
+
+    # ------------------------------------------------------------ control transfer
+
+    def go_rax(self) -> None:
+        """Continue at the guest address in rax: chain if translated, else return."""
+        self.op(0, 8, [0x89], 0, 15, J_RIP)
+        self.b([0x89, 0xC2, 0x81, 0xE2, 0xFF, 0x3F, 0x00, 0x00])    # mov edx, eax; and edx, 16383
+        self.b([0x49, 0x3B, 0x84, 0xD7])                    # cmp rax, [r15+rdx*8+J_JT]
+        self.d32(J_JT)
+        self.b([0x75, 0x08, 0x41, 0xFF, 0xA4, 0xD7])        # jne +8; jmp [r15+rdx*8+J_JC]
+        self.d32(J_JC)
+        self.set_context(J_REASON, J_NEXT)
+        self.jmp_abs(self.leave)
+
+    def go(self, target: int) -> None:
+        top: int = target >> 47
+        if top != 0 and top != -1:
+            self.step_exit(self.count - self.index, self.rip)
+            return
+        self.b([0x48, 0xB8])
+        self.d64(target)
+        self.go_rax()
+
+    def canonical_rax(self) -> None:
+        self.b([0x48, 0x89, 0xC2, 0x48, 0xC1, 0xFA, 0x2F, 0x48, 0xFF, 0xC2, 0x48, 0x83, 0xFA, 0x01])
+        self.step_if(7)                                     # ja
+
+    def push_rbx(self) -> None:
+        self.load(6, 4)
+        self.b([0x48, 0x8D, 0x76, 0xF8])                    # lea rsi, [rsi-8]
+        self.translate(TU_PROT_R | TU_PROT_W, 8)
+        self.b([0x48, 0x89, 0x1E])                          # mov [rsi], rbx
+        self.op(0, 8, [0x83], 5, 14, 32)                    # sub qword [rsp], 8
+        self.d8(8)
+
+    # ------------------------------------------------------------ integer instructions
+
+    def alu(self, d: TuInsn, kind: int, w: int, form: int) -> None:
+        """form 0: op r/m, reg. 1: op reg, r/m. 2: op r/m, imm."""
+        logic: bool = kind == 1 or kind == 4 or kind == 6
+        wide: int = 0 if w == 1 else 1
+        need: int = TU_PROT_R
+        if form != 1 and kind != 7:
+            need = TU_PROT_R | TU_PROT_W
+        if form == 2 and d.op < 0x40 or d.op == 0xA8 or d.op == 0xA9:
+            # accumulator forms
+            if kind == 2 or kind == 3:
+                self.flags_in()
+            self.op(0, w, [0x80 + wide], kind, 14, 0)
+            self.imm_for(d, w)
+            self.flags_out(logic)
+            if kind != 7:
+                self.zero_upper(d, w, 0)
+            return
+        self.rm_ready(d, need, w)
+        if form != 2:
+            self.load_reg(d, w)
+        if kind == 2 or kind == 3:
+            self.flags_in()
+        if form == 0:
+            self.op(0, w, [kind * 8 + wide], 2, self.rm_base(d), self.rm_off(d, w))
+            self.flags_out(logic)
+            if kind != 7:
+                self.done_rm(d, w)
+        elif form == 1:
+            self.op(0, w, [kind * 8 + 2 + wide], 2, self.rm_base(d), self.rm_off(d, w))
+            self.flags_out(logic)
+            if kind != 7:
+                self.store_reg(d, w)
+        else:
+            code: int = d.op
+            self.op(0, w, [code], kind, self.rm_base(d), self.rm_off(d, w))
+            if code == 0x81:
+                self.imm_for(d, w)
+            else:
+                self.d8(d.imm)
+            self.flags_out(logic)
+            if kind != 7:
+                self.done_rm(d, w)
+
+    def imm_for(self, d: TuInsn, w: int) -> None:
+        if w == 1:
+            self.d8(d.imm)
+        elif w == 2:
+            self.d8(d.imm)
+            self.d8(d.imm >> 8)
+        else:
+            self.d32(d.imm)
+
+    def shift(self, d: TuInsn) -> None:
+        w: int = d.width
+        if (d.op & 1) == 0:
+            w = 1
+        kind: int = d.reg & 7
+        wide: int = 0 if w == 1 else 1
+        by_cl: bool = d.op == 0xD2 or d.op == 0xD3
+        count: int = d.imm
+        if d.op == 0xD0 or d.op == 0xD1:
+            count = 1
+        c: int = count & (63 if w == 8 else 31)
+        self.rm_ready(d, TU_PROT_R | TU_PROT_W, w)
+        base: int = self.rm_base(d)
+        off: int = self.rm_off(d, w)
+        if by_cl:
+            self.load(1, 1)
+            self.op(0, w, [0xD2 + wide], kind, base, off)
+        elif c != 0:
+            merge: bool = self.live and kind >= 4
+            if self.live and kind < 2:
+                self.flags_in()
+            if merge and kind == 5:
+                # OF of SHR is the sign bit before the shift
+                if w == 8:
+                    self.op(0, 8, [0x8B], 7, base, off)
+                elif w == 4:
+                    self.op(0, 4, [0x8B], 7, base, off)
+                elif w == 2:
+                    self.op(0, 4, [0x0F, 0xB7], 7, base, off)
+                else:
+                    self.op(0, 4, [0x0F, 0xB6], 7, base, off)
+                self.b([0x48, 0xC1, 0xEF, w * 8 - 1])       # shr rdi, bits-1
+            self.op(0, w, [0xC0 + wide], kind, base, off)
+            self.d8(c)
+            if merge:
+                self.b([0x9F])                              # lahf
+                self.op(0, 1, [0x8A], 2, 15, J_FLAGS + 1)   # mov dl, old flags
+                self.b([0x80, 0xE2, 0x10, 0x80, 0xE4, 0xEF, 0x08, 0xD4])    # keep AF
+                if kind == 5:
+                    self.b([0x40, 0x88, 0xF8])              # mov al, dil
+                elif kind == 7:
+                    self.b([0x30, 0xC0])                    # xor al, al
+                else:
+                    self.b([0x88, 0xE0, 0xC0, 0xE8, 0x07, 0x30, 0xE0, 0x24, 0x01])  # al = SF ^ CF
+                self.op(0, 2, [0x89], 0, 15, J_FLAGS)
+            else:
+                self.flags_out(False)
+        self.done_rm(d, w)
+
+    def group3(self, d: TuInsn) -> None:
+        w: int = d.width
+        if d.op == 0xF6:
+            w = 1
+        kind: int = d.reg & 7
+        wide: int = 0 if w == 1 else 1
+        need: int = TU_PROT_R
+        if kind == 2 or kind == 3:
+            need = TU_PROT_R | TU_PROT_W
+        self.rm_ready(d, need, w)
+        base: int = self.rm_base(d)
+        off: int = self.rm_off(d, w)
+        if kind < 2:
+            self.op(0, w, [0xF6 + wide], 0, base, off)
+            self.imm_for(d, w)
+            self.flags_out(True)
+        elif kind == 2:
+            self.op(0, w, [0xF6 + wide], 2, base, off)
+            self.done_rm(d, w)
+        elif kind == 3:
+            self.op(0, w, [0xF6 + wide], 3, base, off)
+            self.flags_out(False)
+            self.done_rm(d, w)
+        elif kind == 4 or kind == 5:
+            self.load(0, 0)
+            self.op(0, w, [0xF7], kind, base, off)
+            self.store(0, 0)
+            self.store(2, 2)
+            self.flags_cf_of()
+        else:
+            self.op(0, w, [0x8B], 1, base, off)             # mov (e|r)cx, divisor
+            self.load(0, 0)
+            self.load(2, 2)
+            if kind == 6:
+                if w == 8:
+                    self.b([0x48])
+                self.b([0x39, 0xCA])                        # cmp rdx, rcx
+                self.step_if(3)                             # jae: #DE (also a zero divisor)
+            else:
+                if w == 8:
+                    self.b([0x48])
+                self.b([0x85, 0xC9])                        # test rcx, rcx
+                self.step_if(4)
+                if w == 8:
+                    self.b([0x48])
+                self.b([0x83, 0xF9, 0xFF])                  # cmp rcx, -1
+                self.step_if(4)
+                if w == 8:
+                    self.b([0x48])
+                self.b([0x89, 0xD3])                        # mov rbx, rdx
+                if w == 8:
+                    self.b([0x48])
+                self.b([0x99])                              # cqo / cdq
+                if w == 8:
+                    self.b([0x48])
+                self.b([0x39, 0xDA])                        # cmp rdx, rbx
+                self.step_if(5)                             # dividend wider than the operand
+            if w == 8:
+                self.b([0x48])
+            self.b([0xF7, 0xF1 if kind == 6 else 0xF9])
+            self.store(0, 0)
+            self.store(2, 2)
+
+    def group5(self, d: TuInsn) -> None:
+        kind: int = d.reg & 7
+        w: int = d.width
+        if d.op == 0xFE:
+            w = 1
+        if kind < 2:
+            self.rm_ready(d, TU_PROT_R | TU_PROT_W, w)
+            self.flags_in()
+            self.op(0, w, [0xFE if w == 1 else 0xFF], kind, self.rm_base(d), self.rm_off(d, w))
+            self.flags_out(False)
+            self.done_rm(d, w)
+            return
+        if d.is_mem:
+            self.rm_ready(d, TU_PROT_R, 8)
+            self.b([0x48, 0x8B, 0x1E])                      # mov rbx, [rsi]
+        else:
+            self.load(3, d.rm)
+        if kind == 6:
+            self.push_rbx()
+            return
+        self.b([0x48, 0x89, 0xD8])                          # mov rax, rbx
+        self.canonical_rax()
+        if kind == 2:
+            self.load(6, 4)
+            self.b([0x48, 0x8D, 0x76, 0xF8])
+            self.translate(TU_PROT_R | TU_PROT_W, 8)
+            self.b([0x48, 0xB8])
+            self.d64(d.next)
+            self.b([0x48, 0x89, 0x06])
+            self.op(0, 8, [0x83], 5, 14, 32)
+            self.d8(8)
+        self.b([0x48, 0x89, 0xD8])
+        self.go_rax()
+
+    def emit_int(self, d: TuInsn) -> None:
+        op: int = d.op
+        w: int = d.width
+        if op < 0x40:
+            form: int = op & 7
+            if (form & 1) == 0:
+                w = 1
+            if form < 2:
+                self.alu(d, op >> 3, w, 0)
+            elif form < 4:
+                self.alu(d, op >> 3, w, 1)
+            else:
+                self.alu(d, op >> 3, w, 2)
+        elif op == 0xA8 or op == 0xA9:
+            # TEST acc, imm
+            w = 1 if op == 0xA8 else w
+            self.op(0, w, [0xF6 if w == 1 else 0xF7], 0, 14, 0)
+            self.imm_for(d, w)
+            self.flags_out(True)
+        elif op >= 0x50 and op <= 0x57:
+            self.load(3, (op & 7) | ((d.rex & 1) << 3))
+            self.push_rbx()
+        elif op >= 0x58 and op <= 0x5F:
+            self.load(6, 4)
+            self.translate(TU_PROT_R, 8)
+            self.b([0x48, 0x8B, 0x1E])
+            self.op(0, 8, [0x83], 0, 14, 32)
+            self.d8(8)
+            self.store((op & 7) | ((d.rex & 1) << 3), 3)
+        elif op == 0x68 or op == 0x6A:
+            self.b([0x48, 0xBB])
+            self.d64(d.imm)
+            self.push_rbx()
+        elif op == 0x63:
+            self.rm_ready(d, TU_PROT_R, 2 if w == 2 else 4)
+            if w == 8:
+                self.op(0, 8, [0x63], 2, self.rm_base(d), self.rm_off(d, 4))
+            else:
+                self.op(0, 4, [0x8B] if w == 4 else [0x0F, 0xB7], 2, self.rm_base(d), self.rm_off(d, 4))
+            self.store_reg(d, w)
+        elif op == 0x69 or op == 0x6B:
+            self.rm_ready(d, TU_PROT_R, w)
+            self.op(0, w, [op], 2, self.rm_base(d), self.rm_off(d, w))
+            if op == 0x6B:
+                self.d8(d.imm)
+            else:
+                self.imm_for(d, w)
+            self.store_reg(d, w)
+            self.flags_cf_of()
+        elif (op >= 0x70 and op <= 0x7F) or (op >= 0x180 and op <= 0x18F):
+            self.flags_in()
+            self.b([0x0F, 0x80 + (op & 15)])
+            taken: int = len(self.out)
+            self.d32(0)
+            self.go(d.next)
+            self.patch(taken)
+            self.go(int(i64(d.next).wrapping_add(i64(d.imm))))
+        elif op == 0xEB or op == 0xE9:
+            self.go(int(i64(d.next).wrapping_add(i64(d.imm))))
+        elif op == 0x80 or op == 0x81 or op == 0x83:
+            if op == 0x80:
+                w = 1
+            self.alu(d, d.reg & 7, w, 2)
+        elif op == 0x84 or op == 0x85:
+            if op == 0x84:
+                w = 1
+            self.rm_ready(d, TU_PROT_R, w)
+            self.load_reg(d, w)
+            self.op(0, w, [op], 2, self.rm_base(d), self.rm_off(d, w))
+            self.flags_out(True)
+        elif op == 0x86 or op == 0x87:
+            if op == 0x86:
+                w = 1
+            self.rm_ready(d, TU_PROT_R | TU_PROT_W, w)
+            self.load_reg(d, w)
+            self.op(0, w, [op], 2, self.rm_base(d), self.rm_off(d, w))
+            self.done_rm(d, w)
+            self.store_reg(d, w)
+        elif op == 0x88 or op == 0x89:
+            if op == 0x88:
+                w = 1
+            self.rm_ready(d, TU_PROT_R | TU_PROT_W, w)
+            self.op(0, 4 if w == 4 else 8, [0x8B], 2, 14, self.reg_off(d, d.reg, w))
+            if d.is_mem:
+                self.op(0, w, [op], 2, 6, 0)
+            elif w == 4:
+                self.store(d.rm, 2)
+            else:
+                self.op(0, w, [op], 2, 14, self.rm_off(d, w))
+        elif op == 0x8A or op == 0x8B:
+            if op == 0x8A:
+                w = 1
+            self.rm_ready(d, TU_PROT_R, w)
+            self.op(0, w, [op], 2, self.rm_base(d), self.rm_off(d, w))
+            self.store_reg(d, w)
+        elif op == 0x8D:
+            self.address(d, False)
+            if w == 4:
+                self.b([0x89, 0xF6])
+            self.b([0x48, 0x89, 0xF2])                      # mov rdx, rsi
+            self.store_reg(d, w)
+        elif op >= 0x90 and op <= 0x97:
+            other: int = (op & 7) | ((d.rex & 1) << 3)
+            if other != 0:
+                self.op(0, 4 if w == 4 else 8, [0x8B], 0, 14, 0)
+                self.op(0, 4 if w == 4 else 8, [0x8B], 2, 14, 8 * other)
+                self.op(0, 2 if w == 2 else 8, [0x89], 2, 14, 0)
+                self.op(0, 2 if w == 2 else 8, [0x89], 0, 14, 8 * other)
+        elif op == 0x98:
+            if w == 8:
+                self.op(0, 8, [0x63], 0, 14, 0)
+            elif w == 4:
+                self.op(0, 4, [0x0F, 0xBF], 0, 14, 0)
+            else:
+                self.op(0, 2, [0x0F, 0xBE], 0, 14, 0)
+            self.op(0, 2 if w == 2 else 8, [0x89], 0, 14, 0)
+        elif op == 0x99:
+            self.load(0, 0)
+            if w == 8:
+                self.b([0x48])
+            self.b([0x99])
+            self.store(2, 2)
+        elif op >= 0xA0 and op <= 0xA3:
+            if (op & 1) == 0:
+                w = 1
+            self.address(d, True)
+            if op < 0xA2:
+                self.translate(TU_PROT_R, w)
+                self.op(0, w, [0x8A if w == 1 else 0x8B], 2, 6, 0)
+                self.op(0, 1 if w == 1 else (2 if w == 2 else 8), [0x88 if w == 1 else 0x89], 2, 14, 0)
+            else:
+                self.translate(TU_PROT_R | TU_PROT_W, w)
+                self.load(2, 0)
+                self.op(0, w, [0x88 if w == 1 else 0x89], 2, 6, 0)
+        elif op >= 0xB0 and op <= 0xBF:
+            r: int = (op & 7) | ((d.rex & 1) << 3)
+            if op < 0xB8:
+                self.op(0, 1, [0xC6], 0, 14, self.reg_off(d, r, 1))
+                self.d8(d.imm)
+            elif w == 2:
+                self.op(0, 2, [0xC7], 0, 14, 8 * r)
+                self.d8(d.imm)
+                self.d8(d.imm >> 8)
+            else:
+                self.b([0x48, 0xB8])
+                self.d64(d.imm & 4294967295 if w == 4 else d.imm)
+                self.store(r, 0)
+        elif op == 0xC0 or op == 0xC1 or (op >= 0xD0 and op <= 0xD3):
+            self.shift(d)
+        elif op == 0xC2 or op == 0xC3:
+            self.load(6, 4)
+            self.translate(TU_PROT_R, 8)
+            self.b([0x48, 0x8B, 0x06])                      # mov rax, [rsi]
+            self.canonical_rax()
+            self.op(0, 8, [0x81], 0, 14, 32)
+            self.d32(8 + (d.imm if op == 0xC2 else 0))
+            self.go_rax()
+        elif op == 0xC6 or op == 0xC7:
+            if op == 0xC6:
+                w = 1
+            self.rm_ready(d, TU_PROT_R | TU_PROT_W, w)
+            if not d.is_mem and w == 4:
+                self.b([0xB8])                              # mov eax, imm32
+                self.d32(d.imm)
+                self.store(d.rm, 0)
+            else:
+                self.op(0, w, [op], 0, self.rm_base(d), self.rm_off(d, w))
+                self.imm_for(d, w)
+        elif op == 0xC9:
+            self.load(6, 5)
+            self.translate(TU_PROT_R, 8)
+            self.b([0x48, 0x8B, 0x06])
+            self.load(2, 5)
+            self.b([0x48, 0x8D, 0x52, 0x08])                # lea rdx, [rdx+8]
+            self.store(4, 2)
+            self.store(5, 0)
+        elif op == 0xE8:
+            target: int = int(i64(d.next).wrapping_add(i64(d.imm)))
+            if (target >> 47) != 0 and (target >> 47) != -1:
+                self.step_exit(self.count - self.index, self.rip)
+                return
+            self.load(6, 4)
+            self.b([0x48, 0x8D, 0x76, 0xF8])
+            self.translate(TU_PROT_R | TU_PROT_W, 8)
+            self.b([0x48, 0xB8])
+            self.d64(d.next)
+            self.b([0x48, 0x89, 0x06])
+            self.op(0, 8, [0x83], 5, 14, 32)
+            self.d8(8)
+            self.go(target)
+        elif op == 0xF5 or op == 0xF8 or op == 0xF9:
+            kind: int = 6 if op == 0xF5 else (4 if op == 0xF8 else 1)
+            self.op(0, 1, [0x80], kind, 15, J_FLAGS + 1)
+            self.d8(0xFE if op == 0xF8 else 1)
+        elif op == 0xF6 or op == 0xF7:
+            self.group3(d)
+        elif op == 0xFE or op == 0xFF:
+            self.group5(d)
+        else:
+            self.emit_0f(d)
+
+    def emit_0f(self, d: TuInsn) -> None:
+        op: int = d.op - 256
+        w: int = d.width
+        if op == 0x0D or (op >= 0x18 and op <= 0x1F):
+            return
+        if op >= 0x40 and op <= 0x4F:
+            self.rm_ready(d, TU_PROT_R, w)
+            self.flags_in()
+            self.op(0, 4 if w == 4 else 8, [0x8B], 2, 14, 8 * d.reg)
+            self.op(0, w, [0x0F, op], 2, self.rm_base(d), self.rm_off(d, w))
+            self.store_reg(d, w)
+        elif op >= 0x90 and op <= 0x9F:
+            self.rm_ready(d, TU_PROT_R | TU_PROT_W, 1)
+            self.flags_in()
+            self.op(0, 1, [0x0F, op], 0, self.rm_base(d), self.rm_off(d, 1))
+        elif op == 0xA3 or op == 0xAB or op == 0xB3 or op == 0xBB or op == 0xBA:
+            if op == 0xBA:
+                self.op(0, w, [0x0F, 0xBA], d.reg & 7, 14, 8 * d.rm)
+                self.d8(d.imm & (w * 8 - 1))
+            else:
+                self.load(2, d.reg)
+                self.b([0x83, 0xE2, w * 8 - 1])             # and edx, bits-1
+                self.op(0, w, [0x0F, op], 2, 14, 8 * d.rm)
+            self.b([0x0F, 0x92, 0xC0])                      # setc al
+            self.op(0, 1, [0x80], 4, 15, J_FLAGS + 1)
+            self.d8(0xFE)
+            self.op(0, 1, [0x08], 0, 15, J_FLAGS + 1)
+            if op != 0xA3 and not (op == 0xBA and (d.reg & 7) == 4):
+                self.done_rm(d, w)
+        elif op == 0xAF:
+            self.rm_ready(d, TU_PROT_R, w)
+            self.op(0, 4 if w == 4 else 8, [0x8B], 2, 14, 8 * d.reg)
+            self.op(0, w, [0x0F, 0xAF], 2, self.rm_base(d), self.rm_off(d, w))
+            self.store_reg(d, w)
+            self.flags_cf_of()
+        elif op == 0xB0 or op == 0xB1:
+            if op == 0xB0:
+                w = 1
+            self.rm_ready(d, TU_PROT_R | TU_PROT_W, w)
+            self.load_reg(d, w)
+            self.load(0, 0)
+            self.op(0, w, [0x0F, op], 2, self.rm_base(d), self.rm_off(d, w))
+            self.b([0x48, 0x89, 0xC3, 0x9F, 0x0F, 0x90, 0xC0])      # mov rbx, rax; lahf; seto al
+            self.op(0, 2, [0x89], 0, 15, J_FLAGS)
+            self.b([0x0F, 0x84])                            # je done: ZF still valid
+            equal: int = len(self.out)
+            self.d32(0)
+            if w == 4:
+                self.b([0x89, 0xD8])                        # mov eax, ebx
+                self.store(0, 0)
+            else:
+                self.op(0, w, [0x88 if w == 1 else 0x89], 3, 14, 0)
+            self.b([0xE9])
+            out: int = len(self.out)
+            self.d32(0)
+            self.patch(equal)
+            self.done_rm(d, w)
+            self.patch(out)
+        elif op == 0xB6 or op == 0xB7 or op == 0xBE or op == 0xBF:
+            sw: int = 1 if (op & 1) == 0 else 2
+            self.rm_ready(d, TU_PROT_R, sw)
+            code: list[int] = [0x0F, op]
+            rex: int = 8 if w == 8 else (2 if w == 2 else 4)
+            if sw == 1 and not d.is_mem:
+                self.op(0, rex, code, 2, 14, self.reg_off(d, d.rm, 1))
+            else:
+                self.op(0, rex, code, 2, self.rm_base(d), self.rm_off(d, sw))
+            self.store_reg(d, w)
+        elif op == 0xBC or op == 0xBD:
+            self.rm_ready(d, TU_PROT_R, w)
+            self.op(0, w, [0x8B], 7, self.rm_base(d), self.rm_off(d, w))
+            if w == 8:
+                self.b([0x48])
+            elif w == 2:
+                self.b([0x66])
+            self.b([0x85, 0xFF, 0x0F, 0x84])                # test rdi, rdi; jz zero
+            zero: int = len(self.out)
+            self.d32(0)
+            if w == 2:
+                self.b([0x66])
+            elif w == 8:
+                self.b([0x48])
+            self.b([0x0F, op, 0xD7])                        # bsf/bsr rdx, rdi
+            self.store_reg(d, w)
+            self.op(0, 1, [0x80], 4, 15, J_FLAGS + 1)
+            self.d8(0xBF)
+            self.b([0xE9])
+            end: int = len(self.out)
+            self.d32(0)
+            self.patch(zero)
+            self.op(0, 1, [0x80], 1, 15, J_FLAGS + 1)
+            self.d8(0x40)
+            self.patch(end)
+        elif op == 0xC0 or op == 0xC1:
+            if op == 0xC0:
+                w = 1
+            self.rm_ready(d, TU_PROT_R | TU_PROT_W, w)
+            self.load_reg(d, w)
+            self.op(0, w, [0x0F, op], 2, self.rm_base(d), self.rm_off(d, w))
+            self.flags_out(False)
+            if d.is_mem:
+                self.store_reg(d, w)
+            else:
+                # same order as the interpreter: the sum wins when both are one register
+                self.done_rm(d, w)
+                if d.reg != d.rm:
+                    self.store_reg(d, w)
+        elif op >= 0xC8 and op <= 0xCF:
+            r: int = (op & 7) | ((d.rex & 1) << 3)
+            self.load(2, r)
+            if w == 8:
+                self.b([0x48])
+            self.b([0x0F, 0xCA])                            # bswap rdx
+            self.store(r, 2)
+
+    # ------------------------------------------------------------ SSE
+
+    def sse_prefix(self, d: TuInsn) -> int:
+        if d.rep != 0:
+            return d.rep
+        return 0x66 if d.p66 else 0
+
+    def sse_form(self, d: TuInsn) -> int:
+        """-1 if not translated, else class * 100 + memory size. Classes: 1 xmm <- xmm/m,
+        2 xmm/m <- xmm, 3 xmm <- gpr/m, 4 gpr/m <- xmm, 5 gpr <- xmm/m, 6 shift by imm8."""
+        op: int = d.op - 256
+        pre: int = self.sse_prefix(d)
+        packed: bool = pre == 0 or pre == 0x66
+        scalar: int = 4 if pre == 0xF3 else 8
+        if op == 0x10 or op == 0x11:
+            size: int = 16 if packed else scalar
+            return (100 if op == 0x10 else 200) + size
+        if op == 0x28 or op == 0x29:
+            return ((100 if op == 0x28 else 200) + 16) if packed else -1
+        if op == 0x2A:
+            return 300 + (8 if (d.rex & 8) != 0 else 4) if not packed else -1
+        if op == 0x2C or op == 0x2D:
+            return 500 + scalar if not packed else -1
+        if op == 0x2E or op == 0x2F:
+            return 100 + (8 if pre == 0x66 else 4) if packed else -1
+        if op == 0x51 or (op >= 0x58 and op <= 0x5F and op != 0x5A and op != 0x5B):
+            return 100 + (16 if packed else scalar)
+        if op >= 0x54 and op <= 0x57:
+            return 116 if packed else -1
+        if op == 0x5A:
+            return 100 + (16 if pre == 0x66 else (8 if pre == 0 else scalar))
+        if op == 0x14 or op == 0x15 or op == 0xC6:
+            return 116 if packed else -1
+        if op == 0x6E:
+            return 300 + (8 if (d.rex & 8) != 0 else 4) if pre == 0x66 else -1
+        if op == 0x6F:
+            return 116 if pre == 0x66 or pre == 0xF3 else -1
+        if op == 0x7F:
+            return 216 if pre == 0x66 or pre == 0xF3 else -1
+        if op == 0x7E:
+            if pre == 0xF3:
+                return 108
+            return 400 + (8 if (d.rex & 8) != 0 else 4) if pre == 0x66 else -1
+        if pre != 0x66:
+            return -1
+        if (op >= 0x60 and op <= 0x6D) or (op >= 0x74 and op <= 0x76) or op == 0x70:
+            return 116
+        if op >= 0x71 and op <= 0x73:
+            ext: int = d.reg & 7
+            good: bool = ext == 2 or ext == 6 or ext == 4 and op != 0x73 or (ext == 3 or ext == 7) and op == 0x73
+            return 600 if good and not d.is_mem else -1
+        if op == 0xD6:
+            return 208
+        if op == 0xD7:
+            return 500 if not d.is_mem else -1
+        if op == 0xD4 or op == 0xD5 or (op >= 0xD8 and op <= 0xE0) or (op >= 0xE3 and op <= 0xE5):
+            return 116
+        if (op >= 0xE8 and op <= 0xEF) or (op >= 0xF4 and op <= 0xF6) or (op >= 0xF8 and op <= 0xFE):
+            return 116
+        return -1
+
+    def xmm_load(self, x: int, size: int, base: int, off: int) -> None:
+        """Zero-extending load of `size` bytes into host XMM `x`."""
+        if size == 16:
+            self.op(0xF3, 4, [0x0F, 0x6F], x, base, off)
+        elif size == 8:
+            self.op(0xF3, 4, [0x0F, 0x7E], x, base, off)
+        else:
+            self.op(0x66, 4, [0x0F, 0x6E], x, base, off)
+
+    def xmm_store(self, x: int, size: int, base: int, off: int) -> None:
+        if size == 16:
+            self.op(0xF3, 4, [0x0F, 0x7F], x, base, off)
+        elif size == 8:
+            self.op(0x66, 4, [0x0F, 0xD6], x, base, off)
+        else:
+            self.op(0x66, 4, [0x0F, 0x7E], x, base, off)
+
+    def emit_sse(self, d: TuInsn) -> None:
+        """XMM0 holds the r/m operand, XMM1 the reg-field operand."""
+        op: int = d.op - 256
+        pre: int = self.sse_prefix(d)
+        form: int = self.sse_form(d)
+        kind: int = form // 100
+        size: int = form % 100
+        rex_w: int = 8 if (d.rex & 8) != 0 else 4
+        if d.is_mem:
+            store: bool = kind == 2 or kind == 4
+            self.address(d, True)
+            unaligned: bool = (op == 0x10 or op == 0x11) or (op == 0x6F or op == 0x7F) and pre == 0xF3
+            if size == 16 and not unaligned:
+                self.b([0x40, 0xF6, 0xC6, 0x0F])            # test sil, 15
+                self.step_if(5)
+            self.translate((TU_PROT_R | TU_PROT_W) if store else TU_PROT_R, size)
+        if kind == 1:
+            self.xmm_load(1, 16, 13, 16 * d.reg)
+            if d.is_mem:
+                self.xmm_load(0, size, 6, 0)
+            else:
+                self.xmm_load(0, 16, 13, 16 * d.rm)
+            if d.is_mem and op == 0x10 and size != 16:
+                self.b([0x66, 0x0F, 0x6F, 0xC8])            # movdqa xmm1, xmm0: zeroes the rest
+            else:
+                if pre != 0:
+                    self.d8(pre)
+                self.b([0x0F, op, 0xC8])
+                if op == 0x70 or op == 0xC6:
+                    self.d8(d.imm)
+            if op == 0x2E or op == 0x2F:
+                self.flags_out(False)
+            else:
+                self.xmm_store(1, 16, 13, 16 * d.reg)
+        elif kind == 2:
+            self.xmm_load(1, 16, 13, 16 * d.reg)
+            if d.is_mem:
+                self.xmm_store(1, size, 6, 0)
+            else:
+                self.xmm_load(0, 16, 13, 16 * d.rm)
+                if pre != 0:
+                    self.d8(pre)
+                self.b([0x0F, op, 0xC8])                    # op xmm0, xmm1
+                self.xmm_store(0, 16, 13, 16 * d.rm)
+        elif kind == 3:
+            self.xmm_load(1, 16, 13, 16 * d.reg)
+            if d.is_mem:
+                self.op(0, size if size == 8 else 4, [0x8B], 2, 6, 0)
+            else:
+                self.load(2, d.rm)
+            self.d8(pre)
+            if rex_w == 8:
+                self.d8(0x48)
+            self.b([0x0F, op, 0xCA])
+            self.xmm_store(1, 16, 13, 16 * d.reg)
+        elif kind == 4:
+            self.xmm_load(1, 16, 13, 16 * d.reg)
+            self.d8(0x66)
+            if rex_w == 8:
+                self.d8(0x48)
+            self.b([0x0F, 0x7E, 0xCA])                      # movd/q (e|r)dx, xmm1
+            if d.is_mem:
+                self.op(0, size, [0x89], 2, 6, 0)
+            else:
+                self.store(d.rm, 2)
+        elif kind == 5:
+            if d.is_mem:
+                self.xmm_load(0, size, 6, 0)
+            else:
+                self.xmm_load(0, 16, 13, 16 * d.rm)
+            self.d8(pre)
+            if rex_w == 8 and op != 0xD7:
+                self.d8(0x48)
+            self.b([0x0F, op, 0xD0])
+            self.store(d.reg, 2)
+        else:
+            self.xmm_load(0, 16, 13, 16 * d.rm)
+            self.b([0x66, 0x0F, op, 0xC0 | ((d.reg & 7) << 3), d.imm & 255])
+            self.xmm_store(0, 16, 13, 16 * d.rm)
+
+    # ------------------------------------------------------------ blocks
+
+    def classify(self, d: TuInsn) -> TuInfo:
+        f: TuInfo = TuInfo()
+        op: int = d.op
+        f.exits = d.is_mem
+        if op < 0x40:
+            f.kills = True
+            f.reads = (op >> 3) == 2 or (op >> 3) == 3
+        elif op == 0x80 or op == 0x81 or op == 0x83:
+            f.kills = True
+            f.reads = (d.reg & 7) == 2 or (d.reg & 7) == 3
+        elif op == 0x84 or op == 0x85 or op == 0xA8 or op == 0xA9:
+            f.kills = True
+        elif op >= 0x50 and op <= 0x5F:
+            f.exits = True
+            f.ok = not d.p66
+        elif op == 0x68 or op == 0x6A or op == 0xC9:
+            f.exits = True
+            f.ok = not d.p66
+        elif (op >= 0x70 and op <= 0x7F) or (op >= 0x180 and op <= 0x18F):
+            f.reads = True
+            f.ends = True
+            f.ok = not d.p66 and (op >= 0x180 or d.rep == 0)
+        elif op == 0xE8 or op == 0xE9 or op == 0xEB or op == 0xC2 or op == 0xC3:
+            f.ends = True
+            f.exits = True
+            f.ok = not d.p66
+        elif op == 0x63 or (op >= 0x86 and op <= 0x8B) or (op >= 0x90 and op <= 0x98) or (op >= 0xB0 and op <= 0xBF):
+            pass
+        elif op == 0x99:
+            f.ok = d.width != 2
+        elif op == 0x8D:
+            f.ok = d.is_mem
+            f.exits = False
+        elif op >= 0xA0 and op <= 0xA3:
+            f.exits = True
+        elif op == 0x69 or op == 0x6B:
+            f.reads = True
+        elif op == 0xC0 or op == 0xC1 or (op >= 0xD0 and op <= 0xD3):
+            w: int = 1 if (op & 1) == 0 else d.width
+            kind: int = d.reg & 7
+            f.ok = kind != 2 and kind != 3
+            if op >= 0xD2:
+                # flags depend on the count: translated only when nothing observes them
+                f.ok = f.ok and w >= 4
+            else:
+                c: int = (1 if op >= 0xD0 else d.imm) & (63 if w == 8 else 31)
+                if w < 4 and c >= w * 8:
+                    f.ok = False
+                if c != 0:
+                    if kind >= 4:
+                        f.kills = True
+                        f.reads = True
+                    else:
+                        f.reads = True
+        elif op == 0xC6 or op == 0xC7:
+            f.ok = (d.reg & 7) == 0
+        elif op == 0xF5 or op == 0xF8 or op == 0xF9:
+            f.reads = True
+        elif op == 0xF6 or op == 0xF7:
+            k: int = d.reg & 7
+            if k < 2:
+                f.kills = True
+            elif k == 3:
+                f.kills = True
+            elif k == 4 or k == 5:
+                f.ok = op == 0xF7 and d.width >= 4
+                f.reads = True
+            elif k >= 6:
+                f.ok = op == 0xF7 and d.width >= 4
+                f.exits = True
+        elif op == 0xFE or op == 0xFF:
+            k2: int = d.reg & 7
+            if k2 < 2:
+                f.reads = True
+            elif op == 0xFE:
+                f.ok = False
+            elif k2 == 2 or k2 == 4:
+                f.ends = True
+                f.exits = True
+                f.ok = not d.p66
+            elif k2 == 6:
+                f.exits = True
+                f.ok = not d.p66
+            else:
+                f.ok = False
+        elif op >= 256:
+            self.classify_0f(d, f)
+        else:
+            f.ok = False
+        return f
+
+    def classify_0f(self, d: TuInsn, f: TuInfo) -> None:
+        op: int = d.op - 256
+        if (op >= 0x10 and op <= 0x17) or (op >= 0x28 and op <= 0x2F) or (op >= 0x50 and op <= 0x7F) or (op >= 0xC2 and op <= 0xC6) or (op >= 0xD1 and op <= 0xFE):
+            f.ok = self.sse_form(d) >= 0 and not d.lock
+            if op == 0x2E or op == 0x2F:
+                f.kills = True
+            return
+        if d.rep != 0 and not (op >= 0x80 and op <= 0x8F) and op != 0x1E and op != 0x1F:
+            f.ok = False
+            return
+        if op == 0x0D or (op >= 0x18 and op <= 0x1F):
+            f.exits = False
+        elif op >= 0x40 and op <= 0x4F:
+            f.reads = True
+        elif op >= 0x90 and op <= 0x9F:
+            f.reads = True
+        elif op == 0xA3 or op == 0xAB or op == 0xB3 or op == 0xBB or op == 0xBA:
+            f.reads = True
+            f.ok = not d.is_mem and (op != 0xBA or (d.reg & 7) >= 4)
+        elif op == 0xAF:
+            f.reads = True
+        elif op == 0xB0 or op == 0xB1 or op == 0xC0 or op == 0xC1:
+            f.kills = True
+        elif op == 0xB6 or op == 0xB7 or op == 0xBE or op == 0xBF:
+            pass
+        elif op == 0xBC or op == 0xBD:
+            f.reads = True
+        elif op >= 0xC8 and op <= 0xCF:
+            f.ok = not d.p66 or d.width == 8
+        else:
+            f.ok = False
+
+    def compile(self, cpu: TuCpu, m: TuMem, rip: int) -> int:
+        """Translate the block at `rip`; returns its host address, or 0 when the interpreter
+        has to execute that instruction."""
+        if not x_code_stable(m, rip):
+            return 0
+        insns: list[TuInsn] = []
+        infos: list[TuInfo] = []
+        saved: int = cpu.rip
+        cpu.rip = rip
+        ended: bool = False
+        while len(insns) < J_BLOCK_MAX and not ended:
+            d: TuInsn = TuInsn()
+            if x_decode(d, cpu, m) != TU_OK or d.length > d.avail:
+                m.faulted = False
+                break
+            f: TuInfo = self.classify(d)
+            if not f.ok:
+                break
+            insns.append(d)
+            infos.append(f)
+            ended = f.ends
+            cpu.rip = d.next
+        after: int = cpu.rip
+        cpu.rip = saved
+        count: int = len(insns)
+        if count == 0:
+            self.blocks[rip] = 0
+            return 0
+        if self.used + 65536 > J_CACHE:
+            self.flush()
+        live: list[bool] = []
+        i: int = 0
+        while i < count:
+            live.append(True)
+            i += 1
+        need: bool = True
+        i = count - 1
+        while i >= 0:
+            info: TuInfo = infos[i]
+            if info.ends:
+                need = True
+            live[i] = need
+            need = info.reads or info.exits or need and not info.kills
+            i -= 1
+
+        self.out = []
+        self.miss_at = []
+        self.step_at = []
+        self.at = self.cache + self.used
+        self.count = count
+        self.op(0, 8, [0x83], 5, 15, J_BUDGET)              # sub qword [budget], count
+        self.d8(count)
+        self.b([0x0F, 0x8C])                                # jl spent
+        spent: int = len(self.out)
+        self.d32(0)
+        i = 0
+        while i < count:
+            d2: TuInsn = insns[i]
+            self.index = i
+            self.rip = d2.start
+            self.live = live[i]
+            self.retry = self.here()
+            op: int = d2.op
+            if op >= 0xD2 and op <= 0xD3 and live[i]:
+                self.step_exit(count - i, d2.start)
+            elif (op == 0xC0 or op == 0xC1 or op == 0xD1 or op == 0xD0) and live[i] and (d2.reg & 7) < 2 and op < 0xD0 and (d2.imm & 63) != 1:
+                self.step_exit(count - i, d2.start)
+            elif (op >= 0x110 and op <= 0x117) or (op >= 0x128 and op <= 0x12F) or (op >= 0x150 and op <= 0x17F) or (op >= 0x1C2 and op <= 0x1C6) or (op >= 0x1D1 and op <= 0x1FE):
+                self.emit_sse(d2)
+            else:
+                self.emit_int(d2)
+            i += 1
+        if not ended:
+            if len(insns) == J_BLOCK_MAX:
+                self.go(after)
+            else:
+                self.step_exit(0, after)
+
+        self.patch(spent)
+        self.op(0, 8, [0x83], 0, 15, J_BUDGET)
+        self.d8(count)
+        self.set_context(J_REASON, J_SPENT)
+        self.jmp_abs(self.leave)
+        k: int = 0
+        while k < len(self.miss_at):
+            self.patch(self.miss_at[k])
+            self.op(0, 8, [0x89], 6, 15, J_ADDR)            # rsi is still the guest address
+            self.set_context(J_NEED, self.miss_at[k + 1])
+            self.set_context(J_REFUND, self.miss_at[k + 2])
+            self.b([0x48, 0xB8])
+            self.d64(self.miss_at[k + 3])
+            self.op(0, 8, [0x89], 0, 15, J_RIP)
+            self.b([0x48, 0xB8])
+            self.d64(self.miss_at[k + 4])
+            self.op(0, 8, [0x89], 0, 15, J_RESUME)
+            self.set_context(J_REASON, J_MISS)
+            self.jmp_abs(self.leave)
+            k += 5
+        k = 0
+        while k < len(self.step_at):
+            self.patch(self.step_at[k])
+            self.step_exit(self.step_at[k + 1], self.step_at[k + 2])
+            k += 3
+
+        entry: int = self.at
+        size: int = len(self.out)
+        first: int = self.used & -4096
+        length: int = ((self.used + size + 4095) & -4096) - first
+        mem.protect(self.cache + first, length, 3)
+        j: int = 0
+        while j < size:
+            mem.write_u8(entry + j, self.out[j])
+            j += 1
+        mem.protect(self.cache + first, length, 5)
+        self.used += (size + 15) // 16 * 16
+        self.blocks[rip] = entry
+        return entry
+
+    def link(self, rip: int, entry: int) -> None:
+        slot: int = 8 * (rip & 16383)
+        mem.write_u64(self.ctx + J_JT + slot, rip)
+        mem.write_u64(self.ctx + J_JC + slot, entry)

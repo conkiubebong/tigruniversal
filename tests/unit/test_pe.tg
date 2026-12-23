@@ -1,0 +1,269 @@
+"""PE32+ parser and mapper: a synthetic image, hostile variants and random input."""
+import mem
+
+from tigruniversal.tu_gmem import TuMem
+from tigruniversal.tu_pe import TuPe, tu_pe_parse
+from tigruniversal.tu_pe_image import TuPeMapped, tu_pe_map
+from tigruniversal.tu_pe_info import tu_pe_json
+
+SIZE: int = 2560
+BASE: int = 5368709120
+
+def check(name: str, ok: bool) -> None:
+    global failures
+    if not ok:
+        print("FAIL " + name)
+        failures += 1
+
+def put(block: int, at: int, width: int, value: int) -> None:
+    i: int = 0
+    while i < width:
+        mem.write_u8(block + at + i, (value >> (8 * i)) & 255)
+        i += 1
+
+def text(block: int, at: int, value: str) -> None:
+    i: int = 0
+    for ch in value:
+        put(block, at + i, 1, ord(ch))
+        i += 1
+
+def section(b: int, at: int, name: str, vsize: int, rva: int, raw: int, off: int, flags: int) -> None:
+    text(b, at, name)
+    put(b, at + 8, 4, vsize)
+    put(b, at + 12, 4, rva)
+    put(b, at + 16, 4, raw)
+    put(b, at + 20, 4, off)
+    put(b, at + 36, 4, flags)
+
+def directory(b: int, index: int, rva: int, size: int) -> None:
+    put(b, 200 + 8 * index, 4, rva)
+    put(b, 204 + 8 * index, 4, size)
+
+def image() -> int:
+    """.text (RX) at RVA 4096, .rdata (R) at 8192 = file 1024, .data (RW) at 12288 = file 2048."""
+    b: int = mem.alloc(SIZE)
+    mem.fill(b, 0, SIZE)
+    text(b, 0, "MZ")
+    put(b, 60, 4, 64)
+    text(b, 64, "PE")
+    put(b, 68, 2, 34404)
+    put(b, 70, 2, 3)
+    put(b, 84, 2, 240)
+    put(b, 86, 2, 34)
+    put(b, 88, 2, 523)
+    put(b, 104, 4, 4096)
+    put(b, 112, 8, BASE)
+    put(b, 120, 4, 4096)
+    put(b, 124, 4, 512)
+    put(b, 144, 4, 20480)
+    put(b, 148, 4, 512)
+    put(b, 156, 2, 3)
+    put(b, 196, 4, 16)
+    directory(b, 1, 8192, 40)
+    directory(b, 5, 8448, 12)
+    directory(b, 9, 8352, 40)
+    directory(b, 13, 8480, 64)
+    section(b, 328, ".text", 512, 4096, 512, 512, 1610612768)
+    section(b, 368, ".rdata", 1024, 8192, 1024, 1024, 1073741888)
+    section(b, 408, ".data", 8192, 12288, 512, 2048, 3221225536)
+    put(b, 512, 1, 195)
+    # .rdata: file offset = RVA - 7168
+    put(b, 1024, 4, 8256)
+    put(b, 1036, 4, 8320)
+    put(b, 1040, 4, 8288)
+    for table in [1088, 1120]:
+        put(b, table, 8, 8336)
+        put(b, table + 8, 8, -9223372036854775807 - 1 + 7)
+    text(b, 1152, "KERNEL32.dll")
+    put(b, 1168, 2, 5)
+    text(b, 1170, "ExitProcess")
+    put(b, 1184, 8, BASE + 12288)
+    put(b, 1192, 8, BASE + 12304)
+    put(b, 1200, 8, BASE + 12320)
+    put(b, 1208, 8, BASE + 8400)
+    put(b, 1216, 4, 32)
+    put(b, 1232, 8, BASE + 4096)
+    put(b, 1280, 4, 12288)
+    put(b, 1284, 4, 12)
+    put(b, 1288, 2, 40960 + 64)
+    put(b, 1312, 4, 1)
+    put(b, 1316, 4, 8320)
+    put(b, 1324, 4, 8576)
+    put(b, 1328, 4, 8256)
+    put(b, 2112, 8, BASE + 4096)
+    return b
+
+def rejects(name: str, at: int, width: int, value: int) -> None:
+    b: int = image()
+    put(b, at, width, value)
+    e: TuPe = tu_pe_parse(b, SIZE)
+    check(name, e.error != "")
+    mem.free(b)
+
+class Rng:
+    s: int
+
+    def __init__(self, seed: int) -> None:
+        self.s = seed
+
+    def below(self, n: int) -> int:
+        self.s = (self.s * 1103515245 + 12345) % 2147483648
+        return (self.s // 65536) % n
+
+def parse_and_map(b: int, size: int) -> bool:
+    """Exercise parser and mapper on arbitrary bytes; True when the image was accepted."""
+    p: TuPe = tu_pe_parse(b, size)
+    if p.error != "":
+        return False
+    if p.size_of_image <= 1048576:
+        for base in [0, 268435456]:
+            m: TuMem = TuMem()
+            r: TuPeMapped = tu_pe_map(p, b, size, m, base)
+            check("fuzz map leaves nothing behind on error", r.error == "" or m.used == 0)
+            m.release()
+    return True
+
+failures: int = 0
+good: int = image()
+e: TuPe = tu_pe_parse(good, SIZE)
+check("valid: " + e.error, e.error == "")
+check("header", e.machine == 34404 and e.image_base == BASE and e.entry_rva == 4096 and e.size_of_image == 20480 and e.subsystem == 3)
+check("sections", len(e.sections) == 3 and e.sections[0].name == ".text" and e.sections[0].prot == 5 and e.sections[1].prot == 1 and e.sections[2].prot == 3)
+check("imports", len(e.imports) == 4)
+if len(e.imports) == 4:
+    check("import by name", e.imports[0].dll == "KERNEL32.dll" and e.imports[0].name == "ExitProcess" and e.imports[0].hint == 5 and e.imports[0].iat_rva == 8288 and not e.imports[0].delayed)
+    check("import by ordinal", e.imports[1].ordinal == 7 and e.imports[1].name == "" and e.imports[1].iat_rva == 8296)
+    check("delay import", e.imports[2].delayed and e.imports[2].name == "ExitProcess" and e.imports[2].iat_rva == 8576)
+check("relocs", len(e.reloc_rvas) == 1 and e.reloc_rvas[0] == 12352 and e.reloc_types[0] == 10)
+check("tls", e.has_tls and e.tls_start == 12288 and e.tls_end == 12304 and e.tls_index == 12320 and e.tls_zero_fill == 32)
+check("tls callbacks", len(e.tls_callbacks) == 1 and e.tls_callbacks[0] == 4096)
+check("json", tu_pe_json(e).find("\"ordinal\":7") >= 0)
+
+# Preferred base.
+m: TuMem = TuMem()
+r: TuPeMapped = tu_pe_map(e, good, SIZE, m, 0)
+check("map: " + r.error, r.error == "" and r.base == BASE and r.size == 20480 and m.used == 20480)
+check("prot headers", m.range_prot(BASE, 4096) == 1)
+check("prot text", m.range_prot(BASE + 4096, 4096) == 5)
+check("prot rdata", m.range_prot(BASE + 8192, 4096) == 1)
+check("prot data", m.range_prot(BASE + 12288, 8192) == 3)
+check("content", m.load(BASE, 2) == 23117 and m.fetch(BASE + 4096) == 195 and m.load(BASE + 12352, 8) == BASE + 4096)
+check("bss is zero", m.load(BASE + 16384, 8) == 0 and m.load(BASE + 12800, 8) == 0 and not m.faulted)
+check("twice", tu_pe_map(e, good, SIZE, m, 0).error != "")
+m.release()
+
+# Rebased.
+moved: TuMem = TuMem()
+r = tu_pe_map(e, good, SIZE, moved, 268435456)
+check("rebase: " + r.error, r.error == "")
+check("reloc applied", moved.load(268435456 + 12352, 8) == 268435456 + 4096 and not moved.faulted)
+moved.release()
+check("misaligned base", tu_pe_map(e, good, SIZE, moved, 268439552).error != "")
+check("base out of range", tu_pe_map(e, good, SIZE, moved, -65536).error != "" and moved.used == 0)
+
+# Stripped relocations: only the preferred base.
+put(good, 86, 2, 35)
+s: TuPe = tu_pe_parse(good, SIZE)
+check("stripped rebase", tu_pe_map(s, good, SIZE, moved, 268435456).error != "" and moved.used == 0)
+put(good, 86, 2, 34)
+
+# Every truncation is rejected (the last section ends at the end of the file).
+n: int = 0
+while n < SIZE:
+    t: TuPe = tu_pe_parse(good, n)
+    check("truncated " + str(n), t.error != "")
+    n += 1
+mem.free(good)
+
+rejects("magic", 0, 1, 0)
+rejects("lfanew huge", 60, 4, 4294967295)
+rejects("signature", 64, 1, 0)
+rejects("machine i386", 68, 2, 332)
+rejects("section count", 70, 2, 65535)
+rejects("optional size", 84, 2, 96)
+rejects("not executable", 86, 2, 32)
+rejects("pe32", 88, 2, 267)
+rejects("entry outside", 104, 4, 20480)
+rejects("base negative", 112, 8, -65536)
+rejects("base unaligned", 112, 8, BASE + 1)
+rejects("section alignment", 120, 4, 3000)
+rejects("file alignment", 124, 4, 8192)
+rejects("image zero", 144, 4, 0)
+rejects("image huge", 144, 4, 4294967295)
+rejects("headers past file", 148, 4, 65536)
+rejects("section rva overlaps", 380, 4, 4096)
+rejects("section rva misaligned", 380, 4, 8704)
+rejects("section past image", 376, 4, 1048576)
+rejects("raw past file", 428, 4, 1048576)
+rejects("import dir outside", 208, 4, 1048576)
+rejects("import name outside", 1036, 4, 1048576)
+rejects("import name empty", 1152, 1, 0)
+rejects("import lookup outside", 1024, 4, 20476)
+rejects("import iat outside", 1040, 4, 20476)
+rejects("import entry huge", 1088, 8, 1099511627776)
+rejects("reloc size", 244, 4, 1048576)
+rejects("reloc block zero", 1284, 4, 0)
+rejects("reloc block huge", 1284, 4, 4096)
+rejects("reloc page unaligned", 1280, 4, 12289)
+rejects("reloc type", 1288, 2, 20480)
+rejects("reloc target outside", 1280, 4, 20480)
+rejects("tls end before start", 1192, 8, BASE)
+rejects("tls index outside", 1200, 8, 1)
+rejects("tls callbacks outside", 1208, 8, -1)
+rejects("tls callback outside", 1232, 8, BASE + 1048576)
+rejects("delay attributes", 1312, 4, 0)
+
+# Every header byte set to boundary values: never trap.
+good = image()
+i: int = 0
+while i < 448:
+    old: int = mem.read_u8(good + i)
+    for v in [0, 1, 127, 128, 255]:
+        put(good, i, 1, v)
+        parse_and_map(good, SIZE)
+    put(good, i, 1, old)
+    i += 1
+
+# Random corruption of a valid image, then random bytes behind the magic numbers.
+rng: Rng = Rng(20261223)
+accepted: int = 0
+k: int = 0
+while k < 4000:
+    c: int = image()
+    j: int = 1 + rng.below(8)
+    while j > 0:
+        at: int = rng.below(SIZE)
+        if rng.below(2) == 0:
+            at = 1024 + rng.below(400)
+        if rng.below(3) == 0:
+            put(c, min(at, SIZE - 4), 4, rng.below(32768) * rng.below(32768))
+        else:
+            put(c, at, 1, rng.below(256))
+        j -= 1
+    if parse_and_map(c, SIZE):
+        accepted += 1
+    mem.free(c)
+    k += 1
+check("some corrupted images still parse", accepted > 0)
+
+k = 0
+while k < 2000:
+    length: int = 64 + rng.below(448)
+    z: int = mem.alloc(length)
+    i = 0
+    while i < length:
+        put(z, i, 1, rng.below(256))
+        i += 1
+    if rng.below(8) != 0:
+        text(z, 0, "MZ")
+        put(z, 60, 4, 8)
+        text(z, 8, "PE")
+        put(z, 10, 2, 0)
+        if length > 36 and rng.below(2) == 0:
+            put(z, 12, 2, 34404)
+    parse_and_map(z, length)
+    mem.free(z)
+    k += 1
+mem.free(good)
+
+print("pe failures " + str(failures))

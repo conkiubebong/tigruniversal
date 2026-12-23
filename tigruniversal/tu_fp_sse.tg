@@ -1,0 +1,540 @@
+"""MMX, SSE and SSE2 (the 0F opcode map). Arithmetic runs on the host through tu_fp_stub; moves
+and every guest memory access are done here. `pfx` is 0 none, 1 66, 2 F3, 3 F2."""
+import mem
+
+from tigruniversal.tu_types import TuCpu, TU_OK, TU_FAULT_UNDEF, TU_FAULT_GP, TU_PROT_R
+from tigruniversal.tu_gmem import TuMem
+from tigruniversal.tu_decode import TuInsn
+from tigruniversal.tu_fp_base import x_add, x_rd, x_wr, x_probe, x_fault, x_load_block, x_store_block
+from tigruniversal.tu_fp_stub import FP_DST, FP_SRC, FP_GPR, FP_MXCSR, FP_IMG, x_scratch, x_stub, x_run
+from tigruniversal.tu_fp_stub import x_flags_in, x_flags_out, x_img_load, x_img_save, x_img_pending
+
+# ---------------------------------------------------------------- operands
+
+def x_why(d: TuInsn, code: int) -> int:
+    if code == TU_FAULT_UNDEF:
+        d.why = "unmasked SIMD exception"
+    return code
+
+
+def x_put_xmm(cpu: TuCpu, off: int, n: int) -> None:
+    mem.write_u64(x_scratch() + off, cpu.xmm[2 * n])
+    mem.write_u64(x_scratch() + off + 8, cpu.xmm[2 * n + 1])
+
+
+def x_get_xmm(cpu: TuCpu, off: int, n: int) -> None:
+    cpu.xmm[2 * n] = mem.read_u64(x_scratch() + off)
+    cpu.xmm[2 * n + 1] = mem.read_u64(x_scratch() + off + 8)
+
+
+def x_source(cpu: TuCpu, m: TuMem, d: TuInsn, size: int) -> int:
+    """XMM or memory source into the SRC slot. 16-byte memory operands must be aligned."""
+    s: int = x_scratch() + FP_SRC
+    if not d.is_mem:
+        x_put_xmm(cpu, FP_SRC, d.rm)
+        return TU_OK
+    if size == 16 and (d.ea & 15) != 0:
+        return TU_FAULT_GP
+    mem.write_u64(s, 0)
+    mem.write_u64(s + 8, 0)
+    if not x_load_block(m, d.ea, size, s):
+        return x_fault(cpu, m)
+    return TU_OK
+
+
+def x_gpr_source(cpu: TuCpu, m: TuMem, d: TuInsn, size: int) -> int:
+    """General register or memory source into the GPR slot."""
+    v: int = 0
+    if d.is_mem:
+        v = x_rd(m, d.ea, size, TU_PROT_R)
+        if m.faulted:
+            return x_fault(cpu, m)
+    else:
+        v = cpu.regs[d.rm]
+    mem.write_u64(x_scratch() + FP_GPR, v)
+    return TU_OK
+
+
+def x_set_gpr(cpu: TuCpu, d: TuInsn, r: int) -> None:
+    v: int = mem.read_u64(x_scratch() + FP_GPR)
+    if (d.rex & 8) == 0:
+        v = v & 4294967295
+    cpu.regs[r] = v
+
+
+def x_store_xmm(cpu: TuCpu, m: TuMem, d: TuInsn, off: int, size: int, aligned: bool) -> int:
+    """`size` bytes of register d.reg starting at byte `off` (0 or 8) to memory."""
+    if aligned and (d.ea & 15) != 0:
+        return TU_FAULT_GP
+    x_put_xmm(cpu, FP_DST, d.reg)
+    if not x_store_block(m, d.ea, size, x_scratch() + FP_DST + off):
+        return x_fault(cpu, m)
+    return TU_OK
+
+
+# ---------------------------------------------------------------- MMX state
+
+def x_mm_read(n: int) -> int:
+    """MMn from the scratch FSAVE image (registers are stored in stack order)."""
+    s: int = x_scratch() + FP_IMG
+    top: int = (mem.read_u16(s + 4) >> 11) & 7
+    return mem.read_u64(s + 28 + 10 * ((n - top) & 7))
+
+
+def x_fpu_run(cpu: TuCpu, d: TuInsn, stub: int) -> int:
+    """A stub that uses MMX state: load the image, run, leave the result in scratch."""
+    x_img_load(cpu)
+    if x_img_pending():
+        d.why = "pending unmasked x87 exception"
+        return TU_FAULT_UNDEF
+    return x_why(d, x_run(cpu, stub))
+
+
+def x_mm_touch(cpu: TuCpu, d: TuInsn, n: int) -> int:
+    """Enter MMX state so MMn can be read from the image. MOVQ to scratch only reads the register;
+    writing it would set its upper 16 bits."""
+    return x_fpu_run(cpu, d, x_stub(True, True, 0, False, 0x7F, 0x41 | (n << 3), -1))
+
+
+def x_mm_source(cpu: TuCpu, m: TuMem, d: TuInsn, size: int) -> int:
+    """MMX register or memory source into the SRC slot (for instructions run as `op, [rcx+16]`)."""
+    s: int = x_scratch() + FP_SRC
+    mem.write_u64(s, 0)
+    mem.write_u64(s + 8, 0)
+    if d.is_mem:
+        if size == 16 and (d.ea & 15) != 0:
+            return TU_FAULT_GP
+        if not x_load_block(m, d.ea, size, s):
+            return x_fault(cpu, m)
+        return TU_OK
+    x_img_load(cpu)
+    mem.write_u64(s, x_mm_read(d.rm & 7))
+    return TU_OK
+
+
+# ---------------------------------------------------------------- moves
+
+def x_move(cpu: TuCpu, m: TuMem, d: TuInsn, pfx: int) -> int:
+    """Data moves that need no host execution. Returns -1 when `op` is not one of them."""
+    op: int = d.op - 256
+    r: int = d.reg
+    x: list[int] = cpu.xmm
+    code: int = 0
+    size: int = 16
+    if op == 0x10 or op == 0x11:
+        if pfx == 2:
+            size = 4
+        elif pfx == 3:
+            size = 8
+        if op == 0x11 and d.is_mem:
+            return x_store_xmm(cpu, m, d, 0, size, False)
+        to: int = r
+        fr: int = d.rm
+        if op == 0x11:
+            to = d.rm
+            fr = r
+        if d.is_mem:
+            # MOVUPS and MOVUPD need no alignment, unlike other 16-byte memory operands.
+            s: int = x_scratch() + FP_SRC
+            mem.write_u64(s, 0)
+            mem.write_u64(s + 8, 0)
+            if not x_load_block(m, d.ea, size, s):
+                return x_fault(cpu, m)
+            x_get_xmm(cpu, FP_SRC, r)
+        elif size == 16:
+            x[2 * to] = x[2 * fr]
+            x[2 * to + 1] = x[2 * fr + 1]
+        elif size == 8:
+            x[2 * to] = x[2 * fr]
+        else:
+            x[2 * to] = (x[2 * to] & -4294967296) | (x[2 * fr] & 4294967295)
+        return TU_OK
+    if op == 0x28 or op == 0x29 or (op == 0x6F and pfx != 0) or (op == 0x7F and pfx != 0):
+        aligned: bool = not ((op == 0x6F or op == 0x7F) and pfx == 2)
+        if ((op == 0x28 or op == 0x29) and pfx > 1) or pfx == 3:
+            return TU_FAULT_UNDEF
+        store: bool = op == 0x29 or op == 0x7F
+        if store and d.is_mem:
+            return x_store_xmm(cpu, m, d, 0, 16, aligned)
+        if d.is_mem:
+            if aligned and (d.ea & 15) != 0:
+                return TU_FAULT_GP
+            if not x_load_block(m, d.ea, 16, x_scratch() + FP_SRC):
+                return x_fault(cpu, m)
+            x_get_xmm(cpu, FP_SRC, r)
+            return TU_OK
+        a: int = d.rm if store else r
+        b: int = r if store else d.rm
+        x[2 * a] = x[2 * b]
+        x[2 * a + 1] = x[2 * b + 1]
+        return TU_OK
+    if op == 0x2B or (op == 0xE7 and pfx == 1):
+        if not d.is_mem or pfx > 1:
+            return TU_FAULT_UNDEF
+        return x_store_xmm(cpu, m, d, 0, 16, True)
+    if op == 0x12 or op == 0x16:
+        # MOVLPS/MOVHPS/MOVLPD/MOVHPD loads; the register forms are MOVHLPS and MOVLHPS.
+        if pfx > 1 or (pfx == 1 and not d.is_mem):
+            return TU_FAULT_UNDEF
+        half: int = 0 if op == 0x12 else 1
+        v: int = 0
+        if d.is_mem:
+            v = x_rd(m, d.ea, 8, TU_PROT_R)
+            if m.faulted:
+                return x_fault(cpu, m)
+        else:
+            v = x[2 * d.rm + 1 - half]
+        x[2 * r + half] = v
+        return TU_OK
+    if op == 0x13 or op == 0x17:
+        if pfx > 1 or not d.is_mem:
+            return TU_FAULT_UNDEF
+        return x_store_xmm(cpu, m, d, 0 if op == 0x13 else 8, 8, False)
+    wide: bool = (d.rex & 8) != 0
+    if op == 0x6E and pfx == 1:
+        code = x_gpr_source(cpu, m, d, 8 if wide else 4)
+        if code != TU_OK:
+            return code
+        g: int = mem.read_u64(x_scratch() + FP_GPR)
+        x[2 * r] = g if wide else (g & 4294967295)
+        x[2 * r + 1] = 0
+        return TU_OK
+    if op == 0x7E and pfx == 1:
+        if d.is_mem:
+            return x_store_xmm(cpu, m, d, 0, 8 if wide else 4, False)
+        cpu.regs[d.rm] = x[2 * r] if wide else (x[2 * r] & 4294967295)
+        return TU_OK
+    if (op == 0x7E and pfx == 2) or (op == 0xD6 and pfx == 1):
+        if op == 0xD6 and d.is_mem:
+            return x_store_xmm(cpu, m, d, 0, 8, False)
+        dst: int = d.rm if op == 0xD6 else r
+        low: int = 0
+        if op == 0x7E and d.is_mem:
+            low = x_rd(m, d.ea, 8, TU_PROT_R)
+            if m.faulted:
+                return x_fault(cpu, m)
+        else:
+            low = x[2 * (r if op == 0xD6 else d.rm)]
+        x[2 * dst] = low
+        x[2 * dst + 1] = 0
+        return TU_OK
+    if op == 0xD6 and pfx != 0:
+        # MOVQ2DQ (F3) and MOVDQ2Q (F2), register forms only.
+        if d.is_mem:
+            return TU_FAULT_UNDEF
+        if pfx == 2:
+            code = x_mm_touch(cpu, d, d.rm & 7)
+            if code != TU_OK:
+                return code
+            x[2 * r] = x_mm_read(d.rm & 7)
+            x[2 * r + 1] = 0
+            x_img_save(cpu)
+            return TU_OK
+        mem.write_u64(x_scratch() + FP_SRC, x[2 * d.rm])
+        code = x_fpu_run(cpu, d, x_stub(True, True, 0, False, 0x6F, 0x41 | ((r & 7) << 3), -1))
+        if code == TU_OK:
+            x_img_save(cpu)
+        return code
+    if op == 0xC3:
+        if pfx != 0 or not d.is_mem:
+            return TU_FAULT_UNDEF
+        if not x_wr(m, d.ea, 8 if wide else 4, cpu.regs[r]):
+            return x_fault(cpu, m)
+        return TU_OK
+    if op == 0xF7:
+        return x_maskmov(cpu, m, d, pfx)
+    return -1
+
+
+def x_maskmov(cpu: TuCpu, m: TuMem, d: TuInsn, pfx: int) -> int:
+    """MASKMOVQ and MASKMOVDQU: bytes selected by the sign bits of the second operand to [rDI]."""
+    if pfx > 1 or d.is_mem or d.p67:
+        return TU_FAULT_UNDEF
+    values: list[int] = []
+    masks: list[int] = []
+    if pfx == 1:
+        values = [cpu.xmm[2 * d.reg], cpu.xmm[2 * d.reg + 1]]
+        masks = [cpu.xmm[2 * d.rm], cpu.xmm[2 * d.rm + 1]]
+    else:
+        code: int = x_mm_touch(cpu, d, d.reg & 7)
+        if code != TU_OK:
+            return code
+        values = [x_mm_read(d.reg & 7)]
+        masks = [x_mm_read(d.rm & 7)]
+    base: int = cpu.regs[7]
+    if d.seg == 0x64:
+        base = x_add(base, cpu.fs_base)
+    elif d.seg == 0x65:
+        base = x_add(base, cpu.gs_base)
+    n: int = 8 * len(values)
+    i: int = 0
+    while i < n:
+        if ((masks[i >> 3] >> (8 * (i & 7) + 7)) & 1) != 0:
+            if not x_probe(m, x_add(base, i), 1, 2):
+                return x_fault(cpu, m)
+        i += 1
+    i = 0
+    while i < n:
+        if ((masks[i >> 3] >> (8 * (i & 7) + 7)) & 1) != 0:
+            x_wr(m, x_add(base, i), 1, (values[i >> 3] >> (8 * (i & 7))) & 255)
+        i += 1
+    if pfx == 0:
+        x_img_save(cpu)
+    return TU_OK
+
+
+# ---------------------------------------------------------------- arithmetic
+
+def x_is_packed_int(op: int) -> bool:
+    """Opcodes with both an MMX and a 66-prefixed XMM form and a register/memory source."""
+    if (op >= 0x60 and op <= 0x6B) or (op >= 0x74 and op <= 0x76):
+        return True
+    if (op >= 0xD1 and op <= 0xD5) or (op >= 0xD8 and op <= 0xDF):
+        return True
+    if (op >= 0xE0 and op <= 0xE5) or (op >= 0xE8 and op <= 0xEF):
+        return True
+    return (op >= 0xF1 and op <= 0xF6) or (op >= 0xF8 and op <= 0xFE)
+
+
+def x_xmm_size(op: int, pfx: int) -> int:
+    """Source size of an `op xmm, xmm/mem` instruction, or 0 when (op, pfx) is not one."""
+    scalar: int = 4 if pfx == 2 else 8
+    if op == 0x51 or op == 0x58 or op == 0x59 or (op >= 0x5C and op <= 0x5F) or op == 0xC2:
+        return 16 if pfx < 2 else scalar
+    if op == 0x52 or op == 0x53:
+        if pfx == 0:
+            return 16
+        return 4 if pfx == 2 else 0
+    if op == 0x14 or op == 0x15 or (op >= 0x54 and op <= 0x57) or op == 0xC6:
+        return 16 if pfx < 2 else 0
+    if op == 0x5A:
+        if pfx == 0:
+            return 8
+        return 16 if pfx == 1 else scalar
+    if op == 0x5B:
+        return 16 if pfx < 3 else 0
+    if op == 0xE6:
+        if pfx == 0:
+            return 0
+        return 8 if pfx == 2 else 16
+    if op == 0x70:
+        return 16 if pfx != 0 else 0
+    if pfx == 1 and (x_is_packed_int(op) or op == 0x6C or op == 0x6D):
+        return 16
+    return 0
+
+
+def x_shift_imm(cpu: TuCpu, d: TuInsn, pfx: int) -> int:
+    """Groups 0F 71/72/73: shift a register by imm8."""
+    op: int = d.op - 256
+    g: int = d.reg & 7
+    ok: bool = g == 2 or g == 6 or (g == 4 and op != 0x73) or ((g == 3 or g == 7) and op == 0x73 and pfx == 1)
+    if not ok or d.is_mem or pfx > 1:
+        return TU_FAULT_UNDEF
+    if pfx == 1:
+        x_put_xmm(cpu, FP_DST, d.rm)
+        code: int = x_why(d, x_run(cpu, x_stub(False, True, 1, False, op, 0xC0 | (g << 3), d.imm & 255)))
+        if code == TU_OK:
+            x_get_xmm(cpu, FP_DST, d.rm)
+        return code
+    code2: int = x_fpu_run(cpu, d, x_stub(True, True, 0, False, op, 0xC0 | (g << 3) | (d.rm & 7), d.imm & 255))
+    if code2 == TU_OK:
+        x_img_save(cpu)
+    return code2
+
+
+def x_mmx(cpu: TuCpu, m: TuMem, d: TuInsn) -> int:
+    """Instructions on MMX registers without a mandatory prefix."""
+    op: int = d.op - 256
+    mm: int = d.reg & 7
+    wide: bool = (d.rex & 8) != 0
+    code: int = 0
+    if op == 0x6E:
+        code = x_gpr_source(cpu, m, d, 8 if wide else 4)
+        if code != TU_OK:
+            return code
+        s: int = x_scratch()
+        g: int = mem.read_u64(s + FP_GPR)
+        mem.write_u64(s + FP_SRC, g if wide else (g & 4294967295))
+        code = x_fpu_run(cpu, d, x_stub(True, True, 0, False, 0x6F, 0x41 | (mm << 3), -1))
+        if code == TU_OK:
+            x_img_save(cpu)
+        return code
+    if op == 0x6F:
+        code = x_mm_source(cpu, m, d, 8)
+        if code != TU_OK:
+            return code
+        code = x_fpu_run(cpu, d, x_stub(True, True, 0, False, 0x6F, 0x41 | (mm << 3), -1))
+        if code == TU_OK:
+            x_img_save(cpu)
+        return code
+    if op == 0x7E or op == 0x7F or op == 0xE7:
+        if op == 0xE7 and not d.is_mem:
+            return TU_FAULT_UNDEF
+        code = x_mm_touch(cpu, d, mm)
+        if code != TU_OK:
+            return code
+        v: int = x_mm_read(mm)
+        if d.is_mem:
+            size: int = 8
+            if op == 0x7E and not wide:
+                size = 4
+            if not x_wr(m, d.ea, size, v):
+                return x_fault(cpu, m)
+        elif op == 0x7E:
+            cpu.regs[d.rm] = v if wide else (v & 4294967295)
+        x_img_save(cpu)
+        if op == 0x7F and not d.is_mem:
+            mem.write_u64(x_scratch() + FP_SRC, v)
+            code = x_fpu_run(cpu, d, x_stub(True, True, 0, False, 0x6F, 0x41 | ((d.rm & 7) << 3), -1))
+            if code == TU_OK:
+                x_img_save(cpu)
+        return code
+    if op == 0x77:
+        code = x_fpu_run(cpu, d, x_stub(True, True, 0, False, 0x77, -1, -1))
+        if code == TU_OK:
+            x_img_save(cpu)
+        return code
+    if op == 0xC4:
+        code = x_gpr_source(cpu, m, d, 2)
+        if code != TU_OK:
+            return code
+        code = x_fpu_run(cpu, d, x_stub(True, True, 0, False, op, 0xC0 | (mm << 3), d.imm & 255))
+        if code == TU_OK:
+            x_img_save(cpu)
+        return code
+    if op == 0xC5 or op == 0xD7:
+        if d.is_mem:
+            return TU_FAULT_UNDEF
+        imm: int = d.imm & 255 if op == 0xC5 else -1
+        code = x_fpu_run(cpu, d, x_stub(True, True, 0, False, op, 0xC0 | (d.rm & 7), imm))
+        if code == TU_OK:
+            x_set_gpr(cpu, d, d.reg)
+            x_img_save(cpu)
+        return code
+    if op != 0x70 and not x_is_packed_int(op):
+        return TU_FAULT_UNDEF
+    size2: int = 8
+    if op >= 0x60 and op <= 0x62:
+        size2 = 4
+    code = x_mm_source(cpu, m, d, size2)
+    if code != TU_OK:
+        return code
+    imm2: int = d.imm & 255 if op == 0x70 else -1
+    code = x_fpu_run(cpu, d, x_stub(True, True, 0, False, op, 0x41 | (mm << 3), imm2))
+    if code == TU_OK:
+        x_img_save(cpu)
+    return code
+
+
+def x_convert(cpu: TuCpu, m: TuMem, d: TuInsn, pfx: int) -> int:
+    """0F 2A (to XMM), 2C and 2D (from XMM): the forms with a general or MMX register."""
+    op: int = d.op - 256
+    wide: bool = (d.rex & 8) != 0
+    code: int = 0
+    if pfx >= 2:
+        if op == 0x2A:
+            code = x_gpr_source(cpu, m, d, 8 if wide else 4)
+            if code != TU_OK:
+                return code
+            x_put_xmm(cpu, FP_DST, d.reg)
+            code = x_why(d, x_run(cpu, x_stub(False, True, pfx, wide, op, 0xC0, -1)))
+            if code == TU_OK:
+                x_get_xmm(cpu, FP_DST, d.reg)
+            return code
+        code = x_source(cpu, m, d, 4 if pfx == 2 else 8)
+        if code != TU_OK:
+            return code
+        code = x_why(d, x_run(cpu, x_stub(False, True, pfx, wide, op, 0xC1, -1)))
+        if code == TU_OK:
+            x_set_gpr(cpu, d, d.reg)
+        return code
+    if op == 0x2A:
+        x_put_xmm(cpu, FP_DST, d.reg)
+        modrm: int = 0x41
+        if d.is_mem:
+            if not x_load_block(m, d.ea, 8, x_scratch() + FP_SRC):
+                return x_fault(cpu, m)
+        else:
+            modrm = 0xC0 | (d.rm & 7)
+        code = x_fpu_run(cpu, d, x_stub(True, True, pfx, False, op, modrm, -1))
+        if code == TU_OK:
+            x_get_xmm(cpu, FP_DST, d.reg)
+            x_img_save(cpu)
+        return code
+    code = x_source(cpu, m, d, 8 if pfx == 0 else 16)
+    if code != TU_OK:
+        return code
+    code = x_fpu_run(cpu, d, x_stub(True, True, pfx, False, op, 0xC1 | ((d.reg & 7) << 3), -1))
+    if code == TU_OK:
+        x_img_save(cpu)
+    return code
+
+
+def tu_sse(cpu: TuCpu, m: TuMem, d: TuInsn) -> int:
+    """Everything in the SIMD part of the 0F map. LOCK is rejected by the decoder."""
+    op: int = d.op - 256
+    pfx: int = 0
+    if d.rep == 0xF3:
+        pfx = 2
+    elif d.rep == 0xF2:
+        pfx = 3
+    elif d.p66:
+        pfx = 1
+    moved: int = x_move(cpu, m, d, pfx)
+    if moved >= 0:
+        return moved
+    if op == 0x71 or op == 0x72 or op == 0x73:
+        return x_shift_imm(cpu, d, pfx)
+    if op == 0x2A or op == 0x2C or op == 0x2D:
+        return x_convert(cpu, m, d, pfx)
+    wide: bool = (d.rex & 8) != 0
+    code: int = 0
+    if op == 0x2E or op == 0x2F:
+        if pfx > 1:
+            return TU_FAULT_UNDEF
+        code = x_source(cpu, m, d, 4 if pfx == 0 else 8)
+        if code != TU_OK:
+            return code
+        x_put_xmm(cpu, FP_DST, d.reg)
+        x_flags_in(cpu)
+        code = x_why(d, x_run(cpu, x_stub(False, True, pfx, False, op, 0xC1, -1)))
+        if code == TU_OK:
+            x_flags_out(cpu)
+        return code
+    if op == 0x50 or ((op == 0xD7 or op == 0xC5) and pfx == 1):
+        if d.is_mem or pfx > 1:
+            return TU_FAULT_UNDEF
+        x_put_xmm(cpu, FP_SRC, d.rm)
+        imm: int = d.imm & 255 if op == 0xC5 else -1
+        code = x_why(d, x_run(cpu, x_stub(False, True, pfx, False, op, 0xC1, imm)))
+        if code == TU_OK:
+            x_set_gpr(cpu, d, d.reg)
+        return code
+    if op == 0xC4 and pfx == 1:
+        code = x_gpr_source(cpu, m, d, 2)
+        if code != TU_OK:
+            return code
+        x_put_xmm(cpu, FP_DST, d.reg)
+        code = x_why(d, x_run(cpu, x_stub(False, True, pfx, False, op, 0xC0, d.imm & 255)))
+        if code == TU_OK:
+            x_get_xmm(cpu, FP_DST, d.reg)
+        return code
+    size: int = x_xmm_size(op, pfx)
+    if size == 0:
+        if pfx == 0:
+            return x_mmx(cpu, m, d)
+        return TU_FAULT_UNDEF
+    code = x_source(cpu, m, d, size)
+    if code != TU_OK:
+        return code
+    x_put_xmm(cpu, FP_DST, d.reg)
+    imm2: int = -1
+    if op == 0x70 or op == 0xC6:
+        imm2 = d.imm & 255
+    elif op == 0xC2:
+        imm2 = d.imm & 7
+    code = x_why(d, x_run(cpu, x_stub(False, True, pfx, False, op, 0xC1, imm2)))
+    if code == TU_OK:
+        x_get_xmm(cpu, FP_DST, d.reg)
+    return code

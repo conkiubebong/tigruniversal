@@ -1,0 +1,424 @@
+"""Virtual file system: the guest tree is made of explicit host mounts and nothing else.
+
+Guest paths are resolved here, component by component, with Linux rules; ".." is applied to the
+resolved guest path and never reaches the host. Links found below a mount are never followed
+(-EACCES). With no mount the tree is a single empty read-only directory and the host is not touched.
+"""
+from tigruniversal.tu_vfs_errno import TU_ENOENT, TU_EIO, TU_EBADF, TU_EACCES, TU_EBUSY, TU_EEXIST, TU_EXDEV, TU_ENOTDIR, TU_EISDIR, TU_EINVAL, TU_ENOSPC, TU_EROFS, TU_EPIPE, TU_ENAMETOOLONG, TU_ENOTEMPTY
+from tigruniversal.tu_host import host_fs_root, host_fs_stat, host_fs_list, host_fs_mkdir, host_fs_remove, host_fs_rename
+from tigruniversal.tu_host_api import TU_HOST_ENOENT, TU_HOST_EACCES, TU_HOST_EEXIST, TU_HOST_ENOTDIR, TU_HOST_EISDIR, TU_HOST_ENOTEMPTY, TU_HOST_ENOSPC, TU_HOST_EBUSY, TU_HOST_EXDEV, TU_HOST_ENAMETOOLONG, TU_HOST_EINVAL, TU_HOST_EPIPE, TU_HOST_EBADF, TU_NODE_FILE, TU_NODE_DIR, TU_NODE_LINK, TuHostStat, TuHostDirent, TuHostRoot
+
+TU_NAME_MAX: int = 255
+# Device number of the directories that exist only in the guest tree.
+TU_VIRTUAL_DEV: int = 2
+
+
+def tu_errno(status: int) -> int:
+    """A TU_HOST_E* code as a negative Linux errno."""
+    if status == TU_HOST_ENOENT:
+        return -TU_ENOENT
+    if status == TU_HOST_EACCES:
+        return -TU_EACCES
+    if status == TU_HOST_EEXIST:
+        return -TU_EEXIST
+    if status == TU_HOST_ENOTDIR:
+        return -TU_ENOTDIR
+    if status == TU_HOST_EISDIR:
+        return -TU_EISDIR
+    if status == TU_HOST_ENOTEMPTY:
+        return -TU_ENOTEMPTY
+    if status == TU_HOST_ENOSPC:
+        return -TU_ENOSPC
+    if status == TU_HOST_EBUSY:
+        return -TU_EBUSY
+    if status == TU_HOST_EXDEV:
+        return -TU_EXDEV
+    if status == TU_HOST_ENAMETOOLONG:
+        return -TU_ENAMETOOLONG
+    if status == TU_HOST_EINVAL:
+        return -TU_EINVAL
+    if status == TU_HOST_EPIPE:
+        return -TU_EPIPE
+    if status == TU_HOST_EBADF:
+        return -TU_EBADF
+    return -TU_EIO
+
+
+def tu_device_name(name: str) -> bool:
+    """A Windows reserved device name, with or without an extension."""
+    stem: str = name.split(".")[0].rstrip().upper()
+    if stem == "CON" or stem == "PRN" or stem == "AUX" or stem == "NUL" or stem == "CONIN$" or stem == "CONOUT$" or stem == "CLOCK$":
+        return True
+    if len(stem) != 4 or (stem[0:3] != "COM" and stem[0:3] != "LPT"):
+        return False
+    d: int = ord(stem[3])
+    # 0-9 and the superscripts one, two, three.
+    return (d >= 48 and d <= 57) or d == 185 or d == 178 or d == 179
+
+
+def tu_host_name(name: str) -> bool:
+    """Whether a guest name can be handed to a host: no separator, stream, drive or device syntax."""
+    if name == "" or name == "." or name == "..":
+        return False
+    for c in name:
+        n: int = ord(c)
+        # " * : < > ? \ | and / .
+        if n < 32 or n == 34 or n == 42 or n == 47 or n == 58 or n == 60 or n == 62 or n == 63 or n == 92 or n == 124:
+            return False
+    if name.endswith(".") or name.endswith(" "):
+        return False
+    return not tu_device_name(name)
+
+
+def tu_components(path: str) -> list[str]:
+    out: list[str] = []
+    for c in path.split("/"):
+        if c != "":
+            out.append(c)
+    return out
+
+
+def tu_join(parts: list[str]) -> str:
+    return "/" + "/".join(parts)
+
+
+def tu_copy_parts(parts: list[str], count: int) -> list[str]:
+    out: list[str] = []
+    i: int = 0
+    while i < count:
+        out.append(parts[i])
+        i += 1
+    return out
+
+
+def tu_has_prefix(parts: list[str], prefix: list[str]) -> bool:
+    if len(prefix) > len(parts):
+        return False
+    i: int = 0
+    while i < len(prefix):
+        if parts[i] != prefix[i]:
+            return False
+        i += 1
+    return True
+
+
+def tu_virtual_ino(path: str) -> int:
+    h: int = 2166136261
+    for c in path:
+        h = (h * 16777619 + ord(c)) % 2147483647
+    return h + 1
+
+
+class TuMount:
+    parts: list[str]
+    root: str
+    writable: bool
+
+    def __init__(self, parts: list[str], root: str, writable: bool) -> None:
+        self.parts = parts
+        self.root = root
+        self.writable = writable
+
+
+class TuNode:
+    """A resolved guest path. `err` is 0 or a negative errno; a missing last component is not an
+    error (`exists` False), its parent being a directory."""
+
+    err: int
+    exists: bool
+    parts: list[str]
+    # The mount that serves the path, -1 for a purely virtual one.
+    mount: int
+    rel: list[str]
+    stat: TuHostStat
+    # The path ended in "/", "." or "..", so it must name a directory.
+    slash: bool
+    # The last component was "." or "..".
+    dots: bool
+    bad_name: bool
+    # Minor number of a built-in character device (major 1): /dev/null 3, /dev/zero 5; else 0.
+    device: int
+
+    def __init__(self) -> None:
+        self.device = 0
+        self.err = 0
+        self.exists = False
+        self.parts = []
+        self.mount = -1
+        self.rel = []
+        self.stat = TuHostStat()
+        self.slash = False
+        self.dots = False
+        self.bad_name = False
+
+
+class TuVfs:
+    mounts: list[TuMount]
+    cwd: list[str]
+
+    def __init__(self) -> None:
+        self.mounts = []
+        self.cwd = []
+
+    def mount(self, guest: str, host: str, writable: bool) -> str:
+        """Add a mount; returns "" or why not."""
+        if not guest.startswith("/"):
+            return "mount point must be an absolute guest path: " + guest
+        parts: list[str] = tu_components(guest)
+        for c in parts:
+            if c == "." or c == "..":
+                return "mount point must not contain . or ..: " + guest
+        for m in self.mounts:
+            if len(m.parts) == len(parts) and tu_has_prefix(parts, m.parts):
+                return "mounted twice: " + guest
+        if host == "":
+            return "no host directory for " + guest
+        root: TuHostRoot = host_fs_root(host)
+        if root.status != 0:
+            return "cannot mount (not a directory?): " + host
+        self.mounts.append(TuMount(parts, root.path, writable))
+        return ""
+
+    def writable(self, node: TuNode) -> bool:
+        return node.mount >= 0 and self.mounts[node.mount].writable
+
+    def covers(self, parts: list[str]) -> bool:
+        """Some mount point lies strictly below `parts`."""
+        for m in self.mounts:
+            if len(m.parts) > len(parts) and tu_has_prefix(m.parts, parts):
+                return True
+        return False
+
+    def busy(self, node: TuNode) -> bool:
+        """A mount point, the root, or a directory above a mount point."""
+        if len(node.parts) == 0 or (node.mount >= 0 and len(node.rel) == 0):
+            return True
+        return self.covers(node.parts)
+
+    def lookup(self, parts: list[str]) -> TuNode:
+        """The entry at a path whose parents are known to be directories."""
+        n: TuNode = TuNode()
+        n.parts = tu_copy_parts(parts, len(parts))
+        best: int = -1
+        i: int = 0
+        while i < len(self.mounts):
+            if tu_has_prefix(parts, self.mounts[i].parts) and (best < 0 or len(self.mounts[i].parts) > len(self.mounts[best].parts)):
+                best = i
+            i += 1
+        above: bool = len(parts) == 0 or self.covers(parts)
+        if best >= 0:
+            m: TuMount = self.mounts[best]
+            k: int = len(m.parts)
+            while k < len(parts):
+                n.rel.append(parts[k])
+                k += 1
+            n.mount = best
+            for name in n.rel:
+                if not tu_host_name(name):
+                    n.bad_name = True
+            if not n.bad_name:
+                status: int = host_fs_stat(m.root, n.rel, n.stat)
+                if status == 0:
+                    n.exists = True
+                elif status != TU_HOST_ENOENT:
+                    n.err = tu_errno(status)
+                    return n
+        # /dev/null and /dev/zero exist without any mount; they are not listed.
+        if len(parts) >= 1 and len(parts) <= 2 and parts[0] == "dev" and not n.exists:
+            if len(parts) == 1:
+                above = True
+            elif parts[1] == "null" or parts[1] == "zero":
+                n.exists = True
+                n.mount = -1
+                n.rel = []
+                n.stat.kind = TU_NODE_FILE
+                n.stat.dev = TU_VIRTUAL_DEV
+                n.stat.ino = tu_virtual_ino(tu_join(parts))
+                n.stat.nlink = 1
+                n.device = 3 if parts[1] == "null" else 5
+                return n
+        # A directory leading to a mount point exists even if the host below does not have it.
+        if above and (not n.exists or n.stat.kind != TU_NODE_DIR) and (best < 0 or len(n.rel) > 0):
+            n.exists = True
+            n.mount = -1
+            n.rel = []
+            n.bad_name = False
+            n.stat = TuHostStat()
+            n.stat.kind = TU_NODE_DIR
+            n.stat.dev = TU_VIRTUAL_DEV
+            n.stat.ino = tu_virtual_ino(tu_join(parts))
+            n.stat.nlink = 2
+        return n
+
+    def resolve(self, base: list[str], path: str) -> TuNode:
+        """`base` is the directory a relative path starts from."""
+        fail: TuNode = TuNode()
+        if path == "":
+            fail.err = -TU_ENOENT
+            return fail
+        cur: list[str] = []
+        if not path.startswith("/"):
+            cur = tu_copy_parts(base, len(base))
+        node: TuNode = self.lookup(cur)
+        if node.err != 0:
+            return node
+        if not node.exists:
+            fail.err = -TU_ENOENT
+            return fail
+        if node.stat.kind != TU_NODE_DIR:
+            fail.err = -TU_ENOTDIR
+            return fail
+        comps: list[str] = tu_components(path)
+        slash: bool = path.endswith("/")
+        dots: bool = False
+        i: int = 0
+        while i < len(comps):
+            c: str = comps[i]
+            last: bool = i == len(comps) - 1
+            i += 1
+            if c == "." or c == "..":
+                if last:
+                    slash = True
+                    dots = True
+                if c == "." or len(cur) == 0:
+                    continue
+                cur.pop()
+                node = self.lookup(cur)
+            else:
+                if len(c.encode_utf8z()) - 1 > TU_NAME_MAX:
+                    fail.err = -TU_ENAMETOOLONG
+                    return fail
+                cur.append(c)
+                node = self.lookup(cur)
+            if node.err != 0:
+                return node
+            if not last:
+                if not node.exists:
+                    fail.err = -TU_ENOENT
+                    return fail
+                if node.stat.kind == TU_NODE_LINK:
+                    fail.err = -TU_EACCES
+                    return fail
+                if node.stat.kind != TU_NODE_DIR:
+                    fail.err = -TU_ENOTDIR
+                    return fail
+        node.slash = slash
+        node.dots = dots
+        if slash and node.exists and node.stat.kind != TU_NODE_DIR:
+            node.err = -TU_ENOTDIR
+            if node.stat.kind == TU_NODE_LINK:
+                node.err = -TU_EACCES
+        return node
+
+    def list(self, node: TuNode, out: list[TuHostDirent]) -> int:
+        """Entries of a directory, "." and ".." first."""
+        parent: list[str] = tu_copy_parts(node.parts, max(0, len(node.parts) - 1))
+        up: TuNode = self.lookup(parent)
+        out.append(TuHostDirent(".", TU_NODE_DIR, node.stat.ino))
+        out.append(TuHostDirent("..", TU_NODE_DIR, up.stat.ino))
+        names: list[str] = []
+        depth: int = len(node.parts)
+        for m in self.mounts:
+            if len(m.parts) > depth and tu_has_prefix(m.parts, node.parts) and m.parts[depth] not in names:
+                names.append(m.parts[depth])
+        if node.mount >= 0:
+            found: list[TuHostDirent] = []
+            status: int = host_fs_list(self.mounts[node.mount].root, node.rel, found)
+            if status < 0:
+                return tu_errno(status)
+            for e in found:
+                # Names the guest could not open again are not listed.
+                if tu_host_name(e.name) and e.name not in names:
+                    out.append(e)
+        for name in names:
+            child: list[str] = tu_copy_parts(node.parts, depth)
+            child.append(name)
+            sub: TuNode = self.lookup(child)
+            out.append(TuHostDirent(name, TU_NODE_DIR, sub.stat.ino))
+        return 0
+
+    def mkdir(self, node: TuNode) -> int:
+        # "file/" exists; a file in the middle of the path is ENOTDIR.
+        if node.err != 0 and not (node.err == -TU_ENOTDIR and node.exists):
+            return node.err
+        if node.exists:
+            return -TU_EEXIST
+        if not self.writable(node):
+            return -TU_EROFS
+        if node.bad_name:
+            return -TU_EINVAL
+        status: int = host_fs_mkdir(self.mounts[node.mount].root, node.rel)
+        if status < 0:
+            return tu_errno(status)
+        return 0
+
+    def remove(self, node: TuNode, directory: bool) -> int:
+        """unlink, or rmdir when `directory`."""
+        if node.err != 0:
+            return node.err
+        if directory and node.dots:
+            if len(node.parts) == 0:
+                return -TU_EBUSY
+            return -TU_EINVAL
+        if directory and self.busy(node):
+            return -TU_EBUSY
+        if not directory and node.exists and node.stat.kind == TU_NODE_DIR:
+            return -TU_EISDIR
+        if not self.writable(node):
+            return -TU_EROFS
+        if not node.exists:
+            return -TU_ENOENT
+        if node.stat.kind == TU_NODE_LINK:
+            return -TU_EACCES
+        if directory and node.stat.kind != TU_NODE_DIR:
+            return -TU_ENOTDIR
+        status: int = host_fs_remove(self.mounts[node.mount].root, node.rel, directory)
+        if status < 0:
+            return tu_errno(status)
+        return 0
+
+    def rename(self, source: TuNode, target: TuNode, noreplace: bool) -> int:
+        if source.err != 0:
+            return source.err
+        if target.err != 0:
+            return target.err
+        if source.dots or target.dots:
+            return -TU_EBUSY
+        if source.mount != target.mount and source.mount >= 0 and target.mount >= 0:
+            return -TU_EXDEV
+        if not self.writable(source) or not self.writable(target):
+            return -TU_EROFS
+        if not source.exists:
+            return -TU_ENOENT
+        if noreplace and target.exists:
+            return -TU_EEXIST
+        if source.stat.kind == TU_NODE_LINK or (target.exists and target.stat.kind == TU_NODE_LINK):
+            return -TU_EACCES
+        directory: bool = source.stat.kind == TU_NODE_DIR
+        if not directory and (source.slash or target.slash):
+            return -TU_ENOTDIR
+        if tu_has_prefix(target.parts, source.parts):
+            if len(target.parts) == len(source.parts):
+                return 0
+            return -TU_EINVAL
+        if tu_has_prefix(source.parts, target.parts):
+            return -TU_ENOTEMPTY
+        if self.busy(source) or (target.exists and self.busy(target)):
+            return -TU_EBUSY
+        if target.bad_name:
+            return -TU_EINVAL
+        root: str = self.mounts[source.mount].root
+        if target.exists:
+            if directory:
+                if target.stat.kind != TU_NODE_DIR:
+                    return -TU_ENOTDIR
+                # Windows cannot replace a directory: remove the empty target first.
+                removed: int = host_fs_remove(root, target.rel, True)
+                if removed < 0:
+                    return tu_errno(removed)
+            elif target.stat.kind == TU_NODE_DIR:
+                return -TU_EISDIR
+        status: int = host_fs_rename(root, source.rel, root, target.rel, target.exists and not directory)
+        if status < 0:
+            return tu_errno(status)
+        return 0

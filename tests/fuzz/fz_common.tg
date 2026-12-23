@@ -1,0 +1,96 @@
+"""Shared pieces of the fuzzers: deterministic PRNG, argv, guest memory invariants."""
+import mem
+import sys
+
+from tigruniversal.tu_gmem import TuMem, TuRegion, TU_PAGE
+
+
+class FzRng:
+    """xorshift64; the same (seed, case) always gives the same input."""
+    s: int
+
+    def __init__(self, seed: int, case: int) -> None:
+        x: u64 = i64(seed).cast_unsigned().wrapping_mul(u64(2654435761)) ^ i64(case).cast_unsigned().wrapping_mul(u64(11400714819323198485))
+        self.s = int(x.cast_signed()) | 1
+        self.next()
+        self.next()
+
+    def next(self) -> int:
+        x: u64 = i64(self.s).cast_unsigned()
+        x = x ^ x.wrapping_shl(13)
+        x = x ^ x.wrapping_shr(7)
+        x = x ^ x.wrapping_shl(17)
+        self.s = int(x.cast_signed())
+        return self.s
+
+    def below(self, n: int) -> int:
+        return (self.next() & 9223372036854775807) % n
+
+    def one_in(self, n: int) -> bool:
+        return self.below(n) == 0
+
+    def pick(self, values: list[int]) -> int:
+        return values[self.below(len(values))]
+
+    def edge(self) -> int:
+        e: list[int] = [0, 1, 2, 7, 8, 63, 64, 127, 128, 255, 4095, 4096, 4097, 65535, 65536, 2147483647, 2147483648, 4294967295, 4294967296, 140737488351232, 140737488355327, 140737488355328, 9223372036854775807, -9223372036854775807 - 1, -1, -2, -4096, -65536]
+        return self.pick(e)
+
+    def value(self) -> int:
+        if self.one_in(2):
+            return self.edge()
+        return self.next()
+
+
+def fz_arg(name: str, fallback: int) -> int:
+    i: int = 1
+    while i + 1 < len(sys.argv):
+        if sys.argv[i] == name:
+            return int(sys.argv[i + 1])
+        i += 1
+    return fallback
+
+
+def fz_text_arg(name: str, fallback: str) -> str:
+    i: int = 1
+    while i + 1 < len(sys.argv):
+        if sys.argv[i] == name:
+            return sys.argv[i + 1]
+        i += 1
+    return fallback
+
+
+def fz_log(text: str) -> None:
+    eprint("FZ " + text)
+
+
+def fz_hex_bytes(data: list[int]) -> str:
+    digits: str = "0123456789abcdef"
+    out: str = ""
+    for b in data:
+        out = out + digits[(b >> 4) & 15] + digits[b & 15] + " "
+    return out
+
+
+def fz_mem_problem(m: TuMem) -> str:
+    """"" when the region table is consistent."""
+    if len(m.keys) != len(m.regions) or len(m.slots) != len(m.regions):
+        return "index length differs from region count"
+    total: int = 0
+    i: int = 0
+    while i < len(m.keys):
+        slot: int = m.slots[i]
+        if slot < 0 or slot >= len(m.regions):
+            return "slot out of range"
+        r: TuRegion = m.regions[slot]
+        if r.base != m.keys[i]:
+            return "key does not match its region"
+        if r.size <= 0 or r.size % TU_PAGE != 0 or r.base % TU_PAGE != 0:
+            return "bad region geometry"
+        if i > 0 and r.base + r.size > m.keys[i - 1]:
+            return "regions overlap or are unsorted"
+        total += r.size
+        i += 1
+    if total != m.used:
+        return "used " + str(m.used) + " differs from mapped " + str(total)
+    return ""

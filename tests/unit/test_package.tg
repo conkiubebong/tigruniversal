@@ -1,0 +1,24 @@
+"""Public API as a consumer sees it: run a fixture through `from tigruniversal import ...`."""
+import fs
+import mem
+
+from tigruniversal import TuProc, tu_load, tu_run_guest
+
+def main() -> None:
+    data: list[int] = fs.read_bytes("tests/fixtures/exit42.elf")
+    buf: int = mem.alloc(len(data))
+    i: int = 0
+    while i < len(data):
+        mem.write_u8(buf + i, data[i])
+        i += 1
+    argv: list[str] = ["exit42"]
+    env: list[str] = []
+    p: TuProc = tu_load(buf, len(data), argv, env)
+    mem.free(buf)
+    failures: int = 0
+    if p.error != "" or tu_run_guest(p, 1000000) != 42:
+        failures = 1
+    p.m.release()
+    print("package failures " + str(failures))
+
+main()

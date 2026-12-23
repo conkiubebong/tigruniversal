@@ -1,0 +1,18 @@
+"""Host blocks for guest memory on Linux: zeroed, and 0 instead of a trap when memory runs out."""
+@extern("C", dll="libc.so.6", name="calloc")
+def libc_calloc(count: int, size: int) -> int:
+    pass
+
+
+@extern("C", dll="libc.so.6", name="free")
+def libc_free(block: int) -> None:
+    pass
+
+
+def tu_block_alloc(size: int) -> int:
+    """A zeroed block of `size` > 0 bytes, or 0."""
+    return libc_calloc(1, size)
+
+
+def tu_block_free(block: int) -> None:
+    libc_free(block)

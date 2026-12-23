@@ -1,0 +1,131 @@
+"""Neutral constants and types of the host layer (tigruniversal/docs/INTERFACES.md, "Host layer").
+
+Error convention: a host function returns a value >= 0 on success and one of the negative
+TU_HOST_E* codes on failure. No operating system handle or error number crosses this boundary.
+"""
+
+TU_HOST_EIO: int = -1
+TU_HOST_EPIPE: int = -2
+TU_HOST_EBADF: int = -3
+TU_HOST_ESPIPE: int = -4
+TU_HOST_EINVAL: int = -5
+TU_HOST_ENOENT: int = -6
+TU_HOST_ETOOBIG: int = -7
+TU_HOST_EACCES: int = -8
+TU_HOST_EEXIST: int = -9
+TU_HOST_ENOTDIR: int = -10
+TU_HOST_EISDIR: int = -11
+TU_HOST_ENOTEMPTY: int = -12
+TU_HOST_ENOSPC: int = -13
+TU_HOST_EBUSY: int = -14
+TU_HOST_EXDEV: int = -15
+TU_HOST_ENAMETOOLONG: int = -16
+
+# File system (the functions named host_fs_*). A path is `(root, parts)`: `root` is a directory
+# name returned by host_fs_root, `parts` the names below it. The caller has validated every part
+# (no separator, no "." or ".."). The backend must never follow a symbolic link or junction below
+# the root, and must match names case-sensitively.
+TU_NODE_FILE: int = 1
+TU_NODE_DIR: int = 2
+TU_NODE_LINK: int = 3
+TU_NODE_OTHER: int = 4
+
+# Flags of host_fs_open. CREATE alone opens or creates; with EXCL an existing name is EEXIST.
+TU_HOST_O_READ: int = 1
+TU_HOST_O_WRITE: int = 2
+TU_HOST_O_CREATE: int = 4
+TU_HOST_O_EXCL: int = 8
+TU_HOST_O_TRUNC: int = 16
+
+
+class TuHostStat:
+    """Times are nanoseconds since 1970-01-01 UTC."""
+
+    kind: int
+    size: int
+    dev: int
+    ino: int
+    nlink: int
+    atime: int
+    mtime: int
+    ctime: int
+
+    def __init__(self) -> None:
+        self.kind = 0
+        self.size = 0
+        self.dev = 0
+        self.ino = 0
+        self.nlink = 1
+        self.atime = 0
+        self.mtime = 0
+        self.ctime = 0
+
+
+class TuHostDirent:
+    name: str
+    kind: int
+    ino: int
+
+    def __init__(self, name: str, kind: int, ino: int) -> None:
+        self.name = name
+        self.kind = kind
+        self.ino = ino
+
+
+class TuHostRoot:
+    """Canonical name of a directory to be mounted; `status` is 0 or a TU_HOST_E* code."""
+
+    status: int
+    path: str
+
+    def __init__(self) -> None:
+        self.status = 0
+        self.path = ""
+
+# The three standard streams are named by number.
+TU_STDIN: int = 0
+TU_STDOUT: int = 1
+TU_STDERR: int = 2
+
+# What a standard stream is connected to.
+TU_STREAM_NONE: int = 0
+TU_STREAM_FILE: int = 1
+TU_STREAM_DEVICE: int = 2
+TU_STREAM_PIPE: int = 3
+TU_STREAM_TERMINAL: int = 4
+
+
+class TuHostFile:
+    """A whole host file in a `mem.alloc` block; `status` is 0 or a TU_HOST_E* code (no block then)."""
+
+    status: int
+    data: int
+    size: int
+
+    def __init__(self) -> None:
+        self.status = 0
+        self.data = 0
+        self.size = 0
+
+# Socket addresses and poll bits of the socket host layer (tu_sock).
+TU_SOCK_IP4: int = 4
+TU_SOCK_IP6: int = 6
+TU_SOCK_STREAM: int = 1
+TU_SOCK_DGRAM: int = 2
+TU_POLL_IN: int = 1
+TU_POLL_OUT: int = 4
+TU_POLL_ERR: int = 8
+TU_POLL_HUP: int = 16
+
+
+class TuSockAddr:
+    """`ip` holds 4 or 16 bytes in network order; `port` is in host order."""
+
+    family: int
+    port: int
+    ip: list[int]
+
+    def __init__(self) -> None:
+        self.family = TU_SOCK_IP4
+        self.port = 0
+        self.ip = []

@@ -1,0 +1,24 @@
+"""Cost of the host memory primitives behind mmap/mprotect, and what a failed allocation returns."""
+import mem
+
+from tigruniversal.tu_host import host_monotonic_ns
+
+
+def main() -> None:
+    size: int = 268435456
+    t0: int = host_monotonic_ns()
+    a: int = mem.alloc(size)
+    t1: int = host_monotonic_ns()
+    mem.fill(a, 0, size)
+    t2: int = host_monotonic_ns()
+    b: int = mem.alloc(size)
+    mem.copy(b, a, size)
+    t3: int = host_monotonic_ns()
+    print("alloc ms " + str((t1 - t0) // 1000000) + " fill ms " + str((t2 - t1) // 1000000) + " alloc+copy ms " + str((t3 - t2) // 1000000))
+    mem.free(a)
+    mem.free(b)
+    huge: int = mem.alloc(1152921504606846976)
+    print("alloc(2^60) returned " + str(huge))
+
+
+main()

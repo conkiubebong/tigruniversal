@@ -1,0 +1,107 @@
+"""Windows x64 side of the FFI: library loading and the two generated Win64 thunks."""
+import mem
+
+@extern("C", dll="kernel32.dll")
+def LoadLibraryExW(name: list[u16], file: int, flags: u32) -> int:
+    pass
+
+@extern("C", dll="kernel32.dll")
+def GetProcAddress(module: int, name: list[u8]) -> int:
+    pass
+
+@extern("C", dll="kernel32.dll")
+def GetCurrentThreadId() -> u32:
+    pass
+
+@extern("C", indirect=True)
+def x_ffi_enter(code: int, block: int) -> None:
+    pass
+
+
+def tu_ffi_thread() -> int:
+    return int(GetCurrentThreadId())
+
+
+def tu_ffi_library(name: str, system: bool) -> int:
+    """`name` is a bare file name for a system library, else a full path. 0 on failure."""
+    wide: list[u16] = name.encode_utf16z()
+    # SEARCH_SYSTEM32, plus SEARCH_DLL_LOAD_DIR for an explicit path.
+    flags: int = 2048 if system else 2304
+    return LoadLibraryExW(wide, 0, u32(flags))
+
+
+def tu_ffi_symbol(module: int, name: str) -> int:
+    ascii: list[u8] = name.encode_utf8z()
+    return GetProcAddress(module, ascii)
+
+
+def tu_ffi_code(bytes: list[int]) -> int:
+    """A read+execute page holding `bytes`, never writable and executable at once."""
+    page: int = mem.map(4096, 3)
+    i: int = 0
+    while i < len(bytes):
+        mem.write_u8(page + i, bytes[i])
+        i += 1
+    mem.protect(page, 4096, 5)
+    return page
+
+
+def tu_ffi_call_thunk() -> int:
+    """void thunk(block): block = fn, result rax, result xmm0, pad, 16 argument slots.
+    Each of the first four slots goes to both its integer and its XMM register, so one thunk
+    serves every mix of integer and floating parameters."""
+    return tu_ffi_code([
+        0x53, 0x56, 0x57,                          # push rbx, rsi, rdi
+        0x48, 0x89, 0xCB,                          # mov rbx, rcx
+        0x48, 0x81, 0xEC, 0x80, 0, 0, 0,           # sub rsp, 128
+        0x48, 0x8D, 0x73, 0x40,                    # lea rsi, [rbx+64]
+        0x48, 0x8D, 0x7C, 0x24, 0x20,              # lea rdi, [rsp+32]
+        0xB9, 12, 0, 0, 0,                         # mov ecx, 12
+        0xFC, 0xF3, 0x48, 0xA5,                    # cld; rep movsq
+        0x48, 0x8B, 0x4B, 0x20,                    # mov rcx, [rbx+32]
+        0x48, 0x8B, 0x53, 0x28,                    # mov rdx, [rbx+40]
+        0x4C, 0x8B, 0x43, 0x30,                    # mov r8, [rbx+48]
+        0x4C, 0x8B, 0x4B, 0x38,                    # mov r9, [rbx+56]
+        0x66, 0x48, 0x0F, 0x6E, 0xC1,              # movq xmm0, rcx
+        0x66, 0x48, 0x0F, 0x6E, 0xCA,              # movq xmm1, rdx
+        0x66, 0x49, 0x0F, 0x6E, 0xD0,              # movq xmm2, r8
+        0x66, 0x49, 0x0F, 0x6E, 0xD9,              # movq xmm3, r9
+        0xFF, 0x13,                                # call [rbx]
+        0x48, 0x89, 0x43, 0x08,                    # mov [rbx+8], rax
+        0x66, 0x48, 0x0F, 0x7E, 0xC0,              # movq rax, xmm0
+        0x48, 0x89, 0x43, 0x10,                    # mov [rbx+16], rax
+        0x48, 0x81, 0xC4, 0x80, 0, 0, 0,           # add rsp, 128
+        0x5F, 0x5E, 0x5B, 0xC3])                   # pop rdi, rsi, rbx; ret
+
+
+def tu_ffi_trampoline(target: int, slot: int, floats: list[bool]) -> int:
+    """A Win64 function that stores its arguments in one array and returns
+    target(slot, array) in both rax and xmm0. `floats[i]`: argument i arrives in XMM."""
+    b: list[int] = []
+    i: int = 0
+    while i < 4 and i < len(floats):
+        disp: int = 8 + 8 * i
+        if floats[i]:
+            # movq [rsp+disp], xmm_i
+            tu_ffi_append(b, [0x66, 0x0F, 0xD6, 0x44 + 8 * i, 0x24, disp])
+        else:
+            rex: list[int] = [0x48, 0x48, 0x4C, 0x4C]
+            modrm: list[int] = [0x4C, 0x54, 0x44, 0x4C]
+            tu_ffi_append(b, [rex[i], 0x89, modrm[i], 0x24, disp])
+        i += 1
+    tu_ffi_append(b, [0x48, 0x8D, 0x54, 0x24, 0x08])        # lea rdx, [rsp+8]
+    tu_ffi_append(b, [0xB9, slot & 255, (slot >> 8) & 255, 0, 0])   # mov ecx, slot
+    tu_ffi_append(b, [0x48, 0x83, 0xEC, 0x28])              # sub rsp, 40
+    tu_ffi_append(b, [0x48, 0xB8])                          # mov rax, target
+    i = 0
+    while i < 8:
+        b.append((target >> (8 * i)) & 255)
+        i += 1
+    tu_ffi_append(b, [0xFF, 0xD0, 0x48, 0x83, 0xC4, 0x28])  # call rax; add rsp, 40
+    tu_ffi_append(b, [0x66, 0x48, 0x0F, 0x6E, 0xC0, 0xC3])  # movq xmm0, rax; ret
+    return tu_ffi_code(b)
+
+
+def tu_ffi_append(out: list[int], more: list[int]) -> None:
+    for v in more:
+        out.append(v)

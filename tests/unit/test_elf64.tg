@@ -1,0 +1,100 @@
+"""ELF64 parser: a minimal valid image and hostile variants of it."""
+import mem
+
+from tigruniversal.tu_elf64 import TuElf, tu_elf_parse
+
+def check(name: str, ok: bool) -> None:
+    global failures
+    if not ok:
+        print("FAIL " + name)
+        failures += 1
+
+def put(block: int, at: int, width: int, value: int) -> None:
+    i: int = 0
+    while i < width:
+        mem.write_u8(block + at + i, (value >> (8 * i)) & 255)
+        i += 1
+
+def image() -> int:
+    """512 byte static EXEC: one R-X PT_LOAD of the whole file at 0x400000."""
+    b: int = mem.alloc(512)
+    mem.fill(b, 0, 512)
+    put(b, 0, 4, 1179403647)
+    put(b, 4, 1, 2)
+    put(b, 5, 1, 1)
+    put(b, 6, 1, 1)
+    put(b, 16, 2, 2)
+    put(b, 18, 2, 62)
+    put(b, 20, 4, 1)
+    put(b, 24, 8, 4194480)
+    put(b, 32, 8, 64)
+    put(b, 54, 2, 56)
+    put(b, 56, 2, 1)
+    put(b, 64, 4, 1)
+    put(b, 68, 4, 5)
+    put(b, 72, 8, 0)
+    put(b, 80, 8, 4194304)
+    put(b, 96, 8, 512)
+    put(b, 104, 8, 512)
+    put(b, 112, 8, 4096)
+    return b
+
+def rejects(name: str, at: int, width: int, value: int) -> None:
+    b: int = image()
+    put(b, at, width, value)
+    e: TuElf = tu_elf_parse(b, 512)
+    check(name, e.error != "")
+    mem.free(b)
+
+failures: int = 0
+good: int = image()
+e: TuElf = tu_elf_parse(good, 512)
+check("valid: " + e.error, e.error == "")
+check("fields", e.entry == 4194480 and e.etype == 2 and len(e.segments) == 1)
+check("segment", e.segments[0].vaddr == 4194304 and e.segments[0].memsz == 512 and e.segments[0].prot == 5)
+
+# Every truncation is rejected (the segment covers the whole file).
+n: int = 0
+while n < 512:
+    t: TuElf = tu_elf_parse(good, n)
+    check("truncated " + str(n), t.error != "")
+    n += 1
+mem.free(good)
+
+rejects("magic", 0, 1, 0)
+rejects("class 32", 4, 1, 1)
+rejects("big endian", 5, 1, 2)
+rejects("type REL", 16, 2, 1)
+rejects("machine arm64", 18, 2, 183)
+rejects("entry negative", 24, 8, -1)
+rejects("phoff huge", 32, 8, 9223372036854775807)
+rejects("phoff negative", 32, 8, -8)
+rejects("phentsize", 54, 2, 32)
+rejects("phnum zero", 56, 2, 0)
+rejects("phnum huge", 56, 2, 65535)
+rejects("offset overflow", 72, 8, 9223372036854771712)
+rejects("offset negative", 72, 8, -4096)
+rejects("vaddr negative", 80, 8, -4096)
+rejects("vaddr top", 80, 8, 9223372036854771712)
+rejects("vaddr low", 80, 8, 0)
+rejects("filesz past end", 96, 8, 4096)
+rejects("filesz negative", 96, 8, -1)
+rejects("memsz below filesz", 104, 8, 16)
+rejects("memsz huge", 104, 8, 1099511627776)
+rejects("alignment odd", 112, 8, 24)
+rejects("misaligned vaddr", 80, 8, 4194312)
+rejects("no load", 64, 4, 4)
+rejects("interp unterminated", 64, 4, 3)
+
+# Random single-byte corruption of the headers must never trap.
+i: int = 0
+while i < 120:
+    for v in [0, 1, 127, 128, 255]:
+        c: int = image()
+        put(c, i, 1, v)
+        f: TuElf = tu_elf_parse(c, 512)
+        check("fuzz", f.error != "" or len(f.segments) > 0)
+        mem.free(c)
+    i += 1
+
+print("elf64 failures " + str(failures))

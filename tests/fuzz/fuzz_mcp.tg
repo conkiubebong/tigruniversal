@@ -1,0 +1,192 @@
+"""MCP JSON-RPC input fuzzer (file based: the server reads the corpus on stdin).
+
+fuzz_mcp gen --out corpus.bin [--seed S] [--count N]
+fuzz_mcp check --in responses.txt
+"""
+import fs
+import mem
+import sys
+
+from tigr_json_value import SjResult, SjVal, sj_parse_bytes, sj_has, sj_get, SJ_OBJ, SJ_STR
+from tigruniversal.tu_host import host_read_file
+from tigruniversal.tu_host_api import TuHostFile
+from fz_common import FzRng, fz_arg, fz_text_arg, fz_log
+
+
+def bytes_of(text: str) -> list[int]:
+    raw: list[u8] = text.encode_utf8z()
+    out: list[int] = []
+    i: int = 0
+    while i < len(raw) - 1:
+        out.append(int(raw[i]))
+        i += 1
+    return out
+
+
+def token(g: FzRng) -> str:
+    q: str = "\""
+    atoms: list[str] = ["{", "}", "[", "]", ",", ":", "\"", "\\", "\\u", "\\u0000", "\\ud800", "\\udc00", "\\ud83d\\ude00", "null", "true", "false", "-", "0", "-0", "1e999", "1.5", "99999999999999999999999999", "9223372036854775807", "-9223372036854775808", "18446744073709551616", "e+", ".", " ", "\t", "\r", "jsonrpc", "2.0", "method", "id", "params", "name", "arguments", "tools/call", "tools/list", "initialize", "ping", "protocolVersion", "2025-06-18", "universal_report", "universal_inspect", "universal_run_test", "universal_capabilities", "universal_benchmark", "run_id", "run-1-1", "run-", "test_id", "fixture_id", "hello", "iterations", "suite", "host_profile", "windows-x64", "linux-x64", "..", "/", "%"]
+    return atoms[g.below(len(atoms))]
+
+
+def value(g: FzRng, depth: int) -> str:
+    k: int = g.below(12)
+    if k == 0:
+        return "null"
+    if k == 1:
+        return "true"
+    if k == 2:
+        return str(g.edge())
+    if k == 3:
+        return ["1e999", "-0", "1.5", "1e-999999999", "123456789012345678901234567890", "01", "--1", "1.", "1e", "NaN", "Infinity"][g.below(11)]
+    if k == 4 or k == 5:
+        return "\"" + token(g) + token(g) + "\""
+    if k == 6 and depth < 4:
+        return "[" + value(g, depth + 1) + "," + value(g, depth + 1) + "]"
+    if k == 7 and depth < 4:
+        return "{\"" + token(g) + "\":" + value(g, depth + 1) + "}"
+    if k == 8:
+        return "\"run-" + str(g.below(10)) + "-1\""
+    if k == 9:
+        return "\"" + ["hello", "windows-x64", "smoke", "malformed", "full", "argv", "loop", "spin", "../x", "run-../..", "a\\u0000b"][g.below(11)] + "\""
+    if k == 10:
+        return str(g.below(30) - 3)
+    return "\"\""
+
+
+def request(g: FzRng) -> str:
+    tools: list[str] = ["universal_inspect", "universal_run_test", "universal_compare", "universal_benchmark", "universal_report", "universal_capabilities", "nope"]
+    params: list[list[str]] = [["fixture_id"], ["test_id", "host_profile"], ["test_id"], ["test_id", "iterations"], ["run_id"], [], ["x"]]
+    method: str = ["tools/call", "tools/call", "tools/call", "tools/list", "ping", "initialize", "x"][g.below(7)]
+    t: int = g.below(len(tools))
+    args: str = ""
+    for p in params[t]:
+        if g.one_in(8):
+            continue
+        v: str = value(g, 0)
+        if g.one_in(2):
+            if p == "host_profile":
+                v = "\"linux-x64\""
+            elif p == "test_id" or p == "fixture_id":
+                v = "\"" + ["hello", "nothing", "exit42"][g.below(3)] + "\""
+            elif p == "iterations":
+                v = "1"
+        if args != "":
+            args = args + ","
+        args = args + "\"" + p + "\":" + v
+    body: str = "\"name\":\"" + tools[t] + "\",\"arguments\":{" + args + "}"
+    if method == "initialize":
+        body = "\"protocolVersion\":" + (value(g, 0) if g.one_in(2) else "\"2025-06-18\"")
+    elif g.one_in(10):
+        body = body + ",\"" + token(g) + "\":" + value(g, 0)
+    idv: str = str(g.below(100))
+    if g.one_in(6):
+        idv = value(g, 0)
+    ver: str = "\"2.0\""
+    if g.one_in(20):
+        ver = value(g, 0)
+    head: str = "{\"jsonrpc\":" + ver + ",\"method\":\"" + method + "\""
+    if not g.one_in(15):
+        head = head + ",\"id\":" + idv
+    if not g.one_in(15):
+        return head + ",\"params\":{" + body + "}}"
+    return head + ",\"params\":" + value(g, 0) + "}"
+
+
+def line(g: FzRng) -> list[int]:
+    k: int = g.below(10)
+    out: list[int] = []
+    if k <= 4:
+        out = bytes_of(request(g))
+        if k >= 3:
+            n: int = 1 + g.below(4)
+            while n > 0 and len(out) > 0:
+                at: int = g.below(len(out))
+                how: int = g.below(4)
+                if how == 0:
+                    out[at] = g.below(256)
+                elif how == 1:
+                    while len(out) > at:
+                        out.pop()
+                elif how == 2:
+                    for b in bytes_of(token(g)):
+                        out.append(b)
+                else:
+                    out[at] = out[g.below(len(out))]
+                n -= 1
+    elif k <= 7:
+        text: str = ""
+        n2: int = g.below(40)
+        while n2 > 0:
+            text = text + token(g)
+            n2 -= 1
+        out = bytes_of(text)
+    elif k == 8:
+        n3: int = g.below(80)
+        while n3 > 0:
+            out.append(g.below(256))
+            n3 -= 1
+    elif g.one_in(30):
+        open_text: str = "[" if g.one_in(2) else "{\"a\":"
+        deep: int = g.pick([126, 127, 128, 129, 5000, 13000])
+        while deep > 0:
+            for b2 in bytes_of(open_text):
+                out.append(b2)
+            deep -= 1
+    else:
+        out = bytes_of(request(g))
+    clean: list[int] = []
+    for b3 in out:
+        if b3 != 10:
+            clean.append(b3)
+    return clean
+
+
+def gen() -> None:
+    seed: int = fz_arg("--seed", 1)
+    count: int = fz_arg("--count", 5000)
+    data: list[int] = bytes_of("{\"jsonrpc\":\"2.0\",\"id\":0,\"method\":\"initialize\",\"params\":{\"protocolVersion\":\"2025-06-18\"}}\n")
+    i: int = 0
+    while i < count:
+        g: FzRng = FzRng(seed, i)
+        for b in line(g):
+            data.append(b)
+        data.append(10)
+        i += 1
+    for b4 in bytes_of("{\"jsonrpc\":\"2.0\",\"id\":\"end-marker\",\"method\":\"ping\"}\n"):
+        data.append(b4)
+    fs.write_bytes(fz_text_arg("--out", "corpus.bin"), data)
+    fz_log("corpus bytes " + str(len(data)))
+
+
+def check() -> None:
+    f: TuHostFile = host_read_file(fz_text_arg("--in", ""), 268435456)
+    raw: list[u8] = []
+    i: int = 0
+    n: int = 0
+    bad: int = 0
+    last: str = ""
+    while i < f.size:
+        b: int = mem.read_u8(f.data + i)
+        if b == 10:
+            r: SjResult = sj_parse_bytes(raw)
+            if not r.ok or r.val.kind != SJ_OBJ or not sj_has(r.val, "jsonrpc") or not (sj_has(r.val, "result") or sj_has(r.val, "error")):
+                bad += 1
+                if bad < 6:
+                    fz_log("BUG bad response line " + str(n))
+            else:
+                v: SjVal = sj_get(r.val, "id")
+                if v.kind == SJ_STR:
+                    last = v.s
+            raw = []
+            n += 1
+        else:
+            raw.append(u8(b))
+        i += 1
+    fz_log("responses " + str(n) + " bad " + str(bad) + " end marker " + str(last == "end-marker"))
+
+
+if sys.argv[1] == "gen":
+    gen()
+else:
+    check()

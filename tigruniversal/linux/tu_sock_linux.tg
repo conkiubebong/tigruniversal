@@ -1,0 +1,427 @@
+"""Socket host layer, linux backend (glibc). Contract: tigruniversal/docs/THREADS_NET.md.
+
+Import `tu_sock`, not this module. A handle is an index into the table below, never a descriptor.
+All sockets are non-blocking and close-on-exec. Errors are negative errno values.
+
+FFI declarations follow tigr_net (tigr_net/linux/sys.tg, MIT or Apache-2.0); the code is new.
+"""
+import mem
+
+from tigruniversal.tu_host_api import TuSockAddr, TU_SOCK_IP4, TU_SOCK_IP6, TU_SOCK_STREAM, TU_SOCK_DGRAM, TU_POLL_IN, TU_POLL_OUT, TU_POLL_ERR
+
+
+@extern("C", dll="libc.so.6", name="socket")
+def tu_sl_socket(af: i32, kind: i32, proto: i32) -> i32:
+    pass
+
+@extern("C", dll="libc.so.6", name="close")
+def tu_sl_close(fd: i32) -> i32:
+    pass
+
+@extern("C", dll="libc.so.6", name="connect")
+def tu_sl_connect(fd: i32, address: int, size: u32) -> i32:
+    pass
+
+@extern("C", dll="libc.so.6", name="bind")
+def tu_sl_bind(fd: i32, address: int, size: u32) -> i32:
+    pass
+
+@extern("C", dll="libc.so.6", name="listen")
+def tu_sl_listen(fd: i32, backlog: i32) -> i32:
+    pass
+
+@extern("C", dll="libc.so.6", name="accept4")
+def tu_sl_accept4(fd: i32, address: int, size: int, flags: i32) -> i32:
+    pass
+
+@extern("C", dll="libc.so.6", name="send")
+def tu_sl_send(fd: i32, buffer: int, count: int, flags: i32) -> int:
+    pass
+
+@extern("C", dll="libc.so.6", name="recv")
+def tu_sl_recv(fd: i32, buffer: int, count: int, flags: i32) -> int:
+    pass
+
+@extern("C", dll="libc.so.6", name="sendto")
+def tu_sl_sendto(fd: i32, buffer: int, count: int, flags: i32, address: int, size: u32) -> int:
+    pass
+
+@extern("C", dll="libc.so.6", name="recvfrom")
+def tu_sl_recvfrom(fd: i32, buffer: int, count: int, flags: i32, address: int, size: int) -> int:
+    pass
+
+@extern("C", dll="libc.so.6", name="getsockname")
+def tu_sl_getsockname(fd: i32, address: int, size: int) -> i32:
+    pass
+
+@extern("C", dll="libc.so.6", name="getpeername")
+def tu_sl_getpeername(fd: i32, address: int, size: int) -> i32:
+    pass
+
+@extern("C", dll="libc.so.6", name="setsockopt")
+def tu_sl_setsockopt(fd: i32, level: i32, name: i32, value: int, size: u32) -> i32:
+    pass
+
+@extern("C", dll="libc.so.6", name="getsockopt")
+def tu_sl_getsockopt(fd: i32, level: i32, name: i32, value: int, size: int) -> i32:
+    pass
+
+@extern("C", dll="libc.so.6", name="shutdown")
+def tu_sl_shutdown(fd: i32, how: i32) -> i32:
+    pass
+
+@extern("C", dll="libc.so.6", name="poll")
+def tu_sl_poll(fds: int, count: int, timeout: i32) -> i32:
+    pass
+
+@extern("C", dll="libc.so.6", name="ioctl")
+def tu_sl_ioctl(fd: i32, request: int, argument: int) -> i32:
+    pass
+
+@extern("C", dll="libc.so.6", name="clock_gettime")
+def tu_sl_clock(clock: i32, out: int) -> i32:
+    pass
+
+@extern("C", dll="libc.so.6", name="__errno_location")
+def tu_sl_errno_location() -> int:
+    pass
+
+
+# One entry per handle in each list; tu_sl_fd is -1 for a free entry.
+tu_sl_fd: list[int] = []
+tu_sl_family: list[int] = []
+tu_sl_kind: list[int] = []
+
+# Scratch block: sockaddr 0 (128), length 128, int value 136, timespec 144 (16).
+tu_sl_state_block: list[int] = [0, 0, 0]      # block, pollfd array, its capacity
+
+
+def tu_sl_scratch() -> int:
+    if tu_sl_state_block[0] == 0:
+        tu_sl_state_block[0] = mem.alloc(160)
+    return tu_sl_state_block[0]
+
+
+def tu_sl_errno() -> int:
+    return mem.read_i32(tu_sl_errno_location())
+
+
+def tu_sl_valid(h: int) -> bool:
+    return h >= 0 and h < len(tu_sl_fd) and tu_sl_fd[h] != -1
+
+
+def tu_sl_add(fd: int, family: int, kind: int) -> int:
+    h: int = 0
+    while h < len(tu_sl_fd) and tu_sl_fd[h] != -1:
+        h += 1
+    if h == len(tu_sl_fd):
+        tu_sl_fd.append(-1)
+        tu_sl_family.append(0)
+        tu_sl_kind.append(0)
+    tu_sl_fd[h] = fd
+    tu_sl_family[h] = family
+    tu_sl_kind[h] = kind
+    return h
+
+
+def host_sock_open(family: int, kind: int) -> int:
+    if family != TU_SOCK_IP4 and family != TU_SOCK_IP6:
+        return -97
+    if kind != TU_SOCK_STREAM and kind != TU_SOCK_DGRAM:
+        return -22
+    af: int = 2 if family == TU_SOCK_IP4 else 10
+    # SOCK_NONBLOCK | SOCK_CLOEXEC
+    fd: int = int(tu_sl_socket(i32(af), i32(kind | 2048 | 524288), i32(0)))
+    if fd < 0:
+        return -tu_sl_errno()
+    return tu_sl_add(fd, family, kind)
+
+
+def host_sock_close(h: int) -> int:
+    if not tu_sl_valid(h):
+        return -9
+    fd: int = tu_sl_fd[h]
+    tu_sl_fd[h] = -1
+    if int(tu_sl_close(i32(fd))) != 0:
+        return -tu_sl_errno()
+    return 0
+
+
+def tu_sl_put_address(addr: TuSockAddr) -> int:
+    """Write the sockaddr at the start of the scratch block; returns its size."""
+    s: int = tu_sl_scratch()
+    mem.fill(s, 0, 28)
+    v4: bool = addr.family == TU_SOCK_IP4
+    mem.write_u16(s, 2 if v4 else 10)
+    mem.write_u8(s + 2, (addr.port >> 8) & 255)
+    mem.write_u8(s + 3, addr.port & 255)
+    at: int = s + 4 if v4 else s + 8
+    size: int = 4 if v4 else 16
+    i: int = 0
+    while i < size and i < len(addr.ip):
+        mem.write_u8(at + i, addr.ip[i] & 255)
+        i += 1
+    return 16 if v4 else 28
+
+
+def tu_sl_get_address(out: TuSockAddr) -> None:
+    s: int = tu_sl_scratch()
+    v4: bool = mem.read_u16(s) == 2
+    out.family = TU_SOCK_IP4 if v4 else TU_SOCK_IP6
+    out.port = (mem.read_u8(s + 2) << 8) | mem.read_u8(s + 3)
+    at: int = s + 4 if v4 else s + 8
+    size: int = 4 if v4 else 16
+    ip: list[int] = []
+    i: int = 0
+    while i < size:
+        ip.append(mem.read_u8(at + i))
+        i += 1
+    out.ip = ip
+
+
+def host_sock_connect(h: int, addr: TuSockAddr) -> int:
+    if not tu_sl_valid(h):
+        return -9
+    if addr.family != tu_sl_family[h]:
+        return -97
+    size: int = tu_sl_put_address(addr)
+    if int(tu_sl_connect(i32(tu_sl_fd[h]), tu_sl_scratch(), u32(size))) != 0:
+        return -tu_sl_errno()
+    return 0
+
+
+def host_sock_bind(h: int, addr: TuSockAddr) -> int:
+    if not tu_sl_valid(h):
+        return -9
+    if addr.family != tu_sl_family[h]:
+        return -97
+    size: int = tu_sl_put_address(addr)
+    if int(tu_sl_bind(i32(tu_sl_fd[h]), tu_sl_scratch(), u32(size))) != 0:
+        return -tu_sl_errno()
+    return 0
+
+
+def host_sock_listen(h: int, backlog: int) -> int:
+    if not tu_sl_valid(h):
+        return -9
+    depth: int = 2147483647 if backlog < 0 else min(backlog, 2147483647)
+    if int(tu_sl_listen(i32(tu_sl_fd[h]), i32(depth))) != 0:
+        return -tu_sl_errno()
+    return 0
+
+
+def host_sock_accept(h: int, peer: TuSockAddr) -> int:
+    """A new handle; `peer` receives the remote address."""
+    if not tu_sl_valid(h):
+        return -9
+    s: int = tu_sl_scratch()
+    mem.write_u32(s + 128, 128)
+    fd: int = int(tu_sl_accept4(i32(tu_sl_fd[h]), s, s + 128, i32(2048 | 524288)))
+    if fd < 0:
+        return -tu_sl_errno()
+    tu_sl_get_address(peer)
+    return tu_sl_add(fd, tu_sl_family[h], TU_SOCK_STREAM)
+
+
+def host_sock_send(h: int, buf: int, count: int) -> int:
+    if not tu_sl_valid(h):
+        return -9
+    if count < 0:
+        return -22
+    # MSG_NOSIGNAL: the guest layer raises the guest's SIGPIPE.
+    sent: int = tu_sl_send(i32(tu_sl_fd[h]), buf, min(count, 1073741824), i32(16384))
+    if sent < 0:
+        return -tu_sl_errno()
+    return sent
+
+
+def host_sock_recv(h: int, buf: int, count: int, peek: bool) -> int:
+    """Bytes received, 0 at the end of the stream."""
+    if not tu_sl_valid(h):
+        return -9
+    if count < 0:
+        return -22
+    flags: int = 2 if peek else 0
+    got: int = tu_sl_recv(i32(tu_sl_fd[h]), buf, min(count, 1073741824), i32(flags))
+    if got < 0:
+        return -tu_sl_errno()
+    return got
+
+
+def host_sock_sendto(h: int, buf: int, count: int, addr: TuSockAddr) -> int:
+    if not tu_sl_valid(h):
+        return -9
+    if count < 0:
+        return -22
+    # A stream socket ignores the address.
+    if tu_sl_kind[h] == TU_SOCK_STREAM:
+        return host_sock_send(h, buf, count)
+    if addr.family != tu_sl_family[h]:
+        return -97
+    size: int = tu_sl_put_address(addr)
+    sent: int = tu_sl_sendto(i32(tu_sl_fd[h]), buf, min(count, 1073741824), i32(16384), tu_sl_scratch(), u32(size))
+    if sent < 0:
+        return -tu_sl_errno()
+    return sent
+
+
+def host_sock_recvfrom(h: int, buf: int, count: int, peek: bool, peer: TuSockAddr) -> int:
+    """As host_sock_recv; `peer` receives a datagram's sender and is left alone for a stream."""
+    if not tu_sl_valid(h):
+        return -9
+    if count < 0:
+        return -22
+    if tu_sl_kind[h] == TU_SOCK_STREAM:
+        return host_sock_recv(h, buf, count, peek)
+    s: int = tu_sl_scratch()
+    mem.fill(s, 0, 28)
+    mem.write_u32(s + 128, 128)
+    flags: int = 2 if peek else 0
+    got: int = tu_sl_recvfrom(i32(tu_sl_fd[h]), buf, min(count, 1073741824), i32(flags), s, s + 128)
+    if got < 0:
+        return -tu_sl_errno()
+    if mem.read_u16(s) != 0:
+        tu_sl_get_address(peer)
+    return got
+
+
+def host_sock_shutdown(h: int, how: int) -> int:
+    """`how` 0 = read, 1 = write, 2 = both."""
+    if not tu_sl_valid(h):
+        return -9
+    if how < 0 or how > 2:
+        return -22
+    if int(tu_sl_shutdown(i32(tu_sl_fd[h]), i32(how))) != 0:
+        return -tu_sl_errno()
+    return 0
+
+
+def host_sock_name(h: int, peer: bool, out: TuSockAddr) -> int:
+    if not tu_sl_valid(h):
+        return -9
+    s: int = tu_sl_scratch()
+    mem.write_u32(s + 128, 128)
+    status: int = 0
+    if peer:
+        status = int(tu_sl_getpeername(i32(tu_sl_fd[h]), s, s + 128))
+    else:
+        status = int(tu_sl_getsockname(i32(tu_sl_fd[h]), s, s + 128))
+    if status != 0:
+        return -tu_sl_errno()
+    tu_sl_get_address(out)
+    return 0
+
+
+def tu_sl_known_option(level: int, name: int) -> bool:
+    """The options of the windows backend, so that both hosts accept the same ones."""
+    if level == 1:
+        return name == 2 or name == 6 or name == 7 or name == 8 or name == 9 or name == 12 or name == 15
+    if level == 0:
+        return name == 1 or name == 2
+    if level == 6:
+        return name == 1 or name == 3 or name == 4 or name == 5 or name == 6 or name == 12
+    return level == 41 and name == 26
+
+
+def host_sock_setopt(h: int, level: int, name: int, value: int) -> int:
+    """`level` and `name` are Linux numbers, `value` an int option (see the windows backend)."""
+    if not tu_sl_valid(h):
+        return -9
+    s: int = tu_sl_scratch()
+    if level == 1 and name == 13:
+        # struct linger is two int: l_onoff, l_linger.
+        mem.write_i32(s + 136, 0 if value < 0 else 1)
+        mem.write_i32(s + 140, max(0, min(value, 2147483647)))
+        if int(tu_sl_setsockopt(i32(tu_sl_fd[h]), i32(1), i32(13), s + 136, u32(8))) != 0:
+            return -tu_sl_errno()
+        return 0
+    if not tu_sl_known_option(level, name):
+        return -92
+    mem.write_i32(s + 136, max(-2147483648, min(value, 2147483647)))
+    if int(tu_sl_setsockopt(i32(tu_sl_fd[h]), i32(level), i32(name), s + 136, u32(4))) != 0:
+        return -tu_sl_errno()
+    return 0
+
+
+def host_sock_error(h: int) -> int:
+    """The pending error as SO_ERROR reports it: 0 or a negative errno, cleared by the call."""
+    if not tu_sl_valid(h):
+        return -9
+    s: int = tu_sl_scratch()
+    mem.write_u32(s + 128, 4)
+    mem.write_i32(s + 136, 0)
+    if int(tu_sl_getsockopt(i32(tu_sl_fd[h]), i32(1), i32(4), s + 136, s + 128)) != 0:
+        return -tu_sl_errno()
+    return -mem.read_i32(s + 136)
+
+
+def host_sock_available(h: int) -> int:
+    """Bytes that can be read now; for UDP the size of the next datagram."""
+    if not tu_sl_valid(h):
+        return -9
+    s: int = tu_sl_scratch()
+    mem.write_i32(s + 136, 0)
+    if int(tu_sl_ioctl(i32(tu_sl_fd[h]), 21531, s + 136)) != 0:      # FIONREAD
+        return -tu_sl_errno()
+    return mem.read_i32(s + 136)
+
+
+def tu_sl_poll_array(count: int) -> int:
+    if count > tu_sl_state_block[2]:
+        capacity: int = max(64, tu_sl_state_block[2])
+        while capacity < count:
+            capacity *= 2
+        if tu_sl_state_block[1] != 0:
+            mem.free(tu_sl_state_block[1])
+        tu_sl_state_block[1] = mem.alloc(capacity * 8)
+        tu_sl_state_block[2] = capacity
+    return tu_sl_state_block[1]
+
+
+def tu_sl_now_ms() -> int:
+    s: int = tu_sl_scratch()
+    tu_sl_clock(i32(1), s + 144)
+    return mem.read_i64(s + 144) * 1000 + mem.read_i64(s + 152) // 1000000
+
+
+def host_sock_poll(h: int, events: int) -> int:
+    """The TU_POLL_* bits ready now; ERR and HUP are reported whether asked for or not."""
+    if not tu_sl_valid(h):
+        return TU_POLL_ERR
+    array: int = tu_sl_poll_array(1)
+    # The TU_POLL_* values are those of poll(2).
+    mem.write_i32(array, tu_sl_fd[h])
+    mem.write_u16(array + 4, events & (TU_POLL_IN | TU_POLL_OUT))
+    mem.write_u16(array + 6, 0)
+    if int(tu_sl_poll(array, 1, i32(0))) <= 0:
+        return 0
+    return mem.read_u16(array + 6) & 29
+
+
+def host_sock_wait(handles: list[int], events: list[int], timeout_ms: int) -> int:
+    """Sleep until a handle is ready (see host_sock_poll) or `timeout_ms` passed (negative: no
+    limit). Returns the number of ready handles, 0 on timeout."""
+    count: int = len(handles)
+    if count == 0 and timeout_ms < 0:
+        return 0
+    array: int = tu_sl_poll_array(max(1, count))
+    i: int = 0
+    while i < count:
+        if not tu_sl_valid(handles[i]):
+            return 1
+        mem.write_i32(array + 8 * i, tu_sl_fd[handles[i]])
+        mem.write_u16(array + 8 * i + 4, events[i] & (TU_POLL_IN | TU_POLL_OUT))
+        mem.write_u16(array + 8 * i + 6, 0)
+        i += 1
+    deadline: int = -1
+    if timeout_ms >= 0:
+        deadline = tu_sl_now_ms() + timeout_ms
+    while True:
+        left: int = -1
+        if deadline >= 0:
+            left = max(0, min(deadline - tu_sl_now_ms(), 2147483647))
+        ready: int = int(tu_sl_poll(array, count, i32(left)))
+        if ready >= 0:
+            return ready
+        if tu_sl_errno() != 4:          # EINTR
+            return -tu_sl_errno()

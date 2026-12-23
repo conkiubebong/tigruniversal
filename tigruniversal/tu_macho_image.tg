@@ -1,0 +1,83 @@
+"""Map the segments of a parsed Mach-O into a guest address space.
+
+Rebasing and binding (dyld opcodes, chained fixups) are not applied: with a non-zero slide the
+pointers inside the image still name the unslid addresses.
+"""
+from tigruniversal.tu_gmem import TuMem, TU_PAGE, TU_MEM_LIMIT, TU_ADDR_MAX, tu_copy_to_guest
+from tigruniversal.tu_macho import TuMacho, TuMachSegment, TU_MH_EXECUTE, TU_MH_DYLIB, TU_MH_BUNDLE, TU_MH_DYLINKER, TU_MH_PIE, TU_CPU_ARM64
+
+
+def tu_macho_mapped(s: TuMachSegment) -> bool:
+    """__PAGEZERO (no access ever, no file data) only reserves addresses and is not mapped."""
+    return s.vmsize > 0 and (s.maxprot != 0 or s.initprot != 0 or s.filesize > 0)
+
+
+def tu_macho_size(s: TuMachSegment) -> int:
+    return (s.vmsize + TU_PAGE - 1) // TU_PAGE * TU_PAGE
+
+
+def tu_macho_check(mh: TuMacho, m: TuMem, slide: int) -> str:
+    """"" when every segment can be mapped."""
+    if mh.error != "":
+        return mh.error
+    if mh.filetype != TU_MH_EXECUTE and mh.filetype != TU_MH_DYLIB and mh.filetype != TU_MH_BUNDLE and mh.filetype != TU_MH_DYLINKER:
+        return "file type is not a loadable image"
+    if mh.encrypted:
+        return "image is encrypted"
+    page: int = TU_PAGE
+    if mh.cputype == TU_CPU_ARM64:
+        page = 16384
+    if slide < -TU_ADDR_MAX or slide > TU_ADDR_MAX or slide % page != 0:
+        return "bad slide"
+    if slide != 0 and mh.filetype == TU_MH_EXECUTE and (mh.flags & TU_MH_PIE) == 0:
+        return "executable is not position independent"
+    total: int = 0
+    count: int = 0
+    for s in mh.segments:
+        if not tu_macho_mapped(s):
+            continue
+        if s.vmsize > TU_MEM_LIMIT:
+            return "segment is larger than the memory quota"
+        size: int = tu_macho_size(s)
+        if not m.valid_range(s.vmaddr + slide, size):
+            return "segment address is out of range"
+        if m.overlaps(s.vmaddr + slide, size):
+            return "segment range is already mapped"
+        total += size
+        count += 1
+        if total > TU_MEM_LIMIT - m.used:
+            return "image exceeds the memory quota"
+    if count == 0:
+        return "no loadable segment"
+    return ""
+
+
+def tu_macho_map(mh: TuMacho, data: int, size: int, m: TuMem, slide: int) -> str:
+    """Map `mh` (parsed from the same `data`, `size`) with every address moved by `slide`.
+
+    Returns "" or an error; on error nothing stays mapped.
+    """
+    error: str = tu_macho_check(mh, m, slide)
+    if error != "":
+        return error
+    done: int = 0
+    for s in mh.segments:
+        if not tu_macho_mapped(s):
+            done += 1
+            continue
+        base: int = s.vmaddr + slide
+        if not m.map(base, tu_macho_size(s), s.initprot) or s.fileoff > size - s.filesize or not tu_copy_to_guest(m, base, data + s.fileoff, s.filesize):
+            tu_macho_unmap(mh, m, slide, done + 1)
+            return "cannot map segment " + s.name
+        done += 1
+    return ""
+
+
+def tu_macho_unmap(mh: TuMacho, m: TuMem, slide: int, count: int) -> None:
+    """Unmap the first `count` segments."""
+    i: int = 0
+    while i < count:
+        s: TuMachSegment = mh.segments[i]
+        if tu_macho_mapped(s):
+            m.unmap(s.vmaddr + slide, tu_macho_size(s))
+        i += 1

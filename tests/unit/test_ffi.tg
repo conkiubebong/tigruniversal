@@ -1,0 +1,134 @@
+"""FFI unit tests: signature rejection, the allowlist, and both thunks against the real host."""
+import mem
+
+from tigruniversal.tu_types import TU_PROT_R, TU_PROT_W
+from tigruniversal.tu_linux import TuProc
+from tigruniversal.tu_ffi_sig import tu_ffi_parse
+from tigruniversal.windows.tu_ffi_win import x_ffi_enter, tu_ffi_call_thunk, tu_ffi_trampoline
+from tigruniversal.tu_ffi import TuFfi, tu_ffi_manifest, tu_ffi_syscall, tu_ffi_extend
+from tigruniversal.tu_ffi import TU_SYS_FFI_BIND, TU_SYS_FFI_CALL
+
+failures: int = 0
+
+def check(name: str, ok: bool) -> None:
+    global failures
+    if not ok:
+        print("FAIL " + name)
+        failures += 1
+
+def rejected(sig: str) -> None:
+    check("rejects " + sig, tu_ffi_parse(sig).error != "")
+
+@callback("C")
+def capture(slot: int, args: int) -> int:
+    global seen
+    seen = [slot & 4294967295]
+    i: int = 0
+    while i < 6:
+        seen.append(mem.read_u64(args + 8 * i))
+        i += 1
+    return 4614253070214989087
+
+seen: list[int] = []
+
+for good in ["()->void", "(i8,u16,f32)->f64", "(in($1),u64)->void", "({i32,f32})->{f64,f64}",
+             "(cb(in(4),in(4))->i32)->void", "(handle:a,close:b)->handle:c", "(out($1*$2),u32,u32)->i32"]:
+    check("accepts " + good, tu_ffi_parse(good).error == "")
+
+for bad in ["(i32,...)->void", "(cstr,...)->i32", "(int)->void", "(long)->i32", "(ptr)->void",
+            "(i32&)->void", "(std::string)->void", "()->cstr", "()->in(4)", "(in($1),f64)->void",
+            "(in($3))->void", "(cb(out(4))->void)->void", "(cb(cb()->void)->void)->void",
+            "({i32,{i32}})->void", "({})->void", "(i32)", "i32->void", "(i32,)->void",
+            "(cb(i64,i64,i64,i64,i64,i64,i64)->void)->void"]:
+    rejected(bad)
+
+check("sign extend", tu_ffi_extend(255, 1, True) == -1 and tu_ffi_extend(-1, 4, False) == 4294967295)
+
+crt: str = "lib crt system msvcrt.dll\n"
+check("empty manifest", len(tu_ffi_manifest("# nothing\n\n", "").entries) == 0)
+check("good line", tu_ffi_manifest(crt + "fn crt abs (i32)->i32", "").error == "")
+for line in ["fn crt abs (i32)->nope", "fn crt printf (cstr,...)->i32", "fn crt _ZN3foo3barEv ()->void",
+             "fn crt ?bar@@YAXXZ ()->void", "fn crt no_such_export ()->void", "fn other abs (i32)->i32",
+             "lib bad system ..\\evil.dll", "call crt abs", "fn crt abs (i32)->i32\nfn crt abs (i32)->i32",
+             "lib nt system ntdll.dll\nfn nt NtClose (u64)->i32",
+             "lib k system kernel32.dll\nfn k GetProcAddress (u64,cstr)->u64"]:
+    check("manifest rejects " + line, tu_ffi_manifest(crt + line, "").error != "")
+
+# Trampoline <- call thunk: integer and floating arguments, in registers and on the stack.
+floats: list[bool] = [False, True, False, True, True, False]
+code: int = tu_ffi_trampoline(callback_address(capture), 7, floats)
+thunk: int = tu_ffi_call_thunk()
+block: int = mem.alloc(160)
+mem.fill(block, 0, 160)
+mem.write_u64(block, code)
+k: int = 0
+while k < 6:
+    mem.write_u64(block + 32 + 8 * k, 1000 + k)
+    k += 1
+x_ffi_enter(thunk, block)
+check("trampoline arguments", seen == [7, 1000, 1001, 1002, 1003, 1004, 1005])
+check("result in rax and xmm0", mem.read_u64(block + 8) == 4614253070214989087 and mem.read_u64(block + 16) == 4614253070214989087)
+mem.free(block)
+
+# Binding and calling through the syscall interface.
+p: TuProc = TuProc()
+base: int = 4194304
+check("map", p.m.map(base, 8192, TU_PROT_R | TU_PROT_W))
+
+def put_text(at: int, text: str) -> None:
+    i: int = 0
+    for c in text:
+        p.m.store(at + i, 1, ord(c))
+        i += 1
+    p.m.store(at + i, 1, 0)
+
+def bind(f: TuFfi, name: str, sig: str) -> int:
+    put_text(base, name)
+    put_text(base + 256, sig)
+    p.cpu.regs[0] = TU_SYS_FFI_BIND
+    p.cpu.regs[7] = base
+    p.cpu.regs[6] = base + 256
+    check("bind handled", tu_ffi_syscall(f, p))
+    return p.cpu.regs[0]
+
+f: TuFfi = tu_ffi_manifest(crt + "fn crt abs (i32)->i32\nfn crt strlen (cstr)->u64\nfn crt memset (out($2),i32,u64)->void", "")
+check("manifest", f.error == "")
+check("deny by default", bind(f, "crt!system", "(cstr)->i32") == -1)
+check("signature must match", bind(f, "crt!abs", "(i64)->i64") == -22)
+check("bind abs", bind(f, "crt!abs", "( i32 ) -> i32") == 0)
+p.cpu.regs[0] = TU_SYS_FFI_CALL
+p.cpu.regs[7] = 4294967290
+p.cpu.regs[4] = -9223372036854775807
+check("call handled", tu_ffi_syscall(f, p))
+check("abs(-6)", p.cpu.regs[0] == 6 and p.cpu.regs[1] == 0)
+
+check("bind strlen", bind(f, "crt!strlen", "(cstr)->u64") == 1)
+# A string running into the end of the mapping has no NUL: refused, not read past.
+i: int = 0
+while i < 16:
+    p.m.store(base + 8176 + i, 1, 65)
+    i += 1
+p.cpu.regs[0] = TU_SYS_FFI_CALL + 1
+p.cpu.regs[7] = base + 8176
+tu_ffi_syscall(f, p)
+check("unterminated string", p.cpu.regs[1] == 14 and p.cpu.regs[0] == 0)
+
+check("bind memset", bind(f, "crt!memset", "(out($2),i32,u64)->void") == 2)
+p.m.store(base + 4096, 8, 0)
+p.cpu.regs[0] = TU_SYS_FFI_CALL + 2
+p.cpu.regs[7] = base + 8188
+p.cpu.regs[6] = 1
+p.cpu.regs[2] = 8
+tu_ffi_syscall(f, p)
+check("buffer past the mapping", p.cpu.regs[1] == 14 and p.m.load(base + 8188, 4) == 1094795585)
+p.cpu.regs[0] = TU_SYS_FFI_CALL + 2
+p.cpu.regs[7] = base + 4096
+p.cpu.regs[6] = 90
+p.cpu.regs[2] = 4
+tu_ffi_syscall(f, p)
+check("memset writes back", p.cpu.regs[1] == 0 and p.m.load(base + 4096, 8) == 1515870810)
+p.cpu.regs[0] = 1
+check("other syscalls pass", not tu_ffi_syscall(f, p))
+p.m.release()
+
+print("ffi failures " + str(failures))

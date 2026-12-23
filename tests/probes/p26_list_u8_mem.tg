@@ -1,0 +1,18 @@
+@extern("C", dll="kernel32.dll")
+def GetCurrentProcess() -> int:
+    pass
+
+@extern("C", dll="kernel32.dll")
+def K32GetProcessMemoryInfo(process: int, counters: list[u8], size: u32) -> i32:
+    pass
+
+def peak_mb() -> int:
+    info: bytearray = bytearray(72)
+    K32GetProcessMemoryInfo(GetCurrentProcess(), info, u32(72))
+    return info.read_u64_le(64) // 1048576
+
+print("peak commit MB", peak_mb())
+big: list[u8] = []
+big.resize(10000000)
+big.fill(u8(1))
+print("list[u8] 10M elements: peak commit MB", peak_mb(), len(big))

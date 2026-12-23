@@ -1,0 +1,26 @@
+import mem
+
+# Threads that use ordinary Tigr objects (lists, str) concurrently. docs/ffi.md says unsafe.
+@callback("C")
+def worker(arg: int) -> int:
+    i: int = 0
+    total: int = 0
+    while i < 100000:
+        xs: list[int] = [i, i + 1, i + 2]
+        s: str = str(i) + "x"
+        total += xs[2] + len(s)
+        i += 1
+    mem.atomic_add(arg, total)
+    return 0
+
+shared: int = mem.alloc(8)
+handles: list[int] = []
+n: int = 0
+while n < 4:
+    handles.append(mem.thread_create(callback_address(worker), shared))
+    n += 1
+n = 0
+while n < 4:
+    mem.thread_join(handles[n])
+    n += 1
+print("total", mem.atomic_load(shared))

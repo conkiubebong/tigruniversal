@@ -1,0 +1,21 @@
+import mem
+
+f: float = 1.5
+print("f64", f * 3.0, 1.0 / 3.0)
+p: int = mem.alloc(16)
+mem.write_f64(p, 2.5)
+print("f64 bits", mem.read_u64(p))
+mem.write_f32(p + 8, 0.1)
+print("f32 bits", mem.read_u32(p + 8), "widened", mem.read_f32(p + 8))
+mem.write_u64(p, 9221120237041090561)
+n: float = mem.read_f64(p)
+mem.write_f64(p, n)
+print("nan payload kept", mem.read_u64(p), n == n)
+inf: float = 1e308 * 10.0
+print("inf", inf)
+try:
+    z: float = 0.0
+    print("div0", 1.0 / z)
+except ZeroDivisionError as e:
+    print("float div0 raises", e)
+mem.free(p)

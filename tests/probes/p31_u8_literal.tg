@@ -1,0 +1,4 @@
+code: list[u8] = [0, 1]
+op: u8 = code[0]
+if op == 0:
+    print("zero")

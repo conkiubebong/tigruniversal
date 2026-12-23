@@ -1,0 +1,186 @@
+"""Loader, initial stack and syscalls, driven through registers (no CPU engine involved)."""
+import mem
+
+from tigruniversal.tu_types import TU_PROT_R, TU_PROT_W, TU_RAX, TU_RDI, TU_RSI, TU_RDX, TU_R10, TU_RSP
+from tigruniversal.tu_linux import TuProc, tu_load, tu_syscall
+
+def check(name: str, ok: bool) -> None:
+    global failures
+    if not ok:
+        print("FAIL " + name)
+        failures += 1
+
+def put(block: int, at: int, width: int, value: int) -> None:
+    i: int = 0
+    while i < width:
+        mem.write_u8(block + at + i, (value >> (8 * i)) & 255)
+        i += 1
+
+def image() -> int:
+    """Static EXEC with an R-X text segment and an RW segment that has bss."""
+    b: int = mem.alloc(8192)
+    mem.fill(b, 0, 8192)
+    put(b, 0, 4, 1179403647)
+    put(b, 4, 1, 2)
+    put(b, 5, 1, 1)
+    put(b, 6, 1, 1)
+    put(b, 16, 2, 2)
+    put(b, 18, 2, 62)
+    put(b, 20, 4, 1)
+    put(b, 24, 8, 4194480)
+    put(b, 32, 8, 64)
+    put(b, 54, 2, 56)
+    put(b, 56, 2, 2)
+    put(b, 64, 4, 1)
+    put(b, 68, 4, 5)
+    put(b, 80, 8, 4194304)
+    put(b, 96, 8, 512)
+    put(b, 104, 8, 512)
+    put(b, 112, 8, 4096)
+    put(b, 120, 4, 1)
+    put(b, 124, 4, 6)
+    put(b, 128, 8, 4096)
+    put(b, 136, 8, 4198400)
+    put(b, 152, 8, 8)
+    put(b, 160, 8, 8192)
+    put(b, 168, 8, 4096)
+    put(b, 4096, 8, 1234567)
+    return b
+
+def sys6(p: TuProc, nr: int, a: int, b: int, c: int, d: int) -> int:
+    p.cpu.regs[TU_RAX] = nr
+    p.cpu.regs[TU_RDI] = a
+    p.cpu.regs[TU_RSI] = b
+    p.cpu.regs[TU_RDX] = c
+    p.cpu.regs[TU_R10] = d
+    tu_syscall(p)
+    return p.cpu.regs[TU_RAX]
+
+def cstr(p: TuProc, addr: int) -> str:
+    out: list[u8] = []
+    i: int = 0
+    while i < 256:
+        v: int = p.m.load(addr + i, 1)
+        if v == 0:
+            break
+        out.append(u8(v))
+        i += 1
+    return out.decode_utf8()
+
+failures: int = 0
+data: int = image()
+args: list[str] = ["prog", "a b", ""]
+env: list[str] = ["K=V"]
+p: TuProc = tu_load(data, 8192, args, env)
+mem.free(data)
+check("load: " + p.error, p.error == "")
+
+# Image and permissions.
+check("entry", p.cpu.rip == 4194480)
+check("text bytes", p.m.load(4194304, 4) == 1179403647)
+check("data bytes", p.m.load(4198400, 8) == 1234567)
+check("bss zero", p.m.load(4198408, 8) == 0)
+check("text read-only", not p.m.store(4194304, 1, 0))
+p.m.faulted = False
+
+# Stack: argc, argv, envp, auxv.
+sp: int = p.cpu.regs[TU_RSP]
+check("rsp aligned", sp % 16 == 0)
+check("argc", p.m.load(sp, 8) == 3)
+check("argv0", cstr(p, p.m.load(sp + 8, 8)) == "prog")
+check("argv1", cstr(p, p.m.load(sp + 16, 8)) == "a b")
+check("argv2", cstr(p, p.m.load(sp + 24, 8)) == "")
+check("argv end", p.m.load(sp + 32, 8) == 0)
+check("envp", cstr(p, p.m.load(sp + 40, 8)) == "K=V" and p.m.load(sp + 48, 8) == 0)
+at: int = sp + 56
+seen: int = 0
+while p.m.load(at, 8) != 0 and seen < 64:
+    key: int = p.m.load(at, 8)
+    value: int = p.m.load(at + 8, 8)
+    if key == 3:
+        check("AT_PHDR", value == 4194368)
+    if key == 5:
+        check("AT_PHNUM", value == 2)
+    if key == 6:
+        check("AT_PAGESZ", value == 4096)
+    if key == 9:
+        check("AT_ENTRY", value == 4194480)
+    at += 16
+    seen += 1
+check("auxv count", seen == 17)
+check("no fault", not p.m.faulted)
+
+# brk.
+brk0: int = sys6(p, 12, 0, 0, 0, 0)
+check("brk start", brk0 == 4206592)
+check("brk grow", sys6(p, 12, brk0 + 100, 0, 0, 0) == brk0 + 100)
+check("brk memory", p.m.store(brk0 + 92, 8, 5) and p.m.load(brk0 + 92, 8) == 5)
+check("brk absurd", sys6(p, 12, 9223372036854775807, 0, 0, 0) == brk0 + 100)
+check("brk shrink", sys6(p, 12, brk0, 0, 0, 0) == brk0)
+p.m.load(brk0, 1)
+check("brk unmapped", p.m.faulted)
+p.m.faulted = False
+
+# mmap / mprotect / munmap: anonymous private is flags 0x22.
+a: int = sys6(p, 9, 0, 5000, 3, 34)
+check("mmap", a > 65536 and a % 4096 == 0)
+check("mmap zero and writable", p.m.load(a + 8184, 8) == 0 and p.m.store(a + 8184, 8, 7))
+b: int = sys6(p, 9, 0, 4096, 3, 34)
+check("mmap second", b > 0 and b + 4096 <= a)
+check("mmap zero length", sys6(p, 9, 0, 0, 3, 34) == -22)
+check("mmap huge", sys6(p, 9, 0, 9223372036854775807, 3, 34) == -12)
+check("mmap negative", sys6(p, 9, 0, -1, 3, 34) == -12)
+check("mmap of a stream", sys6(p, 9, 0, 4096, 1, 2) == -19)
+check("mmap fixed", sys6(p, 9, a, 4096, 3, 50) == a)
+check("mmap fixed noreplace", sys6(p, 9, a, 4096, 3, 1048610) == -17)
+check("mmap fixed low", sys6(p, 9, 0, 4096, 3, 50) == -12)
+check("mmap fixed wild", sys6(p, 9, -4096, 4096, 3, 50) == -12)
+check("mprotect", sys6(p, 10, a, 4096, 1, 0) == 0 and not p.m.store(a, 1, 1))
+p.m.faulted = False
+check("mprotect unmapped", sys6(p, 10, 268435456, 4096, 1, 0) == -12)
+check("mprotect unaligned", sys6(p, 10, a + 1, 4096, 1, 0) == -22)
+check("munmap", sys6(p, 11, a, 8192, 0, 0) == 0)
+p.m.load(a, 1)
+check("munmap faults", p.m.faulted)
+p.m.faulted = False
+check("munmap unaligned", sys6(p, 11, a + 1, 4096, 0, 0) == -22)
+
+# arch_prctl.
+check("set fs", sys6(p, 158, 4098, 4198400, 0, 0) == 0 and p.cpu.fs_base == 4198400)
+check("get fs", sys6(p, 158, 4099, b, 0, 0) == 0 and p.m.load(b, 8) == 4198400)
+check("get fs fault", sys6(p, 158, 4099, -8, 0, 0) == -14)
+check("set fs bad", sys6(p, 158, 4098, -1, 0, 0) == -1)
+check("prctl other", sys6(p, 158, 12289, 0, 0, 0) == -22)
+
+# read / write error paths, and unsupported calls.
+check("write bad fd", sys6(p, 1, 3, 4194304, 1, 0) == -9)
+check("write bad pointer", sys6(p, 1, 1, 16, 4, 0) == -14)
+check("write huge pointer", sys6(p, 1, 1, 9223372036854775807, 4, 0) == -14)
+check("write empty", sys6(p, 1, 1, 0, 0, 0) == 0)
+check("read bad fd", sys6(p, 0, 1, b, 1, 0) == -9)
+check("read into text", sys6(p, 0, 0, 4194304, 8, 0) == -14)
+check("writev bad vector", sys6(p, 20, 1, 9223372036854775800, 4, 0) == -14)
+check("writev count", sys6(p, 20, 1, b, 2000, 0) == -22)
+p.m.store(b, 8, b)
+p.m.store(b + 8, 8, -1)
+check("writev negative length", sys6(p, 20, 1, b, 1, 0) == -22)
+check("open bad pointer", sys6(p, 2, 0, 0, 0, 0) == -14)
+
+sys6(p, 231, 263, 0, 0, 0)
+check("exit", p.exited and p.exit_code == 7)
+p.m.release()
+
+# Two segments sharing a page: the later one's permissions win, both contents are present.
+shared: int = image()
+put(shared, 128, 8, 512)
+put(shared, 136, 8, 4194816)
+put(shared, 512, 8, 99)
+q: TuProc = tu_load(shared, 8192, args, env)
+mem.free(shared)
+check("shared load: " + q.error, q.error == "")
+check("shared contents", q.m.load(4194304, 4) == 1179403647 and q.m.load(4194816, 8) == 99)
+check("shared perms", q.m.store(4194304, 1, 127))
+check("shared bss", q.m.load(4194824, 8) == 0 and q.m.load(4202000, 8) == 0 and not q.m.faulted)
+check("shared brk", q.brk_start == 4206592)
+q.m.release()
+print("linux failures " + str(failures))

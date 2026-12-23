@@ -1,0 +1,434 @@
+"""The socket, epoll, select and eventfd system calls against guest memory. The network part uses
+loopback only."""
+import mem
+
+from tigruniversal.tu_gmem import TuMem
+from tigruniversal.tu_vfs_fd import TU_DEADLOCK
+from tigruniversal.tu_vfs_sys import TuFs
+from tigruniversal.tu_host import host_sleep_ms
+from tigruniversal.tu_net import TuWait, tu_net_allow, tu_net_handles, tu_net_syscall, tu_net_events, tu_net_idle
+
+BASE: int = 1048576
+# Scratch areas inside the mapping.
+ADDR: int = 1048576
+LEN: int = 1048704
+EV: int = 1048832
+OUT: int = 1050624
+DATA: int = 1056768
+BUF: int = 1064960
+MSG: int = 1081344
+IOV: int = 1081600
+SET: int = 1082368
+BAD: int = 4096
+
+x_checks: int = 0
+x_failures: int = 0
+
+
+def check(name: str, got: int, want: int) -> None:
+    global x_checks, x_failures
+    x_checks += 1
+    if got != want:
+        x_failures += 1
+        print("FAIL " + name + ": got " + str(got) + " want " + str(want))
+
+
+class Guest:
+    m: TuMem
+    fs: TuFs
+    wait: TuWait
+
+    def __init__(self) -> None:
+        self.m = TuMem()
+        self.fs = TuFs()
+        self.wait = TuWait()
+        self.m.map(BASE, 131072, 3)
+
+    def once(self, nr: int, a: int, b: int, c: int, d: int, e: int, f: int) -> int:
+        args: list[int] = [a, b, c, d, e, f]
+        return tu_net_syscall(self.m, self.fs.fds, self.wait, nr, args)
+
+    def call(self, nr: int, a: int, b: int, c: int, d: int, e: int, f: int) -> int:
+        """Retried the way the scheduler does, for at most a few seconds."""
+        self.wait.deadline = 0
+        self.wait.done = 0
+        result: int = self.once(nr, a, b, c, d, e, f)
+        rounds: int = 0
+        while result == TU_DEADLOCK and rounds < 100:
+            if not tu_net_idle(50):
+                host_sleep_ms(5)
+            result = self.once(nr, a, b, c, d, e, f)
+            rounds += 1
+        return result
+
+    def text(self, addr: int, s: str) -> int:
+        raw: list[u8] = s.encode_utf8z()
+        i: int = 0
+        while i < len(raw) - 1:
+            self.m.store(addr + i, 1, int(raw[i]))
+            i += 1
+        return len(raw) - 1
+
+    def get(self, addr: int, width: int) -> int:
+        return self.m.load(addr, width)
+
+    def put(self, addr: int, width: int, value: int) -> None:
+        self.m.store(addr, width, value)
+
+    def sockaddr(self, port: int) -> None:
+        """127.0.0.1:port at ADDR."""
+        self.put(ADDR, 8, 2)
+        self.put(ADDR + 8, 8, 0)
+        self.put(ADDR + 2, 1, port // 256)
+        self.put(ADDR + 3, 1, port % 256)
+        self.put(ADDR + 4, 1, 127)
+        self.put(ADDR + 7, 1, 1)
+
+    def port(self) -> int:
+        return self.get(ADDR + 2, 1) * 256 + self.get(ADDR + 3, 1)
+
+    def ctl(self, ep: int, op: int, fd: int, events: int, data: int) -> int:
+        self.put(EV, 4, events)
+        self.put(EV + 4, 8, data)
+        return self.once(233, ep, op, fd, EV, 0, 0)
+
+    def poll(self, ep: int) -> int:
+        """epoll_wait without blocking."""
+        return self.once(232, ep, OUT, 16, 0, 0, 0)
+
+
+def local_tests(g: Guest) -> None:
+    check("off: inet", g.once(41, 2, 1, 0, 0, 0, 0), -13)
+    check("off: inet6", g.once(41, 10, 2, 0, 0, 0, 0), -13)
+    check("netlink", g.once(41, 16, 3, 0, 0, 0, 0), -97)
+    check("handles read", int(tu_net_handles(0)), 0)
+    check("handles socket", int(tu_net_handles(41)), 1)
+
+    # socketpair.
+    check("pair seqpacket", g.once(53, 1, 5, 0, OUT, 0, 0), -95)
+    check("pair bad pointer", g.once(53, 1, 1, 0, BAD, 0, 0), -14)
+    check("pair", g.once(53, 1, 1 | 2048, 0, OUT, 0, 0), 0)
+    a: int = g.get(OUT, 4)
+    b: int = g.get(OUT + 4, 4)
+    check("empty read", g.fs.read(g.m, b, BUF, 100), -11)
+    n: int = g.text(DATA, "hello world")
+    check("write", g.fs.write(g.m, a, DATA, n), 11)
+    check("FIONREAD", g.once(16, b, 21531, OUT, 0, 0, 0), 0)
+    check("FIONREAD value", g.get(OUT, 4), 11)
+    check("peek", g.once(45, b, BUF, 5, 2, 0, 0), 5)
+    check("read", g.fs.read(g.m, b, BUF, 100), 11)
+    check("read byte", g.get(BUF + 6, 1), 119)
+    check("read bad pointer", g.fs.read(g.m, b, BAD, 10), -14)
+    check("write bad pointer", g.fs.write(g.m, a, BAD, 10), -14)
+    g.put(IOV, 8, DATA)
+    g.put(IOV + 8, 8, 6)
+    g.put(IOV + 16, 8, DATA + 6)
+    g.put(IOV + 24, 8, 5)
+    check("writev", g.fs.writev(g.m, a, IOV, 2), 11)
+    check("readv", g.fs.readv(g.m, b, IOV, 2), 11)
+    check("fstat", g.fs.fstat(g.m, a, OUT), 0)
+    check("fstat mode", g.get(OUT + 24, 4), 49663)
+    check("lseek", g.fs.lseek(a, 0, 1), -29)
+    check("getsockname bad length pointer", g.once(51, a, ADDR, BAD, 0, 0, 0), -14)
+    g.put(LEN, 4, 128)
+    check("getsockname unix", g.once(51, a, ADDR, LEN, 0, 0, 0), 0)
+    check("unix family", g.get(ADDR, 2), 1)
+    check("not a socket", g.once(48, 1, 2, 0, 0, 0, 0), -88)
+    check("bad fd", g.once(48, 99, 2, 0, 0, 0, 0), -9)
+
+    # FIONBIO: a blocking read waits, a non-blocking one does not.
+    g.put(OUT, 4, 0)
+    check("FIONBIO off", g.once(16, b, 21537, OUT, 0, 0, 0), 0)
+    check("blocking read", g.fs.read(g.m, b, BUF, 10), TU_DEADLOCK)
+    check("MSG_DONTWAIT", g.once(45, b, BUF, 10, 64, 0, 0), -11)
+    check("F_SETFL", g.fs.fcntl(g.m, b, 4, 2048), 0)
+    check("nonblocking again", g.fs.read(g.m, b, BUF, 10), -11)
+
+    # dup and fork share the description; end of stream only when all are closed.
+    d: int = g.fs.dup(a)
+    child: TuFs = g.fs.duplicate()
+    g.fs.fds.close(a)
+    g.fs.fds.close(d)
+    check("still open in child", g.fs.read(g.m, b, BUF, 10), -11)
+    child.release()
+    check("eof", g.fs.read(g.m, b, BUF, 10), 0)
+    check("epipe", g.fs.write(g.m, b, DATA, 4), -32)
+    g.fs.fds.close(b)
+
+    # eventfd.
+    ev: int = g.once(290, 3, 2048, 0, 0, 0, 0)
+    check("eventfd read", g.fs.read(g.m, ev, BUF, 8), 8)
+    check("eventfd value", g.get(BUF, 8), 3)
+    check("eventfd empty", g.fs.read(g.m, ev, BUF, 8), -11)
+    check("eventfd short", g.fs.read(g.m, ev, BUF, 4), -22)
+    g.put(DATA, 8, 5)
+    check("eventfd write", g.fs.write(g.m, ev, DATA, 8), 8)
+    g.put(DATA, 8, -1)
+    check("eventfd max", g.fs.write(g.m, ev, DATA, 8), -22)
+    sem: int = g.once(290, 2, 2049, 0, 0, 0, 0)
+    check("semaphore", g.fs.read(g.m, sem, BUF, 8), 8)
+    check("semaphore value", g.get(BUF, 8), 1)
+    g.fs.fds.close(sem)
+
+    # epoll: level, edge, oneshot.
+    ep: int = g.once(291, 0, 0, 0, 0, 0, 0)
+    check("epoll self", g.ctl(ep, 1, ep, 1, 0), -22)
+    check("epoll bad event pointer", g.once(233, ep, 1, ev, BAD, 0, 0), -14)
+    check("epoll add", g.ctl(ep, 1, ev, 1, 77), 0)
+    check("epoll add twice", g.ctl(ep, 1, ev, 1, 77), -17)
+    check("epoll mod missing", g.ctl(ep, 3, 1, 1, 0), -2)
+    check("level", g.poll(ep), 1)
+    check("level events", g.get(OUT, 4), 1)
+    check("level data", g.get(OUT + 4, 8), 77)
+    check("level again", g.poll(ep), 1)
+    check("bad events buffer", g.once(232, ep, BAD, 4, 0, 0, 0), -14)
+    check("maxevents 0", g.once(232, ep, OUT, 0, 0, 0, 0), -22)
+    check("edge mod", g.ctl(ep, 3, ev, 2147483649, 78), 0)
+    check("edge first", g.poll(ep), 1)
+    check("edge silent", g.poll(ep), 0)
+    g.put(DATA, 8, 1)
+    g.fs.write(g.m, ev, DATA, 8)
+    check("edge on new write", g.poll(ep), 1)
+    check("oneshot mod", g.ctl(ep, 3, ev, 1073741825, 79), 0)
+    check("oneshot", g.poll(ep), 1)
+    check("oneshot spent", g.poll(ep), 0)
+    check("rearm", g.ctl(ep, 3, ev, 1073741825, 79), 0)
+    check("rearmed", g.poll(ep), 1)
+    check("epoll del", g.ctl(ep, 2, ev, 0, 0), 0)
+    check("after del", g.poll(ep), 0)
+
+    # A closed descriptor leaves the interest list; nesting and cycles.
+    g.ctl(ep, 1, ev, 1, 1)
+    outer: int = g.once(291, 0, 0, 0, 0, 0, 0)
+    check("nest", g.ctl(outer, 1, ep, 1, 2), 0)
+    check("cycle", g.ctl(ep, 1, outer, 1, 3), -40)
+    check("nested ready", g.poll(outer), 1)
+    g.fs.fds.close(ev)
+    check("closed is gone", g.poll(ep), 0)
+
+    # Timeouts.
+    g.wait.deadline = 0
+    check("timed wait blocks", g.once(232, ep, OUT, 4, 20, 0, 0), TU_DEADLOCK)
+    check("deadline set", int(g.wait.deadline > 0), 1)
+    check("no sockets to idle on", int(tu_net_idle(10)), 0)
+    check("timeout", g.call(232, ep, OUT, 4, 20, 0, 0), 0)
+
+    # select and pselect6 on a pipe.
+    check("pipe", g.fs.pipe2(g.m, OUT, 2048), 0)
+    r: int = g.get(OUT, 4)
+    w: int = g.get(OUT + 4, 4)
+    g.put(SET, 8, 1 << r)
+    g.put(SET + 8, 8, 0)
+    g.put(SET + 8, 8, 1 << w)
+    check("select", g.once(23, w + 1, SET, SET + 8, 0, 0, 0), 1)
+    check("select read set", g.get(SET, 8), 0)
+    check("select write set", g.get(SET + 8, 8), 1 << w)
+    g.fs.write(g.m, w, DATA, 4)
+    g.put(SET, 8, 1 << r)
+    check("pselect", g.once(270, r + 1, SET, 0, 0, 0, 0), 1)
+    check("pipe poll", tu_net_events(g.fs.fds.get(r), 5), 1)
+    g.put(SET, 8, 1 << 40)
+    check("select bad fd", g.once(23, 41, SET, 0, 0, 0, 0), -9)
+    check("select bad set", g.once(23, 4, BAD, 0, 0, 0, 0), -14)
+    g.put(OUT, 8, 0)
+    g.put(OUT + 8, 8, 30000)
+    g.fs.read(g.m, r, BUF, 100)
+    g.put(SET, 8, 1 << r)
+    check("select timeout", g.call(23, r + 1, SET, 0, 0, OUT, 0), 0)
+    check("select time left", g.get(OUT + 8, 8), 0)
+
+    # Edge triggered pipe: a second write is a new edge even with data still queued.
+    g.ctl(ep, 1, r, 2147483649, 5)
+    g.fs.write(g.m, w, DATA, 4)
+    check("pipe edge", g.poll(ep), 1)
+    check("pipe edge silent", g.poll(ep), 0)
+    g.fs.write(g.m, w, DATA, 4)
+    check("pipe new edge", g.poll(ep), 1)
+
+
+def tcp_tests(g: Guest) -> None:
+    listener: int = g.once(41, 2, 1, 0, 0, 0, 0)
+    check("tcp socket", int(listener >= 0), 1)
+    g.put(OUT, 4, 1)
+    check("reuseaddr", g.once(54, listener, 1, 2, OUT, 4, 0), 0)
+    check("linger", g.once(54, listener, 1, 13, OUT, 8, 0), 0)
+    check("unknown option", g.once(54, listener, 1, 999, OUT, 4, 0), -92)
+    check("accept before listen", g.once(43, listener, 0, 0, 0, 0, 0), -22)
+    g.sockaddr(0)
+    check("bind short", g.once(49, listener, ADDR, 8, 0, 0, 0), -22)
+    check("bind bad pointer", g.once(49, listener, BAD, 16, 0, 0, 0), -14)
+    check("bind", g.once(49, listener, ADDR, 16, 0, 0, 0), 0)
+    check("listen", g.once(50, listener, 8, 0, 0, 0, 0), 0)
+    g.put(LEN, 4, 16)
+    check("getsockname", g.once(51, listener, ADDR, LEN, 0, 0, 0), 0)
+    port: int = g.port()
+    check("port chosen", int(port > 0), 1)
+    g.put(LEN, 4, 4)
+    check("so_type", g.once(55, listener, 1, 3, OUT, LEN, 0), 0)
+    check("so_type value", g.get(OUT, 4), 1)
+    check("accept would block", g.once(43, listener, 0, 0, 0, 0, 0), TU_DEADLOCK)
+
+    client: int = g.once(41, 2, 1 | 2048, 6, 0, 0, 0)
+    check("unconnected send", g.once(44, client, DATA, 1, 16384, 0, 0), -32)
+    check("unconnected recv", g.once(45, client, BUF, 1, 0, 0, 0), -107)
+    g.sockaddr(port)
+    check("connect", g.once(42, client, ADDR, 16, 0, 0, 0), -115)
+    g.wait.deadline = 0
+    g.put(SET, 8, 1 << client)
+    check("connect writable", g.call(23, client + 1, 0, SET, 0, 0, 0), 1)
+    g.put(LEN, 4, 4)
+    check("so_error", g.once(55, client, 1, 4, OUT, LEN, 0), 0)
+    check("so_error value", g.get(OUT, 4), 0)
+    check("connect again", g.once(42, client, ADDR, 16, 0, 0, 0), 0)
+    check("connect third", g.once(42, client, ADDR, 16, 0, 0, 0), -106)
+
+    g.put(LEN, 4, 16)
+    server: int = g.call(288, listener, ADDR, LEN, 524288, 0, 0)
+    check("accept4", int(server >= 0), 1)
+    check("accept peer family", g.get(ADDR, 2), 2)
+    g.put(LEN, 4, 16)
+    check("getpeername", g.once(52, client, ADDR, LEN, 0, 0, 0), 0)
+    check("peer port", g.port(), port)
+
+    n: int = g.text(DATA, "GET / HTTP/1.0\r\n\r\n")
+    check("client write", g.fs.write(g.m, client, DATA, n), n)
+    check("server read", g.call(0, server, BUF, 4096, 0, 0, 0), n)
+    check("server byte", g.get(BUF, 1), 71)
+
+    # Edge and level readiness of a connected socket.
+    ep: int = g.once(291, 0, 0, 0, 0, 0, 0)
+    g.ctl(ep, 1, client, 2147483649 | 8192, 9)
+    check("nothing yet", g.poll(ep), 0)
+    g.fs.write(g.m, server, DATA, n)
+    check("epoll arrives", g.call(232, ep, OUT, 16, 2000, 0, 0), 1)
+    check("edge quiet", g.poll(ep), 0)
+    check("FIONREAD", g.once(16, client, 21531, OUT, 0, 0, 0), 0)
+    check("FIONREAD value", g.get(OUT, 4), n)
+    check("partial recv", g.once(45, client, BUF, 4, 0, 0, 0), 4)
+    check("drain", g.once(45, client, BUF, 4096, 0, 0, 0), n - 4)
+    check("drained", g.once(45, client, BUF, 4096, 0, 0, 0), -11)
+
+    # MSG_WAITALL collects two sends.
+    g.fs.write(g.m, client, DATA, 4)
+    g.wait.done = 0
+    check("waitall part", g.call(45, server, BUF, 4, 256, 0, 0), 4)
+
+    # A large blocking send completes while the other side drains it.
+    check("map", int(g.m.map(2097152, 4194304, 3)), 1)
+    g.put(OUT, 4, 0)
+    g.once(16, server, 21537, OUT, 0, 0, 0)
+    sender: TuWait = TuWait()
+    total: int = 4194304
+    got: int = 0
+    sent: int = TU_DEADLOCK
+    rounds: int = 0
+    while (got < total or sent == TU_DEADLOCK) and rounds < 100000:
+        if sent == TU_DEADLOCK:
+            args: list[int] = [server, 2097152, total, 0, 0, 0]
+            sent = tu_net_syscall(g.m, g.fs.fds, sender, 1, args)
+        one: int = g.once(45, client, BUF, 16384, 0, 0, 0)
+        if one > 0:
+            got += one
+        else:
+            tu_net_idle(1)
+        rounds += 1
+    check("large send", sent, total)
+    check("large recv", got, total)
+
+    check("shutdown", g.once(48, server, 1, 0, 0, 0, 0), 0)
+    check("send after shutdown", g.once(44, server, DATA, 1, 16384, 0, 0), -32)
+    check("peer eof", g.call(0, client, BUF, 100, 0, 0, 0), 0)
+    g.fs.fds.close(server)
+    g.fs.fds.close(client)
+    g.fs.fds.close(listener)
+
+    # A refused connect, blocking and through SO_ERROR.
+    refused: int = g.once(41, 2, 1, 0, 0, 0, 0)
+    g.sockaddr(port)
+    check("refused blocking", g.call(42, refused, ADDR, 16, 0, 0, 0), -111)
+    g.fs.fds.close(refused)
+    other: int = g.once(41, 2, 2049, 0, 0, 0, 0)
+    g.sockaddr(port)
+    check("refused async", g.once(42, other, ADDR, 16, 0, 0, 0), -115)
+    g.put(SET, 8, 1 << other)
+    check("refused writable", g.call(23, other + 1, 0, SET, 0, 0, 0), 1)
+    g.put(LEN, 4, 4)
+    g.once(55, other, 1, 4, OUT, LEN, 0)
+    check("refused so_error", g.get(OUT, 4), 111)
+    g.fs.fds.close(other)
+
+
+def udp_tests(g: Guest) -> None:
+    server: int = g.once(41, 2, 2, 0, 0, 0, 0)
+    g.sockaddr(0)
+    check("udp bind", g.once(49, server, ADDR, 16, 0, 0, 0), 0)
+    g.put(LEN, 4, 16)
+    g.once(51, server, ADDR, LEN, 0, 0, 0)
+    port: int = g.port()
+    client: int = g.once(41, 2, 2 | 2048, 17, 0, 0, 0)
+    check("udp no destination", g.once(44, client, DATA, 1, 0, 0, 0), -89)
+    check("udp too large", g.once(44, client, DATA, 70000, 0, ADDR, 16), -90)
+    check("udp nothing", g.once(45, client, BUF, 10, 0, 0, 0), -11)
+    n: int = g.text(DATA, "query")
+    g.sockaddr(port)
+    check("sendto", g.once(44, client, DATA, n, 0, ADDR, 16), n)
+    g.put(LEN, 4, 16)
+    g.put(ADDR, 8, 0)
+    check("recvfrom", g.call(45, server, BUF, 100, 0, ADDR, LEN), n)
+    check("from family", g.get(ADDR, 2), 2)
+    check("from length", g.get(LEN, 4), 16)
+    reply: int = g.port()
+    check("from port", int(reply > 0), 1)
+    # Answer to the reported address; truncation keeps one datagram per receive.
+    check("reply", g.once(44, server, DATA, n, 0, ADDR, 16), n)
+    check("reply 2", g.once(44, server, DATA, n, 0, ADDR, 16), n)
+    g.put(MSG, 8, ADDR)
+    g.put(MSG + 8, 8, 16)
+    g.put(MSG + 16, 8, IOV)
+    g.put(MSG + 24, 8, 1)
+    g.put(MSG + 32, 8, 0)
+    g.put(MSG + 40, 8, 0)
+    g.put(MSG + 48, 8, 0)
+    g.put(IOV, 8, BUF)
+    g.put(IOV + 8, 8, 3)
+    check("recvmsg truncated", g.call(47, client, MSG, 0, 0, 0, 0), 3)
+    check("MSG_TRUNC flag", g.get(MSG + 48, 4), 32)
+    check("source port", g.port(), port)
+    check("second datagram", g.call(45, client, BUF, 100, 0, 0, 0), n)
+
+    # connect, then sendmmsg of two and two receives.
+    g.sockaddr(port)
+    check("udp connect", g.once(42, client, ADDR, 16, 0, 0, 0), 0)
+    i: int = 0
+    while i < 128:
+        g.put(MSG + i, 8, 0)
+        i += 8
+    g.put(IOV, 8, DATA)
+    g.put(IOV + 8, 8, 5)
+    g.put(MSG + 16, 8, IOV)
+    g.put(MSG + 24, 8, 1)
+    g.put(MSG + 80, 8, IOV)
+    g.put(MSG + 88, 8, 1)
+    check("sendmmsg", g.once(307, client, MSG, 2, 16384, 0, 0), 2)
+    check("sendmmsg length", g.get(MSG + 120, 4), 5)
+    check("first", g.call(45, server, BUF, 100, 0, 0, 0), 5)
+    check("second", g.call(45, server, BUF, 100, 0, 0, 0), 5)
+
+    # SO_RCVTIMEO.
+    g.put(OUT, 8, 0)
+    g.put(OUT + 8, 8, 50000)
+    check("rcvtimeo", g.once(54, server, 1, 20, OUT, 16, 0), 0)
+    check("recv times out", g.call(45, server, BUF, 100, 0, 0, 0), -11)
+    g.fs.fds.close(client)
+    g.fs.fds.close(server)
+    check("no sockets left", int(tu_net_idle(10)), 0)
+
+
+g: Guest = Guest()
+local_tests(g)
+tu_net_allow(True)
+tcp_tests(g)
+udp_tests(g)
+g.fs.release()
+g.m.release()
+print("test_net: checks " + str(x_checks) + " failures " + str(x_failures))

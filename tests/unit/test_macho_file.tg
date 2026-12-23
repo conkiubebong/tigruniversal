@@ -1,0 +1,42 @@
+"""Real Mach-O files: `test_macho_file <file>` prints every slice; without arguments it does nothing."""
+import sys
+
+from tigruniversal.tu_gmem import TuMem
+from tigruniversal.tu_host import host_read_file
+from tigruniversal.tu_host_api import TuHostFile
+from tigruniversal.tu_macho import TuMacho, TuFat, TuFatSlice, tu_macho_parse, tu_fat_parse
+from tigruniversal.tu_macho_image import tu_macho_map
+from tigruniversal.tu_macho_info import tu_macho_json, tu_fat_json
+
+def main() -> int:
+    if len(sys.argv) < 2:
+        print("macho file: no input")
+        return 0
+    f: TuHostFile = host_read_file(sys.argv[1], 268435456)
+    if f.status != 0:
+        print("error cannot read")
+        return 2
+    fat: TuFat = tu_fat_parse(f.data, f.size)
+    if fat.error != "":
+        print("error " + fat.error)
+        return 1
+    if fat.fat:
+        print(tu_fat_json(fat))
+    for s in fat.slices:
+        mh: TuMacho = tu_macho_parse(f.data + s.offset, s.size)
+        if mh.error != "":
+            print("error " + mh.error)
+            return 1
+        print(tu_macho_json(mh))
+        # Libraries are linked at address 0: give them a base.
+        slide: int = 0
+        for seg in mh.segments:
+            if seg.name == "__TEXT" and seg.vmaddr < 65536:
+                slide = 268435456
+        m: TuMem = TuMem()
+        error: str = tu_macho_map(mh, f.data + s.offset, s.size, m, slide)
+        print("map " + error + " " + str(m.used))
+        m.release()
+    return 0
+
+sys.exit(main())

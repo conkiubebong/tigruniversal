@@ -1,0 +1,1376 @@
+"""x86-64 interpreter (tigruniversal/docs/INTERFACES.md). FP/SIMD instructions are in tu_fp_sse and tu_fp_x87.
+
+A faulting instruction leaves registers, flags and memory unchanged, except REP string
+instructions, which keep the architectural progress of the completed iterations. A REP longer
+than X_REP_CHUNK elements takes several steps, each counted as one instruction. Flags that
+the architecture leaves undefined are left as they were.
+"""
+import mem
+
+from tigruniversal.tu_types import TuCpu, TU_OK, TU_SYSCALL, TU_LIMIT, TU_FAULT_PAGE, TU_FAULT_UNDEF
+from tigruniversal.tu_types import TU_FAULT_DIVIDE, TU_FAULT_GP, TU_PROT_R, TU_PROT_W, TU_PROT_X, TU_ENGINE_DBT
+from tigruniversal.tu_gmem import TuMem
+from tigruniversal.tu_decode import TuInsn, x_decode, x_address, x_code_changed, x_code_reset, x_code_stable
+from tigruniversal.tu_jit import TuJit, J_REGS, J_XMM, J_FLAGS, J_RIP, J_BUDGET, J_REASON, J_RESUME, J_ENTRY
+from tigruniversal.tu_jit import J_MXCSR, J_FS, J_GS, J_REFUND, J_SPENT, J_MISS, J_STEP, x_jit_invoke
+from tigruniversal.tu_fp_base import x_add, x_sub, x_shl, x_shr, x_rd, x_wr, x_probe, x_fault
+from tigruniversal.tu_fp_sse import tu_sse
+from tigruniversal.tu_fp_x87 import tu_x87, tu_fwait, tu_group_ae
+from tigruniversal.tu_fp_cpuid import tu_cpuid, tu_tsc
+
+# ---------------------------------------------------------------- 64-bit helpers
+
+def x_mul(a: int, b: int) -> int:
+    return int(i64(a).wrapping_mul(i64(b)))
+
+
+def x_ult(a: int, b: int) -> bool:
+    low: int = -9223372036854775807 - 1
+    return (a ^ low) < (b ^ low)
+
+
+def x_mask(w: int) -> int:
+    if w == 8:
+        return -1
+    if w == 4:
+        return 4294967295
+    if w == 2:
+        return 65535
+    return 255
+
+
+def x_sign(w: int) -> int:
+    if w == 8:
+        return -9223372036854775807 - 1
+    if w == 4:
+        return 2147483648
+    if w == 2:
+        return 32768
+    return 128
+
+
+def x_sext(v: int, w: int) -> int:
+    if w == 8:
+        return v
+    v = v & x_mask(w)
+    if (v & x_sign(w)) != 0:
+        return v - x_mask(w) - 1
+    return v
+
+
+def x_mulhi_u(a: int, b: int) -> int:
+    al: int = a & 4294967295
+    ah: int = x_shr(a, 32)
+    bl: int = b & 4294967295
+    bh: int = x_shr(b, 32)
+    ll: int = x_mul(al, bl)
+    lh: int = x_mul(al, bh)
+    hl: int = x_mul(ah, bl)
+    mid: int = x_shr(ll, 32) + (lh & 4294967295) + (hl & 4294967295)
+    return x_add(x_add(x_mul(ah, bh), x_shr(lh, 32)), x_shr(hl, 32) + x_shr(mid, 32))
+
+
+def x_udiv128(hi: int, lo: int, d: int, out: list[int]) -> None:
+    """Unsigned (hi:lo) / d into out[0], remainder into out[1]. Requires hi <u d."""
+    if hi == 0:
+        n: u64 = i64(lo).cast_unsigned()
+        q: u64 = n // i64(d).cast_unsigned()
+        r: u64 = n % i64(d).cast_unsigned()
+        out[0] = int(q.cast_signed())
+        out[1] = int(r.cast_signed())
+        return
+    rem: int = hi
+    quo: int = lo
+    i: int = 0
+    while i < 64:
+        carry: bool = rem < 0
+        rem = x_shl(rem, 1) | x_shr(quo, 63)
+        quo = x_shl(quo, 1)
+        if carry or not x_ult(rem, d):
+            rem = x_sub(rem, d)
+            quo = quo | 1
+        i += 1
+    out[0] = quo
+    out[1] = rem
+
+
+# ---------------------------------------------------------------- guest access
+
+def x_get(cpu: TuCpu, d: TuInsn, r: int, w: int) -> int:
+    if w == 8:
+        return cpu.regs[r]
+    if w == 1 and not d.has_rex and r >= 4 and r < 8:
+        return (cpu.regs[r - 4] >> 8) & 255
+    return cpu.regs[r] & x_mask(w)
+
+
+def x_set(cpu: TuCpu, d: TuInsn, r: int, w: int, v: int) -> None:
+    if w == 8:
+        cpu.regs[r] = v
+    elif w == 4:
+        cpu.regs[r] = v & 4294967295
+    elif w == 2:
+        cpu.regs[r] = (cpu.regs[r] & ~65535) | (v & 65535)
+    elif not d.has_rex and r >= 4 and r < 8:
+        cpu.regs[r - 4] = (cpu.regs[r - 4] & ~65280) | ((v & 255) << 8)
+    else:
+        cpu.regs[r] = (cpu.regs[r] & ~255) | (v & 255)
+
+
+def x_read_rm(cpu: TuCpu, m: TuMem, d: TuInsn, w: int, need: int) -> int:
+    """r/m operand; check m.faulted. Pass R|W before a read-modify-write."""
+    if d.is_mem:
+        return x_rd(m, d.ea, w, need)
+    return x_get(cpu, d, d.rm, w)
+
+
+def x_write_rm(cpu: TuCpu, m: TuMem, d: TuInsn, w: int, v: int) -> bool:
+    if d.is_mem:
+        return x_wr(m, d.ea, w, v)
+    x_set(cpu, d, d.rm, w, v)
+    return True
+
+
+def x_push(cpu: TuCpu, m: TuMem, w: int, v: int) -> bool:
+    sp: int = x_sub(cpu.regs[4], w)
+    if not x_wr(m, sp, w, v):
+        return False
+    cpu.regs[4] = sp
+    return True
+
+
+# ---------------------------------------------------------------- flags
+
+def x_szp(cpu: TuCpu, r: int, w: int) -> None:
+    cpu.zf = (r & x_mask(w)) == 0
+    cpu.sf = (r & x_sign(w)) != 0
+    cpu.pf = ((38505 >> ((r ^ (r >> 4)) & 15)) & 1) != 0
+
+
+def x_alu(cpu: TuCpu, kind: int, a: int, b: int, w: int) -> int:
+    """0 add, 1 or, 2 adc, 3 sbb, 4 and, 5 sub, 6 xor, 7 cmp. Operands are masked to `w`."""
+    r: int = 0
+    sign: int = x_sign(w)
+    carry: int = 0
+    if kind == 0 or kind == 2:
+        if kind == 2 and cpu.cf:
+            carry = 1
+        r = x_add(x_add(a, b), carry) & x_mask(w)
+        cpu.cf = (((a & b) | ((a | b) & ~r)) & sign) != 0
+        cpu.of = (~(a ^ b) & (a ^ r) & sign) != 0
+        cpu.af = ((a ^ b ^ r) & 16) != 0
+    elif kind == 3 or kind == 5 or kind == 7:
+        if kind == 3 and cpu.cf:
+            carry = 1
+        r = x_sub(x_sub(a, b), carry) & x_mask(w)
+        cpu.cf = (((~a & b) | ((~a | b) & r)) & sign) != 0
+        cpu.of = ((a ^ b) & (a ^ r) & sign) != 0
+        cpu.af = ((a ^ b ^ r) & 16) != 0
+    else:
+        if kind == 1:
+            r = a | b
+        elif kind == 4:
+            r = a & b
+        else:
+            r = a ^ b
+        cpu.cf = False
+        cpu.of = False
+        cpu.af = False
+    x_szp(cpu, r, w)
+    return r
+
+
+def x_incdec(cpu: TuCpu, a: int, dec: bool, w: int) -> int:
+    keep: bool = cpu.cf
+    r: int = x_alu(cpu, 5 if dec else 0, a, 1, w)
+    cpu.cf = keep
+    return r
+
+
+def x_cond(cpu: TuCpu, cc: int) -> bool:
+    k: int = cc >> 1
+    v: bool = False
+    if k == 0:
+        v = cpu.of
+    elif k == 1:
+        v = cpu.cf
+    elif k == 2:
+        v = cpu.zf
+    elif k == 3:
+        v = cpu.cf or cpu.zf
+    elif k == 4:
+        v = cpu.sf
+    elif k == 5:
+        v = cpu.pf
+    elif k == 6:
+        v = cpu.sf != cpu.of
+    else:
+        v = cpu.zf or cpu.sf != cpu.of
+    if (cc & 1) != 0:
+        return not v
+    return v
+
+
+def x_rflags(cpu: TuCpu) -> int:
+    f: int = 514
+    if cpu.cf:
+        f = f | 1
+    if cpu.pf:
+        f = f | 4
+    if cpu.af:
+        f = f | 16
+    if cpu.zf:
+        f = f | 64
+    if cpu.sf:
+        f = f | 128
+    if cpu.df:
+        f = f | 1024
+    if cpu.of:
+        f = f | 2048
+    return f
+
+
+def x_set_low_flags(cpu: TuCpu, f: int) -> None:
+    cpu.cf = (f & 1) != 0
+    cpu.pf = (f & 4) != 0
+    cpu.af = (f & 16) != 0
+    cpu.zf = (f & 64) != 0
+    cpu.sf = (f & 128) != 0
+
+
+# ---------------------------------------------------------------- shifts
+
+def x_shift(cpu: TuCpu, kind: int, v: int, count: int, w: int) -> int:
+    """Group 2 (0 rol, 1 ror, 2 rcl, 3 rcr, 4/6 shl, 5 shr, 7 sar); returns the new value."""
+    bits: int = w * 8
+    mask: int = x_mask(w)
+    c: int = count & (63 if w == 8 else 31)
+    if c == 0:
+        return v
+    r: int = v
+    if kind == 0 or kind == 1:
+        n: int = c % bits
+        if n != 0:
+            if kind == 0:
+                r = (x_shl(v, n) | x_shr(v, bits - n)) & mask
+            else:
+                r = (x_shr(v, n) | x_shl(v, bits - n)) & mask
+        top: int = x_shr(r, bits - 1) & 1
+        if kind == 0:
+            cpu.cf = (r & 1) != 0
+            cpu.of = top != (r & 1)
+        else:
+            cpu.cf = top != 0
+            cpu.of = top != (x_shr(r, bits - 2) & 1)
+        return r
+    if kind == 2 or kind == 3:
+        if w == 1:
+            c = c % 9
+        elif w == 2:
+            c = c % 17
+        if c == 0:
+            return v
+        cf: int = 1 if cpu.cf else 0
+        # OF is defined only for a count of 1; computed the same way for any count.
+        if kind == 3:
+            cpu.of = (x_shr(v, bits - 1) & 1) != cf
+        while c > 0:
+            if kind == 2:
+                out: int = x_shr(r, bits - 1) & 1
+                r = (x_shl(r, 1) | cf) & mask
+                cf = out
+            else:
+                out2: int = r & 1
+                r = x_shr(r, 1) | x_shl(cf, bits - 1)
+                cf = out2
+            c -= 1
+        cpu.cf = cf != 0
+        if kind == 2:
+            cpu.of = (x_shr(r, bits - 1) & 1) != cf
+        return r
+    if kind == 5:
+        cpu.cf = (x_shr(v, c - 1) & 1) != 0
+        r = x_shr(v, c)
+        cpu.of = (v & x_sign(w)) != 0
+    elif kind == 7:
+        sv: int = x_sext(v, w)
+        cpu.cf = ((sv >> (c - 1)) & 1) != 0
+        r = (sv >> c) & mask
+        cpu.of = False
+    else:
+        cpu.cf = False
+        if c <= bits:
+            cpu.cf = (x_shr(v, bits - c) & 1) != 0
+        r = x_shl(v, c) & mask
+        cpu.of = ((r & x_sign(w)) != 0) != cpu.cf
+    x_szp(cpu, r, w)
+    return r
+
+
+def x_shift_group(cpu: TuCpu, m: TuMem, d: TuInsn) -> int:
+    op: int = d.op
+    w: int = d.width
+    if (op & 1) == 0:
+        w = 1
+    count: int = d.imm
+    if op == 0xD0 or op == 0xD1:
+        count = 1
+    elif op == 0xD2 or op == 0xD3:
+        count = cpu.regs[1]
+    v: int = x_read_rm(cpu, m, d, w, TU_PROT_R | TU_PROT_W)
+    if m.faulted:
+        return x_fault(cpu, m)
+    r: int = x_shift(cpu, d.reg & 7, v, count & 255, w)
+    x_write_rm(cpu, m, d, w, r)
+    return TU_OK
+
+
+def x_double_shift(cpu: TuCpu, m: TuMem, d: TuInsn) -> int:
+    """SHLD (0F A4/A5) and SHRD (0F AC/AD)."""
+    w: int = d.width
+    bits: int = w * 8
+    count: int = d.imm
+    if (d.op & 1) != 0:
+        count = cpu.regs[1]
+    c: int = count & (63 if w == 8 else 31)
+    if c > bits:
+        return TU_FAULT_UNDEF
+    v: int = x_read_rm(cpu, m, d, w, TU_PROT_R | TU_PROT_W)
+    if m.faulted:
+        return x_fault(cpu, m)
+    src: int = x_get(cpu, d, d.reg, w)
+    r: int = v
+    if c != 0:
+        if d.op < 0x1A8:
+            r = (x_shl(v, c) | x_shr(src, bits - c)) & x_mask(w)
+            cpu.cf = (x_shr(v, bits - c) & 1) != 0
+        else:
+            r = (x_shr(v, c) | x_shl(src, bits - c)) & x_mask(w)
+            cpu.cf = (x_shr(v, c - 1) & 1) != 0
+        cpu.of = ((r ^ v) & x_sign(w)) != 0
+        x_szp(cpu, r, w)
+    x_write_rm(cpu, m, d, w, r)
+    return TU_OK
+
+
+# ---------------------------------------------------------------- multiply / divide
+
+def x_imul2(cpu: TuCpu, a: int, b: int, w: int) -> int:
+    """Truncated signed product; CF=OF=1 when truncation lost bits."""
+    a = x_sext(a, w)
+    b = x_sext(b, w)
+    lo: int = x_mul(a, b)
+    over: bool = False
+    if w == 8:
+        hi: int = x_mulhi_u(a, b)
+        if a < 0:
+            hi = x_sub(hi, b)
+        if b < 0:
+            hi = x_sub(hi, a)
+        over = hi != (lo >> 63)
+    else:
+        over = x_sext(lo, w) != lo
+    cpu.cf = over
+    cpu.of = over
+    return lo & x_mask(w)
+
+
+def x_group3(cpu: TuCpu, m: TuMem, d: TuInsn) -> int:
+    w: int = d.width
+    if d.op == 0xF6:
+        w = 1
+    kind: int = d.reg & 7
+    need: int = TU_PROT_R
+    if kind == 2 or kind == 3:
+        need = TU_PROT_R | TU_PROT_W
+    v: int = x_read_rm(cpu, m, d, w, need)
+    if m.faulted:
+        return x_fault(cpu, m)
+    mask: int = x_mask(w)
+    if kind < 2:
+        x_alu(cpu, 4, v, d.imm & mask, w)
+        return TU_OK
+    if kind == 2:
+        x_write_rm(cpu, m, d, w, ~v & mask)
+        return TU_OK
+    if kind == 3:
+        x_write_rm(cpu, m, d, w, x_alu(cpu, 5, 0, v, w))
+        return TU_OK
+    bits: int = w * 8
+    acc: int = x_get(cpu, d, 0, w)
+    lo: int = 0
+    hi: int = 0
+    if kind == 4 or kind == 5:
+        if w == 8:
+            lo = x_mul(acc, v)
+            hi = x_mulhi_u(acc, v)
+            if kind == 5:
+                if acc < 0:
+                    hi = x_sub(hi, v)
+                if v < 0:
+                    hi = x_sub(hi, acc)
+                cpu.cf = hi != (lo >> 63)
+            else:
+                cpu.cf = hi != 0
+        else:
+            p: int = 0
+            if kind == 4:
+                p = x_mul(acc, v)
+            else:
+                p = x_mul(x_sext(acc, w), x_sext(v, w))
+            lo = p & mask
+            hi = x_shr(p, bits) & mask
+            if kind == 4:
+                cpu.cf = hi != 0
+            else:
+                cpu.cf = x_sext(lo, w) != p
+        cpu.of = cpu.cf
+        if w == 1:
+            x_set(cpu, d, 0, 2, (hi << 8) | lo)
+        else:
+            x_set(cpu, d, 0, w, lo)
+            x_set(cpu, d, 2, w, hi)
+        return TU_OK
+    # DIV (6) and IDIV (7): dividend hi:lo as a 128-bit pattern.
+    signed: bool = kind == 7
+    if w == 8:
+        lo = cpu.regs[0]
+        hi = cpu.regs[2]
+    else:
+        if w == 1:
+            lo = cpu.regs[0] & 65535
+        else:
+            lo = x_shl(x_get(cpu, d, 2, w), bits) | acc
+        if signed:
+            lo = x_sext(lo, w * 2)
+            hi = lo >> 63
+    if v == 0:
+        return TU_FAULT_DIVIDE
+    dv: int = v
+    neg_n: bool = False
+    neg_q: bool = False
+    if signed:
+        dv = x_sext(v, w)
+        neg_n = hi < 0
+        neg_q = neg_n != (dv < 0)
+        if dv < 0:
+            dv = x_sub(0, dv)
+        if neg_n:
+            lo = x_sub(0, lo)
+            hi = ~hi
+            if lo == 0:
+                hi = x_add(hi, 1)
+    if not x_ult(hi, dv):
+        return TU_FAULT_DIVIDE
+    out: list[int] = [0, 0]
+    x_udiv128(hi, lo, dv, out)
+    q: int = out[0]
+    r: int = out[1]
+    if signed:
+        limit: int = x_sign(w)
+        if x_ult(limit, q) or (q == limit and not neg_q):
+            return TU_FAULT_DIVIDE
+        if neg_q:
+            q = x_sub(0, q)
+        if neg_n:
+            r = x_sub(0, r)
+    elif x_ult(mask, q):
+        return TU_FAULT_DIVIDE
+    if w == 1:
+        x_set(cpu, d, 0, 2, ((r & 255) << 8) | (q & 255))
+    else:
+        x_set(cpu, d, 0, w, q)
+        x_set(cpu, d, 2, w, r)
+    return TU_OK
+
+
+# ---------------------------------------------------------------- bit instructions
+
+def x_bit_test(cpu: TuCpu, m: TuMem, d: TuInsn) -> int:
+    """BT/BTS/BTR/BTC, register or immediate bit index."""
+    w: int = d.width
+    bits: int = w * 8
+    kind: int = 0
+    index: int = 0
+    addr: int = 0
+    if d.op == 0x1BA:
+        kind = (d.reg & 7) - 4
+        if kind < 0:
+            return TU_FAULT_UNDEF
+        index = d.imm & (bits - 1)
+        addr = d.ea
+    else:
+        kind = (d.op >> 3) & 3
+        index = x_get(cpu, d, d.reg, w)
+        if d.is_mem:
+            # A register index may reach outside the addressed operand.
+            unit: int = x_sext(index, w) >> (3 + (2 if w == 4 else (3 if w == 8 else 1)))
+            off: int = x_add(d.off, x_mul(unit, w))
+            if d.p67:
+                off = off & 4294967295
+            addr = x_add(off, x_sub(d.ea, d.off))
+        index = index & (bits - 1)
+    need: int = TU_PROT_R if kind == 0 else (TU_PROT_R | TU_PROT_W)
+    v: int = 0
+    if d.is_mem:
+        v = x_rd(m, addr, w, need)
+        if m.faulted:
+            return x_fault(cpu, m)
+    else:
+        v = x_get(cpu, d, d.rm, w)
+    bit: int = x_shl(1, index)
+    cpu.cf = (v & bit) != 0
+    if kind == 0:
+        return TU_OK
+    if kind == 1:
+        v = v | bit
+    elif kind == 2:
+        v = v & ~bit
+    else:
+        v = v ^ bit
+    if d.is_mem:
+        x_wr(m, addr, w, v)
+    else:
+        x_set(cpu, d, d.rm, w, v)
+    return TU_OK
+
+
+def x_bit_scan(cpu: TuCpu, m: TuMem, d: TuInsn) -> int:
+    """BSF, BSR and, with F3, TZCNT, LZCNT, POPCNT."""
+    w: int = d.width
+    bits: int = w * 8
+    v: int = x_read_rm(cpu, m, d, w, TU_PROT_R)
+    if m.faulted:
+        return x_fault(cpu, m)
+    if d.op == 0x1B8:
+        n: int = 0
+        rest: int = v
+        while rest != 0:
+            rest = rest & x_sub(rest, 1)
+            n += 1
+        x_set(cpu, d, d.reg, w, n)
+        cpu.zf = v == 0
+        cpu.cf = False
+        cpu.of = False
+        cpu.sf = False
+        cpu.af = False
+        cpu.pf = False
+        return TU_OK
+    low: int = 0
+    high: int = 0
+    if v != 0:
+        while (x_shr(v, low) & 1) == 0:
+            low += 1
+        high = bits - 1
+        while (x_shr(v, high) & 1) == 0:
+            high -= 1
+    if d.rep == 0xF3:
+        r: int = bits
+        if v != 0:
+            r = low if d.op == 0x1BC else bits - 1 - high
+        x_set(cpu, d, d.reg, w, r)
+        cpu.cf = v == 0
+        cpu.zf = r == 0
+        return TU_OK
+    cpu.zf = v == 0
+    if v != 0:
+        x_set(cpu, d, d.reg, w, low if d.op == 0x1BC else high)
+    return TU_OK
+
+
+# ---------------------------------------------------------------- string instructions
+
+# Elements of a REP string instruction done per step. A longer one stops with rip still on it,
+# like an interrupt between iterations, so every chunk counts against the instruction limit.
+X_REP_CHUNK: int = 4096
+
+
+def x_bulk(cpu: TuCpu, m: TuMem, move: bool, w: int, seg: int) -> int:
+    """Forward REP MOVS/STOS over whole runs inside one mapping each, at most one chunk; returns
+    the elements done. Whatever is left of the chunk (faults, runs that cross mappings,
+    overlapping copies) is done element by element by the caller."""
+    n: int = cpu.regs[1]
+    di: int = cpu.regs[7]
+    if n <= 8 or di < 0 or di >= 140737488355328:
+        return 0
+    n = min(n, X_REP_CHUNK)
+    di_i: int = m.find(di)
+    if di_i < 0 or (m.regions[di_i].prot & TU_PROT_W) == 0:
+        return 0
+    at: int = di - m.regions[di_i].base
+    n = min(n, (m.regions[di_i].size - at) // w)
+    out: int = m.regions[di_i].host + at
+    if move:
+        si: int = x_add(cpu.regs[6], seg)
+        if si < 0 or si >= 140737488355328:
+            return 0
+        si_i: int = m.find(si)
+        if si_i < 0 or (m.regions[si_i].prot & TU_PROT_R) == 0:
+            return 0
+        from_at: int = si - m.regions[si_i].base
+        n = min(n, (m.regions[si_i].size - from_at) // w)
+        # a forward copy onto a later overlapping address repeats data: not a plain copy
+        if di > si and di - si < n * w:
+            return 0
+        mem.copy(out, m.regions[si_i].host + from_at, n * w)
+        cpu.regs[6] = x_add(cpu.regs[6], n * w)
+    else:
+        v: int = cpu.regs[0]
+        if w == 1:
+            mem.fill(out, v & 255, n)
+        else:
+            i: int = 0
+            while i < n:
+                if w == 8:
+                    mem.write_u64(out + 8 * i, v)
+                elif w == 4:
+                    mem.write_u32(out + 4 * i, v & 4294967295)
+                else:
+                    mem.write_u16(out + 2 * i, v & 65535)
+                i += 1
+    cpu.regs[7] = di + n * w
+    cpu.regs[1] -= n
+    return n
+
+
+def x_string(cpu: TuCpu, m: TuMem, d: TuInsn) -> int:
+    if d.p67:
+        return TU_FAULT_UNDEF
+    op: int = d.op
+    w: int = d.width
+    if (op & 1) == 0:
+        w = 1
+    base: int = op & 254
+    step: int = -w if cpu.df else w
+    seg: int = 0
+    if d.seg == 0x64:
+        seg = cpu.fs_base
+    elif d.seg == 0x65:
+        seg = cpu.gs_base
+    rep: bool = d.rep != 0
+    room: int = X_REP_CHUNK
+    if rep and not cpu.df and (base == 0xA4 or base == 0xAA):
+        room -= x_bulk(cpu, m, base == 0xA4, w, seg)
+    while True:
+        if rep:
+            if cpu.regs[1] == 0:
+                break
+            if room == 0:
+                d.target = d.start    # resume here
+                break
+            room -= 1
+        si: int = cpu.regs[6]
+        di: int = cpu.regs[7]
+        a: int = 0
+        b: int = 0
+        if base == 0xA4 or base == 0xA6 or base == 0xAC:
+            a = x_rd(m, x_add(si, seg), w, TU_PROT_R)
+            if m.faulted:
+                return x_fault(cpu, m)
+        if base == 0xA6 or base == 0xAE:
+            b = x_rd(m, di, w, TU_PROT_R)
+            if m.faulted:
+                return x_fault(cpu, m)
+        if base == 0xA4 or base == 0xAA:
+            if base == 0xAA:
+                a = x_get(cpu, d, 0, w)
+            if not x_wr(m, di, w, a):
+                return x_fault(cpu, m)
+        if base == 0xAC:
+            x_set(cpu, d, 0, w, a)
+        elif base == 0xA6:
+            x_alu(cpu, 7, a, b, w)
+        elif base == 0xAE:
+            x_alu(cpu, 7, x_get(cpu, d, 0, w), b, w)
+        if base == 0xA4 or base == 0xA6 or base == 0xAC:
+            cpu.regs[6] = x_add(si, step)
+        if base != 0xAC:
+            cpu.regs[7] = x_add(di, step)
+        if not rep:
+            break
+        cpu.regs[1] = x_sub(cpu.regs[1], 1)
+        if base == 0xA6 or base == 0xAE:
+            if (d.rep == 0xF3) != cpu.zf:
+                break
+    return TU_OK
+
+
+# ---------------------------------------------------------------- control transfer
+
+def x_jump(d: TuInsn, target: int) -> int:
+    top: int = target >> 47
+    if top != 0 and top != -1:
+        return TU_FAULT_GP
+    d.target = target
+    return TU_OK
+
+
+def x_call(cpu: TuCpu, m: TuMem, d: TuInsn, target: int) -> int:
+    top: int = target >> 47
+    if top != 0 and top != -1:
+        return TU_FAULT_GP
+    if not x_push(cpu, m, 8, d.target):
+        return x_fault(cpu, m)
+    d.target = target
+    return TU_OK
+
+
+def x_group5(cpu: TuCpu, m: TuMem, d: TuInsn) -> int:
+    """FE and FF: inc, dec, call, jmp, push."""
+    kind: int = d.reg & 7
+    w: int = d.width
+    if d.op == 0xFE:
+        w = 1
+        if kind > 1:
+            return TU_FAULT_UNDEF
+    if kind == 2 or kind == 4:
+        if d.p66:
+            return TU_FAULT_UNDEF
+        w = 8
+    elif kind == 6:
+        w = 2 if d.p66 else 8
+    elif kind > 1:
+        return TU_FAULT_UNDEF
+    need: int = TU_PROT_R
+    if kind < 2:
+        need = TU_PROT_R | TU_PROT_W
+    v: int = x_read_rm(cpu, m, d, w, need)
+    if m.faulted:
+        return x_fault(cpu, m)
+    if kind < 2:
+        x_write_rm(cpu, m, d, w, x_incdec(cpu, v, kind == 1, w))
+        return TU_OK
+    if kind == 2:
+        return x_call(cpu, m, d, v)
+    if kind == 4:
+        return x_jump(d, v)
+    if not x_push(cpu, m, w, v):
+        return x_fault(cpu, m)
+    return TU_OK
+
+
+# ---------------------------------------------------------------- execution
+
+def x_cmpxchg_wide(cpu: TuCpu, m: TuMem, d: TuInsn) -> int:
+    """CMPXCHG8B and CMPXCHG16B (0F C7 /1)."""
+    if (d.reg & 7) != 1 or not d.is_mem or d.p66:
+        return TU_FAULT_UNDEF
+    w: int = 8 if (d.rex & 8) != 0 else 4
+    if w == 8 and (d.ea & 15) != 0:
+        return TU_FAULT_GP
+    # The destination is always written, so it must be writable even when the compare fails.
+    if not x_probe(m, d.ea, 2 * w, TU_PROT_R | TU_PROT_W):
+        return x_fault(cpu, m)
+    low: int = x_rd(m, d.ea, w, TU_PROT_R)
+    high: int = x_rd(m, x_add(d.ea, w), w, TU_PROT_R)
+    if low == (cpu.regs[0] & x_mask(w)) and high == (cpu.regs[2] & x_mask(w)):
+        x_wr(m, d.ea, w, cpu.regs[3])
+        x_wr(m, x_add(d.ea, w), w, cpu.regs[1])
+        cpu.zf = True
+    else:
+        x_set(cpu, d, 0, w, low)
+        x_set(cpu, d, 2, w, high)
+        cpu.zf = False
+    return TU_OK
+
+
+def x_exec_0f(cpu: TuCpu, m: TuMem, d: TuInsn) -> int:
+    op: int = d.op - 256
+    w: int = d.width
+    if (op >= 0x10 and op <= 0x17) or (op >= 0x28 and op <= 0x2F) or (op >= 0x50 and op <= 0x7F):
+        return tu_sse(cpu, m, d)
+    if (op >= 0xC2 and op <= 0xC6) or (op >= 0xD1 and op <= 0xFE):
+        return tu_sse(cpu, m, d)
+    if op == 0xAE:
+        return tu_group_ae(cpu, m, d)
+    # F2/F3 and 66 select other instructions in this map: accept only the known meanings.
+    if d.rep != 0:
+        if not (op == 0x1E or op == 0x1F or (op >= 0x80 and op <= 0x8F)):
+            if not (d.rep == 0xF3 and (op == 0xB8 or op == 0xBC or op == 0xBD)):
+                return TU_FAULT_UNDEF
+    if op == 0x31:
+        tu_tsc(cpu)
+        return TU_OK
+    if op == 0xA2:
+        tu_cpuid(cpu)
+        return TU_OK
+    if op == 0xC7:
+        return x_cmpxchg_wide(cpu, m, d)
+    if op == 0x05:
+        cpu.regs[1] = d.target
+        cpu.regs[11] = x_rflags(cpu)
+        return TU_SYSCALL
+    if op == 0x0D or (op >= 0x18 and op <= 0x1F):
+        return TU_OK
+    if op >= 0x40 and op <= 0x4F:
+        v: int = x_read_rm(cpu, m, d, w, TU_PROT_R)
+        if m.faulted:
+            return x_fault(cpu, m)
+        if not x_cond(cpu, op & 15):
+            v = x_get(cpu, d, d.reg, w)
+        x_set(cpu, d, d.reg, w, v)
+        return TU_OK
+    if op >= 0x80 and op <= 0x8F:
+        if d.p66:
+            return TU_FAULT_UNDEF
+        if x_cond(cpu, op & 15):
+            return x_jump(d, x_add(d.target, d.imm))
+        return TU_OK
+    if op >= 0x90 and op <= 0x9F:
+        if not x_write_rm(cpu, m, d, 1, 1 if x_cond(cpu, op & 15) else 0):
+            return x_fault(cpu, m)
+        return TU_OK
+    if op == 0xA3 or op == 0xAB or op == 0xB3 or op == 0xBB or op == 0xBA:
+        return x_bit_test(cpu, m, d)
+    if op == 0xA4 or op == 0xA5 or op == 0xAC or op == 0xAD:
+        return x_double_shift(cpu, m, d)
+    if op == 0xAF:
+        a: int = x_read_rm(cpu, m, d, w, TU_PROT_R)
+        if m.faulted:
+            return x_fault(cpu, m)
+        x_set(cpu, d, d.reg, w, x_imul2(cpu, x_get(cpu, d, d.reg, w), a, w))
+        return TU_OK
+    if op == 0xB0 or op == 0xB1:
+        if op == 0xB0:
+            w = 1
+        old: int = x_read_rm(cpu, m, d, w, TU_PROT_R | TU_PROT_W)
+        if m.faulted:
+            return x_fault(cpu, m)
+        acc: int = x_get(cpu, d, 0, w)
+        x_alu(cpu, 7, acc, old, w)
+        if cpu.zf:
+            x_write_rm(cpu, m, d, w, x_get(cpu, d, d.reg, w))
+        else:
+            # A memory destination is written back; a register destination is left alone.
+            x_set(cpu, d, 0, w, old)
+        return TU_OK
+    if op == 0xB6 or op == 0xB7 or op == 0xBE or op == 0xBF:
+        sw: int = 1 if (op & 1) == 0 else 2
+        s: int = x_read_rm(cpu, m, d, sw, TU_PROT_R)
+        if m.faulted:
+            return x_fault(cpu, m)
+        if op >= 0xBE:
+            s = x_sext(s, sw)
+        x_set(cpu, d, d.reg, w, s)
+        return TU_OK
+    if op == 0xB8:
+        if d.rep != 0xF3:
+            return TU_FAULT_UNDEF
+        return x_bit_scan(cpu, m, d)
+    if op == 0xBC or op == 0xBD:
+        return x_bit_scan(cpu, m, d)
+    if op == 0xC0 or op == 0xC1:
+        if op == 0xC0:
+            w = 1
+        dst: int = x_read_rm(cpu, m, d, w, TU_PROT_R | TU_PROT_W)
+        if m.faulted:
+            return x_fault(cpu, m)
+        src: int = x_get(cpu, d, d.reg, w)
+        total: int = x_alu(cpu, 0, dst, src, w)
+        x_set(cpu, d, d.reg, w, dst)
+        x_write_rm(cpu, m, d, w, total)
+        return TU_OK
+    if op >= 0xC8 and op <= 0xCF:
+        if d.p66 and w != 8:
+            return TU_FAULT_UNDEF
+        r: int = (op & 7) | ((d.rex & 1) << 3)
+        x: int = x_get(cpu, d, r, w)
+        y: int = 0
+        i: int = 0
+        while i < w:
+            y = x_shl(y, 8) | (x_shr(x, 8 * i) & 255)
+            i += 1
+        x_set(cpu, d, r, w, y)
+        return TU_OK
+    return TU_FAULT_UNDEF
+
+
+def x_exec(cpu: TuCpu, m: TuMem, d: TuInsn) -> int:
+    op: int = d.op
+    if op >= 256:
+        return x_exec_0f(cpu, m, d)
+    w: int = d.width
+    v: int = 0
+    a: int = 0
+    r: int = 0
+    if op < 0x40:
+        kind: int = op >> 3
+        form: int = op & 7
+        if (form & 1) == 0:
+            w = 1
+        need: int = TU_PROT_R
+        if form < 2 and kind != 7:
+            need = TU_PROT_R | TU_PROT_W
+        if form < 4:
+            v = x_read_rm(cpu, m, d, w, need)
+            if m.faulted:
+                return x_fault(cpu, m)
+            if form < 2:
+                r = x_alu(cpu, kind, v, x_get(cpu, d, d.reg, w), w)
+                if kind != 7:
+                    x_write_rm(cpu, m, d, w, r)
+            else:
+                r = x_alu(cpu, kind, x_get(cpu, d, d.reg, w), v, w)
+                if kind != 7:
+                    x_set(cpu, d, d.reg, w, r)
+        else:
+            r = x_alu(cpu, kind, x_get(cpu, d, 0, w), d.imm & x_mask(w), w)
+            if kind != 7:
+                x_set(cpu, d, 0, w, r)
+        return TU_OK
+    if op >= 0x50 and op <= 0x5F:
+        reg: int = (op & 7) | ((d.rex & 1) << 3)
+        sw: int = 2 if d.p66 else 8
+        if op < 0x58:
+            if not x_push(cpu, m, sw, cpu.regs[reg]):
+                return x_fault(cpu, m)
+            return TU_OK
+        v = x_rd(m, cpu.regs[4], sw, TU_PROT_R)
+        if m.faulted:
+            return x_fault(cpu, m)
+        cpu.regs[4] = x_add(cpu.regs[4], sw)
+        x_set(cpu, d, reg, sw, v)
+        return TU_OK
+    if op == 0x63:
+        v = x_read_rm(cpu, m, d, 2 if w == 2 else 4, TU_PROT_R)
+        if m.faulted:
+            return x_fault(cpu, m)
+        if w == 8:
+            v = x_sext(v, 4)
+        x_set(cpu, d, d.reg, w, v)
+        return TU_OK
+    if op == 0x68 or op == 0x6A:
+        if not x_push(cpu, m, 2 if d.p66 else 8, d.imm):
+            return x_fault(cpu, m)
+        return TU_OK
+    if op == 0x69 or op == 0x6B:
+        v = x_read_rm(cpu, m, d, w, TU_PROT_R)
+        if m.faulted:
+            return x_fault(cpu, m)
+        x_set(cpu, d, d.reg, w, x_imul2(cpu, v, d.imm, w))
+        return TU_OK
+    if (op >= 0x70 and op <= 0x7F) or op == 0xEB or op == 0xE9:
+        if d.p66:
+            return TU_FAULT_UNDEF
+        if op >= 0xE9 or x_cond(cpu, op & 15):
+            return x_jump(d, x_add(d.target, d.imm))
+        return TU_OK
+    if op == 0x80 or op == 0x81 or op == 0x83:
+        if op == 0x80:
+            w = 1
+        k: int = d.reg & 7
+        v = x_read_rm(cpu, m, d, w, TU_PROT_R if k == 7 else (TU_PROT_R | TU_PROT_W))
+        if m.faulted:
+            return x_fault(cpu, m)
+        r = x_alu(cpu, k, v, d.imm & x_mask(w), w)
+        if k != 7:
+            x_write_rm(cpu, m, d, w, r)
+        return TU_OK
+    if op >= 0x84 and op <= 0x8B:
+        if (op & 1) == 0:
+            w = 1
+        if op <= 0x85:
+            v = x_read_rm(cpu, m, d, w, TU_PROT_R)
+            if m.faulted:
+                return x_fault(cpu, m)
+            x_alu(cpu, 4, v, x_get(cpu, d, d.reg, w), w)
+        elif op <= 0x87:
+            v = x_read_rm(cpu, m, d, w, TU_PROT_R | TU_PROT_W)
+            if m.faulted:
+                return x_fault(cpu, m)
+            a = x_get(cpu, d, d.reg, w)
+            x_write_rm(cpu, m, d, w, a)
+            x_set(cpu, d, d.reg, w, v)
+        elif op <= 0x89:
+            if not x_write_rm(cpu, m, d, w, x_get(cpu, d, d.reg, w)):
+                return x_fault(cpu, m)
+        else:
+            v = x_read_rm(cpu, m, d, w, TU_PROT_R)
+            if m.faulted:
+                return x_fault(cpu, m)
+            x_set(cpu, d, d.reg, w, v)
+        return TU_OK
+    if op == 0x8D:
+        if not d.is_mem:
+            return TU_FAULT_UNDEF
+        x_set(cpu, d, d.reg, w, d.off)
+        return TU_OK
+    if op == 0x8F:
+        if (d.reg & 7) != 0:
+            return TU_FAULT_UNDEF
+        sw2: int = 2 if d.p66 else 8
+        sp: int = cpu.regs[4]
+        v = x_rd(m, sp, sw2, TU_PROT_R)
+        if m.faulted:
+            return x_fault(cpu, m)
+        cpu.regs[4] = x_add(sp, sw2)
+        if d.is_mem:
+            # The destination address uses RSP after the pop.
+            ea: int = d.ea
+            if d.base == 4:
+                ea = x_add(ea, sw2)
+            if not x_wr(m, ea, sw2, v):
+                cpu.regs[4] = sp
+                return x_fault(cpu, m)
+        else:
+            x_set(cpu, d, d.rm, sw2, v)
+        return TU_OK
+    if op >= 0x90 and op <= 0x97:
+        other: int = (op & 7) | ((d.rex & 1) << 3)
+        if other != 0:
+            a = x_get(cpu, d, 0, w)
+            v = x_get(cpu, d, other, w)
+            x_set(cpu, d, 0, w, v)
+            x_set(cpu, d, other, w, a)
+        return TU_OK
+    if op == 0x98:
+        x_set(cpu, d, 0, w, x_sext(cpu.regs[0], w >> 1))
+        return TU_OK
+    if op == 0x99:
+        x_set(cpu, d, 2, w, x_sext(cpu.regs[0], w) >> 63)
+        return TU_OK
+    if op == 0x9C:
+        if d.p66:
+            return TU_FAULT_UNDEF
+        if not x_push(cpu, m, 8, x_rflags(cpu)):
+            return x_fault(cpu, m)
+        return TU_OK
+    if op == 0x9D:
+        if d.p66:
+            return TU_FAULT_UNDEF
+        v = x_rd(m, cpu.regs[4], 8, TU_PROT_R)
+        if m.faulted:
+            return x_fault(cpu, m)
+        if (v & 256) != 0:
+            return TU_FAULT_UNDEF
+        cpu.regs[4] = x_add(cpu.regs[4], 8)
+        x_set_low_flags(cpu, v)
+        cpu.df = (v & 1024) != 0
+        cpu.of = (v & 2048) != 0
+        return TU_OK
+    if op == 0x9E:
+        x_set_low_flags(cpu, (cpu.regs[0] >> 8) & 255)
+        return TU_OK
+    if op == 0x9F:
+        v = (x_rflags(cpu) & 213) | 2
+        cpu.regs[0] = (cpu.regs[0] & ~65280) | (v << 8)
+        return TU_OK
+    if op >= 0xA0 and op <= 0xA3:
+        if (op & 1) == 0:
+            w = 1
+        if op < 0xA2:
+            v = x_rd(m, d.ea, w, TU_PROT_R)
+            if m.faulted:
+                return x_fault(cpu, m)
+            x_set(cpu, d, 0, w, v)
+        elif not x_wr(m, d.ea, w, x_get(cpu, d, 0, w)):
+            return x_fault(cpu, m)
+        return TU_OK
+    if op == 0xA8 or op == 0xA9:
+        if op == 0xA8:
+            w = 1
+        x_alu(cpu, 4, x_get(cpu, d, 0, w), d.imm & x_mask(w), w)
+        return TU_OK
+    if op >= 0xA4 and op <= 0xAF:
+        return x_string(cpu, m, d)
+    if op >= 0xB0 and op <= 0xBF:
+        if op < 0xB8:
+            w = 1
+        x_set(cpu, d, (op & 7) | ((d.rex & 1) << 3), w, d.imm)
+        return TU_OK
+    if op == 0xC0 or op == 0xC1 or (op >= 0xD0 and op <= 0xD3):
+        return x_shift_group(cpu, m, d)
+    if op == 0xC2 or op == 0xC3:
+        if d.p66:
+            return TU_FAULT_UNDEF
+        v = x_rd(m, cpu.regs[4], 8, TU_PROT_R)
+        if m.faulted:
+            return x_fault(cpu, m)
+        code: int = x_jump(d, v)
+        if code == TU_OK:
+            cpu.regs[4] = x_add(cpu.regs[4], 8 + (d.imm if op == 0xC2 else 0))
+        return code
+    if op == 0xC6 or op == 0xC7:
+        if (d.reg & 7) != 0:
+            return TU_FAULT_UNDEF
+        if op == 0xC6:
+            w = 1
+        if not x_write_rm(cpu, m, d, w, d.imm & x_mask(w)):
+            return x_fault(cpu, m)
+        return TU_OK
+    if op == 0xC9:
+        if d.p66:
+            return TU_FAULT_UNDEF
+        v = x_rd(m, cpu.regs[5], 8, TU_PROT_R)
+        if m.faulted:
+            return x_fault(cpu, m)
+        cpu.regs[4] = x_add(cpu.regs[5], 8)
+        cpu.regs[5] = v
+        return TU_OK
+    if op >= 0xE0 and op <= 0xE3:
+        if d.p67 or d.p66:
+            return TU_FAULT_UNDEF
+        taken: bool = False
+        if op == 0xE3:
+            taken = cpu.regs[1] == 0
+        else:
+            left: int = x_sub(cpu.regs[1], 1)
+            taken = left != 0
+            if op == 0xE0:
+                taken = taken and not cpu.zf
+            elif op == 0xE1:
+                taken = taken and cpu.zf
+        if taken:
+            code2: int = x_jump(d, x_add(d.target, d.imm))
+            if code2 != TU_OK:
+                return code2
+        if op != 0xE3:
+            cpu.regs[1] = x_sub(cpu.regs[1], 1)
+        return TU_OK
+    if op == 0xE8:
+        if d.p66 and d.width != 8:
+            return TU_FAULT_UNDEF
+        return x_call(cpu, m, d, x_add(d.target, d.imm))
+    # Privileged instructions in user mode: HLT, IN, OUT, CLI, STI.
+    if op >= 0xD8 and op <= 0xDF:
+        return tu_x87(cpu, m, d)
+    if op == 0x9B:
+        return tu_fwait(cpu, d)
+    if op == 0xD7:
+        a = x_add(cpu.regs[3], cpu.regs[0] & 255)
+        if d.p67:
+            a = a & 4294967295
+        if d.seg == 0x64:
+            a = x_add(a, cpu.fs_base)
+        elif d.seg == 0x65:
+            a = x_add(a, cpu.gs_base)
+        v = x_rd(m, a, 1, TU_PROT_R)
+        if m.faulted:
+            return x_fault(cpu, m)
+        x_set(cpu, d, 0, 1, v)
+        return TU_OK
+    if op == 0xF4 or op == 0xFA or op == 0xFB or (op >= 0xE4 and op <= 0xEF):
+        return TU_FAULT_GP
+    if op == 0xF5:
+        cpu.cf = not cpu.cf
+        return TU_OK
+    if op == 0xF8 or op == 0xF9:
+        cpu.cf = op == 0xF9
+        return TU_OK
+    if op == 0xFC or op == 0xFD:
+        cpu.df = op == 0xFD
+        return TU_OK
+    if op == 0xF6 or op == 0xF7:
+        return x_group3(cpu, m, d)
+    if op == 0xFE or op == 0xFF:
+        return x_group5(cpu, m, d)
+    return TU_FAULT_UNDEF
+
+
+def x_describe(m: TuMem, rip: int, count: int) -> str:
+    """Hex of the instruction bytes consumed by the decoder."""
+    digits: str = "0123456789abcdef"
+    text: str = ""
+    i: int = 0
+    while i < count:
+        b: int = m.fetch(x_add(rip, i))
+        if i > 0:
+            text = text + " "
+        text = text + digits[b >> 4] + digits[b & 15]
+        i += 1
+    return text
+
+
+def x_finish(cpu: TuCpu, m: TuMem, d: TuInsn, code: int) -> int:
+    if code == TU_OK or code == TU_SYSCALL:
+        cpu.rip = d.target
+        cpu.insns += 1
+    elif code == TU_FAULT_PAGE:
+        if m.faulted:
+            x_fault(cpu, m)
+    elif code == TU_FAULT_UNDEF:
+        cpu.fault_info = x_describe(m, cpu.rip, d.length)
+        if d.why != "":
+            cpu.fault_info = cpu.fault_info + " (" + d.why + ")"
+    return code
+
+
+x_insn: TuInsn = TuInsn()
+
+
+def tu_step(cpu: TuCpu, m: TuMem) -> int:
+    """One instruction, always decoded from guest memory."""
+    d: TuInsn = x_insn
+    m.faulted = False
+    code: int = x_decode(d, cpu, m)
+    if code == TU_OK:
+        code = x_exec(cpu, m, d)
+    return x_finish(cpu, m, d, code)
+
+
+# ---------------------------------------------------------------- decoded-instruction cache
+
+def x_empty_slots() -> list[TuInsn]:
+    out: list[TuInsn] = []
+    none: TuInsn = TuInsn()
+    i: int = 0
+    while i < 8192:
+        out.append(none)
+        i += 1
+    return out
+
+
+x_slots: list[TuInsn] = x_empty_slots()
+x_translators: list[TuJit] = []
+x_last_call: int = 0    # number of the last system call returned to the caller
+
+
+def x_sync(m: TuMem) -> None:
+    """Drop everything derived from code bytes if a mapping it came from has changed. Mappings
+    change only between runs. madvise (28) is the one call that rewrites a mapping in place."""
+    global x_last_call
+    if x_code_changed(m) or x_last_call == 28:
+        x_code_reset(m)
+        # cleared in place: reassigning a global list leaks the old one (compiler defect)
+        none: TuInsn = TuInsn()
+        i: int = 0
+        while i < 8192:
+            x_slots[i] = none
+            i += 1
+        for j in x_translators:
+            j.flush()
+    x_last_call = 0
+
+
+def x_step_cached(cpu: TuCpu, m: TuMem) -> int:
+    rip: int = cpu.rip
+    slot: int = rip & 8191
+    d: TuInsn = x_slots[slot]
+    m.faulted = False
+    code: int = TU_OK
+    if d.cached and d.start == rip:
+        if d.is_mem or d.moffs:
+            x_address(d, cpu)
+        d.target = d.next
+        d.why = ""
+    else:
+        d = TuInsn()
+        code = x_decode(d, cpu, m)
+        if code == TU_OK and d.length <= d.avail and x_code_stable(m, rip):
+            d.cached = True
+            x_slots[slot] = d
+    if code == TU_OK:
+        code = x_exec(cpu, m, d)
+    return x_finish(cpu, m, d, code)
+
+
+# ---------------------------------------------------------------- translated execution
+
+def x_enter(j: TuJit, cpu: TuCpu, entry: int, budget: int) -> None:
+    c: int = j.ctx
+    f: int = 2
+    if cpu.cf:
+        f = f | 1
+    if cpu.pf:
+        f = f | 4
+    if cpu.af:
+        f = f | 16
+    if cpu.zf:
+        f = f | 64
+    if cpu.sf:
+        f = f | 128
+    mem.write_u64(c + J_REGS, mem.address_of(cpu.regs))
+    mem.write_u64(c + J_XMM, mem.address_of(cpu.xmm))
+    mem.write_u64(c + J_FLAGS, (f << 8) | (1 if cpu.of else 0))
+    mem.write_u64(c + J_RIP, cpu.rip)
+    mem.write_u64(c + J_BUDGET, budget)
+    mem.write_u64(c + J_ENTRY, entry)
+    mem.write_u64(c + J_MXCSR, cpu.mxcsr & 65535)
+    mem.write_u64(c + J_FS, cpu.fs_base)
+    mem.write_u64(c + J_GS, cpu.gs_base)
+    x_jit_invoke(j.enter, c)
+    f = mem.read_u16(c + J_FLAGS)
+    cpu.of = (f & 1) != 0
+    cpu.cf = (f & 256) != 0
+    cpu.pf = (f & 1024) != 0
+    cpu.af = (f & 4096) != 0
+    cpu.zf = (f & 16384) != 0
+    cpu.sf = (f & 32768) != 0
+    cpu.rip = mem.read_i64(c + J_RIP)
+    cpu.mxcsr = mem.read_u32(c + J_MXCSR)
+
+
+def x_run_dbt(cpu: TuCpu, m: TuMem, max_insns: int) -> int:
+    if len(x_translators) == 0:
+        x_translators.append(TuJit())
+    j: TuJit = x_translators[0]
+    j.flush_tlb()
+    done: int = 0
+    resume: int = 0      # host address to continue a block after a TLB miss
+    owed: int = 0        # instructions of that block already charged but not yet executed
+    while done < max_insns:
+        entry: int = resume
+        resume = 0
+        if entry == 0:
+            rip: int = cpu.rip
+            entry = j.blocks.get(rip, -1)
+            if entry < 0:
+                entry = j.compile(cpu, m, rip)
+            if entry != 0:
+                j.link(rip, entry)
+        # Unmasked FP exceptions are reported by the interpreter only.
+        if (cpu.mxcsr & 8064) != 8064:
+            entry = 0
+        code: int = TU_OK
+        if entry == 0:
+            code = x_step_cached(cpu, m)
+            if code != TU_OK:
+                return code
+            done += 1
+            continue
+        left: int = max_insns - done
+        x_enter(j, cpu, entry, left - owed)
+        owed = 0
+        reason: int = mem.read_i64(j.ctx + J_REASON)
+        used: int = left - mem.read_i64(j.ctx + J_BUDGET)
+        if reason == J_MISS:
+            refund: int = mem.read_i64(j.ctx + J_REFUND)
+            used -= refund
+            if j.fill_tlb(m):
+                resume = mem.read_i64(j.ctx + J_RESUME)
+                owed = refund
+                reason = 0
+        cpu.insns += used
+        done += used
+        if (reason == J_MISS or reason == J_STEP) and done < max_insns:
+            code = x_step_cached(cpu, m)
+            if code != TU_OK:
+                return code
+            done += 1
+        elif reason == J_SPENT:
+            while done < max_insns:
+                code = x_step_cached(cpu, m)
+                if code != TU_OK:
+                    return code
+                done += 1
+    return TU_LIMIT
+
+
+def tu_run(cpu: TuCpu, m: TuMem, max_insns: int) -> int:
+    global x_last_call
+    x_sync(m)
+    code: int = TU_OK
+    if cpu.engine == TU_ENGINE_DBT:
+        code = x_run_dbt(cpu, m, max_insns)
+    else:
+        n: int = 0
+        code = TU_LIMIT
+        while n < max_insns:
+            got: int = x_step_cached(cpu, m)
+            if got != TU_OK:
+                code = got
+                break
+            n += 1
+    if code == TU_SYSCALL:
+        x_last_call = cpu.regs[0]
+    return code

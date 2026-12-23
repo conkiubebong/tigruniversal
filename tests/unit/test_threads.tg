@@ -1,0 +1,82 @@
+"""Thread system calls driven directly (no CPU engine); run_threads.ps1 runs real programs."""
+from tigruniversal.tu_types import TU_RAX, TU_RDI, TU_RSI, TU_RDX, TU_R10, TU_R8, TU_R9
+from tigruniversal.tu_linux import TuProc, tu_syscall, tu_reap, x_procs
+
+def check(name: str, ok: bool) -> None:
+    global failures
+    if not ok:
+        print("FAIL " + name)
+        failures += 1
+
+def sys6(p: TuProc, nr: int, a: int, b: int, c: int, d: int, e: int, f: int) -> int:
+    p.cpu.regs[TU_RAX] = nr
+    p.cpu.regs[TU_RDI] = a
+    p.cpu.regs[TU_RSI] = b
+    p.cpu.regs[TU_RDX] = c
+    p.cpu.regs[TU_R10] = d
+    p.cpu.regs[TU_R8] = e
+    p.cpu.regs[TU_R9] = f
+    tu_syscall(p)
+    return p.cpu.regs[TU_RAX]
+
+failures: int = 0
+p: TuProc = TuProc()
+w: int = 1048576
+p.m.map(w, 65536, 3)
+x_procs.append(p)
+
+# VM FS FILES SIGHAND THREAD SYSVSEM SETTLS PARENT_SETTID CHILD_CLEARTID
+flags: int = 4001536
+check("thread without sighand", sys6(p, 56, 65536, w + 8192, 0, 0, 0, 0) == -22)
+tid: int = sys6(p, 56, flags, w + 8192, w, w + 4, 12345, 0)
+check("clone", tid > 0 and len(x_procs) == 2)
+t: TuProc = x_procs[1]
+check("child registers", t.cpu.regs[TU_RAX] == 0 and t.cpu.fs_base == 12345 and t.cpu.regs[4] == w + 8192)
+check("parent tid", p.m.load(w, 4) == tid)
+check("ids", sys6(t, 186, 0, 0, 0, 0, 0, 0) == tid and sys6(t, 39, 0, 0, 0, 0, 0, 0) == p.pid)
+check("tgkill probe", sys6(p, 234, p.pid, tid, 0, 0, 0, 0) == 0 and sys6(p, 234, p.pid + 7, tid, 0, 0, 0, 0) == -3)
+check("tkill probe", sys6(p, 200, tid, 0, 0, 0, 0, 0) == 0)
+# brk is shared.
+p.brk_start = 4194304
+p.brk_end = 4194304
+t.brk_start = 4194304
+t.brk_end = 4194304
+sys6(t, 12, 4198400, 0, 0, 0, 0, 0)
+check("brk shared", p.brk_end == 4198400)
+
+# The signal mask is per thread.
+p.m.store(w + 64, 8, 2)
+sys6(t, 14, 0, w + 64, 0, 8, 0, 0)
+check("mask per thread", t.sig_mask == 2 and p.sig_mask == 0)
+
+# futex: a wait blocks with the instruction pointer back on the syscall; wake by bitset.
+p.m.store(w + 128, 4, 5)
+t.cpu.rip = w + 1000
+check("wait value", sys6(t, 202, w + 128, 128, 6, 0, 0, 0) == -11)
+sys6(t, 202, w + 128, 137, 5, 0, 0, 2)
+check("waits", t.blocked and t.cpu.rip == w + 998 and t.futex_addr == w + 128)
+check("other bitset", sys6(p, 202, w + 128, 138, 10, 0, 0, 1) == 0)
+check("wake", sys6(p, 202, w + 128, 129, 10, 0, 0, 0) == 1 and t.futex_woken)
+t.cpu.rip += 2
+check("woken returns 0", sys6(t, 202, w + 128, 137, 5, 0, 0, 2) == 0 and not t.blocked and t.futex_addr == 0)
+
+# CMP_REQUEUE moves a waiter to the second address.
+sys6(t, 202, w + 128, 128, 5, 0, 0, 0)
+check("requeue mismatch", sys6(p, 202, w + 128, 132, 0, 1, w + 132, 9) == -11)
+check("requeue", sys6(p, 202, w + 128, 132, 0, 1, w + 132, 5) == 1 and t.futex_addr == w + 132)
+check("wake requeued", sys6(p, 202, w + 132, 129, 1, 0, 0, 0) == 1)
+t.cpu.rip += 2
+sys6(t, 202, w + 128, 128, 5, 0, 0, 0)
+
+# exit ends the thread only, clears its tid word and wakes the joiner.
+sys6(p, 202, w + 4, 128, 0, 0, 0, 0)
+check("join waits", p.blocked)
+p.m.store(w + 4, 4, tid)
+sys6(t, 60, 3, 0, 0, 0, 0, 0)
+check("exit is per thread", t.exited and t.thread_only and not p.exited)
+tu_reap(t)
+check("thread gone", len(x_procs) == 1 and p.m.load(w + 4, 4) == 0 and p.futex_woken)
+x_procs.pop()
+p.fs.release()
+p.m.release()
+print("threads failures " + str(failures))

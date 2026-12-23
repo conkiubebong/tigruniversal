@@ -1,0 +1,132 @@
+"""Wrapping 64-bit helpers and faulting guest access shared by the integer and FP code."""
+import mem
+
+from tigruniversal.tu_types import TuCpu, TU_FAULT_PAGE, TU_FAULT_GP, TU_PROT_R, TU_PROT_W
+from tigruniversal.tu_gmem import TuMem
+
+
+def x_add(a: int, b: int) -> int:
+    return int(i64(a).wrapping_add(i64(b)))
+
+
+def x_sub(a: int, b: int) -> int:
+    return int(i64(a).wrapping_sub(i64(b)))
+
+
+def x_shl(a: int, n: int) -> int:
+    return int(i64(a).wrapping_shl(n))
+
+
+def x_shr(a: int, n: int) -> int:
+    """Logical right shift of a 64-bit pattern, 0 <= n <= 63."""
+    if n == 0:
+        return a
+    return (a >> n) & (9223372036854775807 >> (n - 1))
+
+
+def x_rd(m: TuMem, addr: int, w: int, need: int) -> int:
+    """Load `w` bytes; on failure sets m.faulted. `need` may include W for read-modify-write."""
+    top: int = addr >> 47
+    if top != 0 and top != -1:
+        m.faulted = True
+        m.fault_addr = addr
+        return 0
+    if top == 0 and ((addr + w - 1) >> 47) != 0:
+        m.faulted = True
+        m.fault_addr = 140737488355328
+        return 0
+    i: int = m.find(addr)
+    if i >= 0:
+        off: int = addr - m.regions[i].base
+        if (m.regions[i].prot & need) == need and off + w <= m.regions[i].size:
+            h: int = m.regions[i].host + off
+            if w == 8:
+                return mem.read_u64(h)
+            if w == 4:
+                return mem.read_u32(h)
+            if w == 1:
+                return mem.read_u8(h)
+            return mem.read_u16(h)
+    return m.load_as(addr, w, need)
+
+
+def x_wr(m: TuMem, addr: int, w: int, v: int) -> bool:
+    """Store `w` bytes; nothing is written when any byte would fault."""
+    top: int = addr >> 47
+    if top != 0 and top != -1:
+        m.faulted = True
+        m.fault_addr = addr
+        return False
+    if top == 0 and ((addr + w - 1) >> 47) != 0:
+        m.faulted = True
+        m.fault_addr = 140737488355328
+        return False
+    i: int = m.find(addr)
+    if i >= 0:
+        off: int = addr - m.regions[i].base
+        if (m.regions[i].prot & TU_PROT_W) != 0 and off + w <= m.regions[i].size:
+            h: int = m.regions[i].host + off
+            if w == 8:
+                mem.write_u64(h, v)
+            elif w == 4:
+                mem.write_u32(h, v)
+            elif w == 1:
+                mem.write_u8(h, v)
+            else:
+                mem.write_u16(h, v)
+            return True
+    return m.store(addr, w, v)
+
+
+def x_probe(m: TuMem, addr: int, n: int, need: int) -> bool:
+    """True when all of [addr, addr+n) has permission `need`; records the first fault otherwise."""
+    p: int = addr
+    last: int = x_add(addr, n - 1)
+    while True:
+        top: int = p >> 47
+        if top != 0 and top != -1:
+            m.faulted = True
+            m.fault_addr = p
+            return False
+        if m.host_of(p, need) == 0:
+            return False
+        if (p >> 12) == (last >> 12):
+            return True
+        p = x_add(p & -4096, 4096)
+
+
+def x_fault(cpu: TuCpu, m: TuMem) -> int:
+    top: int = m.fault_addr >> 47
+    m.faulted = False
+    if top != 0 and top != -1:
+        return TU_FAULT_GP
+    cpu.fault_addr = m.fault_addr
+    return TU_FAULT_PAGE
+
+
+def x_load_block(m: TuMem, addr: int, n: int, host: int) -> bool:
+    """Copy `n` guest bytes to host memory."""
+    if not x_probe(m, addr, n, TU_PROT_R):
+        return False
+    i: int = 0
+    while i + 8 <= n:
+        mem.write_u64(host + i, x_rd(m, x_add(addr, i), 8, TU_PROT_R))
+        i += 8
+    while i < n:
+        mem.write_u8(host + i, x_rd(m, x_add(addr, i), 1, TU_PROT_R))
+        i += 1
+    return True
+
+
+def x_store_block(m: TuMem, addr: int, n: int, host: int) -> bool:
+    """Copy `n` host bytes to the guest; nothing is written when any byte would fault."""
+    if not x_probe(m, addr, n, TU_PROT_W):
+        return False
+    i: int = 0
+    while i + 8 <= n:
+        x_wr(m, x_add(addr, i), 8, mem.read_u64(host + i))
+        i += 8
+    while i < n:
+        x_wr(m, x_add(addr, i), 1, mem.read_u8(host + i))
+        i += 1
+    return True

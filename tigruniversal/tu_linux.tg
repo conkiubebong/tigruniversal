@@ -1,0 +1,2505 @@
+"""Linux x86-64 guest process: ELF mapping, initial stack and the process-local syscall set.
+
+The guest reaches the standard streams and the directories mounted into `TuProc.fs` (none by
+default); sockets only through `tu_net`. A dynamic executable's interpreter is loaded from the
+mounts. Threads and processes (fork, vfork, execve, wait4) are scheduled cooperatively on the one
+host thread; a system call that has to wait is executed again later. A `TuProc` is one thread;
+the threads of a process share its memory, descriptors and signal dispositions, and the one with
+tid == pid (the leader) stands for the process. The host system is reached
+through `tu_host` only. Unsupported calls fail with -ENOSYS and a diagnostic.
+"""
+import mem
+
+from tigruniversal.tu_types import TuCpu, TU_PROT_R, TU_PROT_W, TU_PROT_X, TU_OK, TU_SYSCALL, TU_FAULT_PAGE, TU_FAULT_UNDEF, TU_FAULT_DIVIDE, TU_FAULT_GP, TU_RAX, TU_RCX, TU_RDX, TU_RBX, TU_RSP, TU_RBP, TU_RSI, TU_RDI, TU_R8, TU_R9, TU_R10, TU_R11, TU_R12, TU_R13, TU_R14, TU_R15
+from tigruniversal.tu_gmem import TuMem, TuRegion, TU_PAGE, TU_ADDR_MIN, TU_ADDR_MAX, TU_MEM_LIMIT, tu_copy_to_guest, tu_user_range, tu_accessible, tu_span, tu_put, tu_put_words, tu_get_words
+from tigruniversal.tu_vfs_errno import TU_EPERM, TU_ENOENT, TU_ESRCH, TU_EIO, TU_EBADF, TU_EAGAIN, TU_ENOMEM, TU_EFAULT, TU_EEXIST, TU_EINVAL, TU_ENOTTY, TU_EPIPE, TU_ENOSYS, TU_ETIMEDOUT
+from tigruniversal.tu_vfs_fd import TuFile, TU_F_STREAM, TU_F_PIPE_R, TU_F_PIPE_W, TU_F_SOCK, TU_O_NONBLOCK, TU_PIPE_SIZE, TU_DEADLOCK
+from tigruniversal.tu_vfs_sys import TuFs, TuImage, TU_AT_FDCWD
+from tigruniversal.tu_gmem_pages import tu_block_free
+from tigruniversal.tu_elf64 import TuElf, TuSegment, tu_elf_parse, TU_ET_DYN, TU_PHENT
+from tigruniversal.tu_interp import tu_run
+from tigruniversal.tu_fp_cpuid import TU_HWCAP
+from tigruniversal.tu_host import host_stream_write, host_terminal_size, host_random, host_realtime_ns, host_monotonic_ns, host_cpu_ns, host_sleep_ms, host_process_id
+from tigruniversal.tu_host_api import TU_STDERR
+from tigruniversal.tu_net import TuWait, tu_net_handles, tu_net_syscall, tu_net_events, tu_net_idle, tu_net_ioctl
+
+# Load bias of position independent executables, the stack and the top of the mmap area.
+TU_PIE_BASE: int = 93824992231424
+TU_STACK_TOP: int = 140737488351232
+TU_STACK_SIZE: int = 8388608
+TU_MMAP_TOP: int = 139637976727552
+TU_MAX_REGIONS: int = 65530
+TU_ARGS_LIMIT: int = 131072
+# Live processes of one run, the guest memory of all of them, and instructions per turn.
+TU_MAX_PROCS: int = 128
+TU_MEM_ALL: int = 1073741824
+TU_QUANTUM: int = 200000
+# Threads of all processes together, and instructions per turn when there is more than one.
+TU_MAX_THREADS: int = 1024
+TU_THREAD_QUANTUM: int = 50000
+TU_FUTEX_ALL: int = 4294967295
+
+# errno values only the process calls use.
+TU_EINTR: int = 4
+TU_E2BIG: int = 7
+TU_ENOEXEC: int = 8
+TU_ECHILD: int = 10
+
+# Signals. A disposition of 0 is SIG_DFL, 1 is SIG_IGN.
+TU_SIGILL: int = 4
+TU_SIGFPE: int = 8
+TU_SIGKILL: int = 9
+TU_SIGSEGV: int = 11
+TU_SIGPIPE: int = 13
+TU_SIGSTOP: int = 19
+TU_NSIG: int = 64
+# SIGKILL and SIGSTOP can be neither blocked nor caught.
+TU_UNBLOCKABLE: int = 262400
+TU_SA_RESTORER: int = 67108864
+TU_SA_NODEFER: int = 1073741824
+TU_SA_RESETHAND: int = 2147483648
+# pretcode 8, ucontext 304, siginfo 128.
+TU_FRAME_SIZE: int = 440
+# fpstate: the 512-byte FXSAVE area (cw/sw, MXCSR, XMM), then the x87 image of TuCpu.
+TU_FP_SIZE: int = 624
+
+
+class TuProc:
+    """One guest thread with its process state. `error` is non-empty when loading failed."""
+
+    cpu: TuCpu
+    m: TuMem
+    error: str
+    brk_start: int
+    brk_end: int
+    mmap_next: int
+    exited: bool
+    exit_code: int
+    syscalls: int
+    reported: list[int]
+    pid: int
+    fs: TuFs
+    sig_handler: list[int]
+    sig_flags: list[int]
+    sig_restorer: list[int]
+    sig_action_mask: list[int]
+    sig_mask: int
+    sig_pending: int
+    sig_codes: list[int]
+    ppid: int
+    pgid: int
+    # The exited process waiting to be collected, with its wait4 status word.
+    zombie: bool
+    status: int
+    term_signal: int
+    # A system call that has to wait: `rip` is back on the syscall instruction.
+    blocked: bool
+    blocked_nr: int
+    moved: bool
+    wants_stdin: bool
+    deadline: int
+    # Bytes a blocking pipe write has already delivered.
+    written: int
+    # vfork: the child this process waits for, and the parent waiting for this process (whose
+    # address space `m` still is).
+    vfork_child: int
+    vfork_parent: int
+    # In rt_sigsuspend, with the mask a handler returns to.
+    suspended: bool
+    saved_mask: int
+    # Guest path of the program image; "" for the one given on the command line.
+    exe_path: str
+    # Thread id; equal to `pid` for the leader.
+    tid: int
+    # `exited` ends the thread only (exit, not exit_group).
+    thread_only: bool
+    # A leader whose thread has exited while others run; a thread no longer scheduled.
+    done: bool
+    gone: bool
+    # CLONE_CHILD_CLEARTID and set_tid_address; set_robust_list.
+    clear_tid: int
+    robust: int
+    # A futex wait: address (0 = none), bitset, arrival order, and whether a wake reached it.
+    futex_addr: int
+    futex_bits: int
+    futex_seq: int
+    futex_woken: bool
+    yielded: bool
+    wait: TuWait
+
+    def __init__(self) -> None:
+        self.cpu = TuCpu()
+        self.m = TuMem()
+        self.error = ""
+        self.brk_start = 0
+        self.brk_end = 0
+        self.mmap_next = TU_MMAP_TOP
+        self.exited = False
+        self.exit_code = 0
+        self.syscalls = 0
+        self.reported = []
+        self.pid = host_process_id()
+        self.fs = TuFs()
+        self.sig_handler = []
+        self.sig_flags = []
+        self.sig_restorer = []
+        self.sig_action_mask = []
+        self.sig_codes = []
+        i: int = 0
+        while i <= TU_NSIG:
+            self.sig_handler.append(0)
+            self.sig_flags.append(0)
+            self.sig_restorer.append(0)
+            self.sig_action_mask.append(0)
+            self.sig_codes.append(0)
+            i += 1
+        self.sig_mask = 0
+        self.sig_pending = 0
+        self.ppid = 1
+        self.pgid = self.pid
+        self.zombie = False
+        self.status = 0
+        self.term_signal = 0
+        self.blocked = False
+        self.blocked_nr = 0
+        self.moved = False
+        self.wants_stdin = False
+        self.deadline = 0
+        self.written = 0
+        self.vfork_child = 0
+        self.vfork_parent = 0
+        self.suspended = False
+        self.saved_mask = 0
+        self.exe_path = ""
+        self.tid = self.pid
+        self.thread_only = False
+        self.done = False
+        self.gone = False
+        self.clear_tid = 0
+        self.robust = 0
+        self.futex_addr = 0
+        self.futex_bits = 0
+        self.futex_seq = 0
+        self.futex_woken = False
+        self.yielded = False
+        self.wait = TuWait()
+
+
+# The threads of the running guest, the first one being the command line program's leader.
+x_procs: list[TuProc] = []
+x_next_pid: int = 0
+x_futex_seq: int = 0
+# Set for one round when only a read of the host's input can make progress.
+x_stdin_now: bool = False
+x_insns: int = 0
+x_calls: int = 0
+# The image of the command line program, for /proc/self/exe.
+x_image: int = 0
+x_image_size: int = 0
+
+
+def tu_keep_image(data: int, size: int) -> None:
+    """The caller keeps the block alive for the run."""
+    global x_image, x_image_size
+    x_image = data
+    x_image_size = size
+
+
+def tu_find_thread(p: TuProc, tid: int) -> TuProc:
+    """The thread `tid` as seen by `p` (which may run outside tu_run_guest), else one with pid 0."""
+    if tid == p.tid:
+        return p
+    for q in x_procs:
+        if q.tid == tid:
+            return q
+    none: TuProc = TuProc()
+    none.pid = 0
+    none.tid = 0
+    return none
+
+
+def tu_find_proc(p: TuProc, pid: int) -> TuProc:
+    """The leader of the process `pid` (or of the thread `pid`), else one with pid 0."""
+    for q in x_procs:
+        if q.pid == pid and q.tid == pid:
+            return q
+    if pid == p.pid:
+        return p
+    t: TuProc = tu_find_thread(p, pid)
+    if t.pid != 0:
+        for q in x_procs:
+            if q.tid == t.pid:
+                return q
+    return t
+
+
+def tu_alone(p: TuProc) -> bool:
+    """No other thread of any process could run."""
+    for q in x_procs:
+        if not (q is p) and not q.zombie and not q.done:
+            return False
+    return True
+
+
+def tu_has_threads(p: TuProc) -> bool:
+    """Another live thread in the process of `p`."""
+    for q in x_procs:
+        if not (q is p) and q.pid == p.pid and not q.zombie and not q.done:
+            return True
+    return False
+
+# ---------------------------------------------------------------- host output ---
+
+def tu_stderr(text: str) -> None:
+    """Unbuffered, so runtime diagnostics stay ordered with guest output."""
+    raw: list[u8] = text.encode_utf8z()
+    n: int = len(raw) - 1
+    block: int = mem.alloc(n + 1)
+    i: int = 0
+    while i < n:
+        mem.write_u8(block + i, int(raw[i]))
+        i += 1
+    host_stream_write(TU_STDERR, block, n)
+    mem.free(block)
+
+
+def tu_diag(text: str) -> None:
+    tu_stderr("tu: " + text + "\n")
+
+
+def tu_hex(value: int) -> str:
+    digits: str = "0123456789abcdef"
+    out: str = ""
+    i: int = 15
+    while i >= 0:
+        d: int = (value >> (4 * i)) & 15
+        if d != 0 or out != "" or i == 0:
+            out = out + digits[d]
+        i -= 1
+    return "0x" + out
+
+
+# ------------------------------------------------------------------- loading ---
+
+def tu_page_down(addr: int) -> int:
+    return addr - addr % TU_PAGE
+
+
+def tu_page_up(addr: int) -> int:
+    return tu_page_down(addr + TU_PAGE - 1)
+
+
+def tu_map_image(p: TuProc, elf: TuElf, data: int, bias: int) -> int:
+    """Map and fill the segments; returns the end of the last one."""
+    # Page ranges; a page shared by two segments takes the later segment's permissions, as in Linux.
+    lows: list[int] = []
+    highs: list[int] = []
+    prots: list[int] = []
+    for s in elf.segments:
+        lo: int = tu_page_down(bias + s.vaddr)
+        hi: int = tu_page_up(bias + s.vaddr + s.memsz)
+        while len(highs) > 0 and highs[len(highs) - 1] > lo:
+            last: int = len(highs) - 1
+            if lows[last] < lo:
+                highs[last] = lo
+                break
+            lows.pop()
+            highs.pop()
+            prots.pop()
+        lows.append(lo)
+        highs.append(hi)
+        prots.append(s.prot)
+    i: int = 0
+    while i < len(lows):
+        if not p.m.map(lows[i], highs[i] - lows[i], prots[i]):
+            p.error = "cannot map segment at " + tu_hex(lows[i])
+            return 0
+        i += 1
+    for seg in elf.segments:
+        if seg.filesz == 0:
+            continue
+        head: int = seg.vaddr % TU_PAGE
+        if not tu_copy_to_guest(p.m, bias + seg.vaddr - head, data + seg.offset - head, seg.filesz + head):
+            p.error = "cannot copy segment at " + tu_hex(bias + seg.vaddr)
+            return 0
+    return highs[len(highs) - 1]
+
+
+def tu_put_string(p: TuProc, addr: int, text: str) -> int:
+    """Store a NUL terminated string below `addr`; returns its address."""
+    raw: list[u8] = text.encode_utf8z()
+    at: int = addr - len(raw)
+    i: int = 0
+    while i < len(raw):
+        p.m.store(at + i, 1, int(raw[i]))
+        i += 1
+    return at
+
+
+def tu_build_stack(p: TuProc, elf: TuElf, bias: int, base: int, argv: list[str], envp: list[str], execfn: str) -> None:
+    """System V initial stack: argc, argv, NULL, envp, NULL, auxv; strings above."""
+    total: int = 0
+    for a in argv:
+        total += len(a.encode_utf8z()) + 8
+    for e in envp:
+        total += len(e.encode_utf8z()) + 8
+    if total > TU_ARGS_LIMIT:
+        p.error = "arguments and environment are too large"
+        return
+    if not p.m.map(TU_STACK_TOP - TU_STACK_SIZE, TU_STACK_SIZE, elf.stack_prot):
+        p.error = "cannot map the stack (does the image overlap it?)"
+        return
+    at: int = TU_STACK_TOP - 8
+    at = tu_put_string(p, at, execfn)
+    execfn_at: int = at
+    env_at: list[int] = []
+    i: int = len(envp) - 1
+    while i >= 0:
+        at = tu_put_string(p, at, envp[i])
+        env_at.append(at)
+        i -= 1
+    arg_at: list[int] = []
+    i = len(argv) - 1
+    while i >= 0:
+        at = tu_put_string(p, at, argv[i])
+        arg_at.append(at)
+        i -= 1
+    at = tu_put_string(p, at, "x86_64")
+    platform_at: int = at
+    at = at - at % 16 - 16
+    random_at: int = at
+    seed: int = mem.alloc(16)
+    mem.fill(seed, 0, 16)
+    if host_random(seed, 16) < 0:
+        p.error = "the host has no random source"
+    p.m.store(random_at, 8, mem.read_i64(seed))
+    p.m.store(random_at + 8, 8, mem.read_i64(seed + 8))
+    mem.free(seed)
+
+    phdr: int = 0
+    for s in elf.segments:
+        if elf.phoff >= s.offset and elf.phoff + elf.phnum * TU_PHENT <= s.offset + s.filesz:
+            phdr = bias + s.vaddr + (elf.phoff - s.offset)
+            break
+
+    words: list[int] = [len(argv)]
+    i = len(arg_at) - 1
+    while i >= 0:
+        words.append(arg_at[i])
+        i -= 1
+    words.append(0)
+    i = len(env_at) - 1
+    while i >= 0:
+        words.append(env_at[i])
+        i -= 1
+    words.append(0)
+    # AT_PHDR, PHENT, PHNUM, PAGESZ, BASE, FLAGS, ENTRY, UID, EUID, GID, EGID, PLATFORM,
+    # HWCAP, CLKTCK, SECURE, RANDOM, EXECFN, NULL
+    aux: list[int] = [3, phdr, 4, TU_PHENT, 5, elf.phnum, 6, TU_PAGE, 7, base, 8, 0, 9, bias + elf.entry, 11, 1000, 12, 1000, 13, 1000, 14, 1000, 15, platform_at, 16, TU_HWCAP, 17, 100, 23, 0, 25, random_at, 31, execfn_at, 0, 0]
+    for v in aux:
+        words.append(v)
+    rsp: int = at - 8 * len(words)
+    rsp = rsp - rsp % 16
+    i = 0
+    while i < len(words):
+        p.m.store(rsp + 8 * i, 8, words[i])
+        i += 1
+    p.cpu.regs[TU_RSP] = rsp
+
+
+def tu_load_interp(p: TuProc, path: str) -> list[int]:
+    """Map the program interpreter from the guest tree; returns [load bias, entry point]."""
+    out: list[int] = [0, 0]
+    image: TuImage = p.fs.read_image(path)
+    if image.err != 0:
+        p.error = "cannot load the interpreter " + path + " from the mounts (errno " + str(-image.err) + ")"
+        return out
+    elf: TuElf = tu_elf_parse(image.data, image.size)
+    if elf.error != "":
+        p.error = "interpreter " + path + ": " + elf.error
+    elif elf.etype == TU_ET_DYN:
+        last: TuSegment = elf.segments[len(elf.segments) - 1]
+        out[0] = tu_find_free(p, tu_page_up(last.vaddr + last.memsz))
+        if out[0] == 0:
+            p.error = "no room for the interpreter " + path
+    if p.error == "":
+        tu_map_image(p, elf, image.data, out[0])
+        out[1] = out[0] + elf.entry
+    tu_block_free(image.data)
+    return out
+
+
+def tu_load_into(p: TuProc, data: int, size: int, argv: list[str], envp: list[str], execfn: str) -> None:
+    """Load the ELF image in the host block `data` into the empty address space of `p`, whose
+    mounts must be set up already. Sets `p.error` on failure."""
+    elf: TuElf = tu_elf_parse(data, size)
+    if elf.error != "":
+        p.error = elf.error
+        return
+    bias: int = 0
+    if elf.etype == TU_ET_DYN:
+        bias = TU_PIE_BASE
+    end: int = tu_map_image(p, elf, data, bias)
+    if p.error != "":
+        return
+    p.brk_start = end
+    p.brk_end = end
+    base: int = 0
+    entry: int = bias + elf.entry
+    if elf.interp != "":
+        loaded: list[int] = tu_load_interp(p, elf.interp)
+        if p.error != "":
+            return
+        base = loaded[0]
+        entry = loaded[1]
+    tu_build_stack(p, elf, bias, base, argv, envp, execfn)
+    if p.error != "":
+        return
+    p.cpu.rip = entry
+
+
+def tu_load(data: int, size: int, argv: list[str], envp: list[str]) -> TuProc:
+    """A fresh process without mounts running the ELF image in the host block `data`."""
+    p: TuProc = TuProc()
+    execfn: str = ""
+    if len(argv) > 0:
+        execfn = argv[0]
+    tu_load_into(p, data, size, argv, envp, execfn)
+    return p
+
+def tu_report(p: TuProc, key: int, text: str) -> None:
+    """Diagnose an unsupported request once per syscall number, for a bounded number of them."""
+    if len(p.reported) < 64 and key not in p.reported:
+        p.reported.append(key)
+        tu_diag(text)
+
+
+# -------------------------------------------------------------- descriptors ---
+
+
+def tu_sys_ioctl(p: TuProc, fd: int, request: int, addr: int) -> int:
+    if not p.fs.fds.open(fd):
+        return -TU_EBADF
+    f: TuFile = p.fs.fds.get(fd)
+    if f.kind != TU_F_STREAM:
+        return tu_net_ioctl(p.m, p.fs.fds, fd, request, addr)
+    size: list[int] = [0, 0]
+    # TIOCGWINSZ is what isatty() and stdio buffering ask.
+    if request == 21523:
+        if host_terminal_size(f.handle, size) < 0:
+            return -TU_ENOTTY
+        if not tu_accessible(p.m, addr, 8, TU_PROT_W):
+            return -TU_EFAULT
+        tu_put(p.m, addr, 8, size[0] | (size[1] << 16))
+        return 0
+    if host_terminal_size(f.handle, size) >= 0:
+        tu_report(p, 16, "unsupported ioctl " + tu_hex(request) + " on a terminal")
+    return -TU_ENOTTY
+
+
+def tu_sys_files(p: TuProc, nr: int, a0: int, a1: int, a2: int, a3: int, a4: int) -> int:
+    """The descriptor and path system calls; -ENOSYS for a number it does not know."""
+    # Descriptors, directory descriptors and flags are C ints.
+    fd: int = a0 & 4294967295
+    at: int = ((a0 & 4294967295) ^ 2147483648) - 2147483648
+    at2: int = ((a2 & 4294967295) ^ 2147483648) - 2147483648
+    low1: int = a1 & 4294967295
+    low2: int = a2 & 4294967295
+    cwd: int = TU_AT_FDCWD
+    if nr == 0:
+        return p.fs.read(p.m, fd, a1, a2)
+    if nr == 1:
+        return p.fs.write(p.m, fd, a1, a2)
+    if nr == 2:
+        return p.fs.open(p.m, cwd, a0, low1)
+    if nr == 3:
+        return p.fs.fds.close(fd)
+    if nr == 4:
+        return p.fs.fstatat(p.m, cwd, a0, a1, 0)
+    if nr == 5:
+        return p.fs.fstat(p.m, fd, a1)
+    if nr == 6:
+        return p.fs.fstatat(p.m, cwd, a0, a1, 256)
+    if nr == 8:
+        return p.fs.lseek(fd, a1, low2)
+    if nr == 17:
+        return p.fs.positioned(p.m, fd, a1, a2, a3, False)
+    if nr == 18:
+        return p.fs.positioned(p.m, fd, a1, a2, a3, True)
+    if nr == 19:
+        return p.fs.readv(p.m, fd, a1, a2)
+    if nr == 20:
+        return p.fs.writev(p.m, fd, a1, a2)
+    if nr == 21:
+        return p.fs.access(p.m, cwd, a0, low1)
+    if nr == 22:
+        return p.fs.pipe2(p.m, a0, 0)
+    if nr == 32:
+        return p.fs.dup(fd)
+    if nr == 33:
+        return p.fs.dup3(fd, low1, 0, False)
+    if nr == 72:
+        return p.fs.fcntl(p.m, fd, low1, a2)
+    if nr == 74 or nr == 75:
+        return p.fs.fsync(fd)
+    if nr == 76:
+        return p.fs.truncate(p.m, a0, a1)
+    if nr == 77:
+        return p.fs.ftruncate(fd, a1)
+    if nr == 79:
+        return p.fs.getcwd(p.m, a0, a1)
+    if nr == 80:
+        return p.fs.chdir(p.m, a0)
+    if nr == 81:
+        return p.fs.fchdir(fd)
+    if nr == 82:
+        return p.fs.rename(p.m, cwd, a0, cwd, a1, 0)
+    if nr == 83:
+        return p.fs.mkdir(p.m, cwd, a0)
+    if nr == 84:
+        return p.fs.unlink(p.m, cwd, a0, 512)
+    if nr == 85:
+        # creat: O_WRONLY | O_CREAT | O_TRUNC.
+        return p.fs.open(p.m, cwd, a0, 577)
+    if nr == 87:
+        return p.fs.unlink(p.m, cwd, a0, 0)
+    if nr == 89:
+        return p.fs.readlink(p.m, cwd, a0)
+    if nr == 95:
+        # umask: files always show mode 0644 or 0755.
+        return 18
+    if nr == 217:
+        return p.fs.getdents64(p.m, fd, a1, low2)
+    if nr == 257:
+        return p.fs.open(p.m, at, a1, low2)
+    if nr == 258:
+        return p.fs.mkdir(p.m, at, a1)
+    if nr == 262:
+        return p.fs.fstatat(p.m, at, a1, a2, a3 & 4294967295)
+    if nr == 263:
+        return p.fs.unlink(p.m, at, a1, low2)
+    if nr == 264:
+        return p.fs.rename(p.m, at, a1, at2, a3, 0)
+    if nr == 267:
+        return p.fs.readlink(p.m, at, a1)
+    if nr == 269:
+        return p.fs.access(p.m, at, a1, low2)
+    if nr == 292:
+        return p.fs.dup3(fd, low1, low2, True)
+    if nr == 293:
+        return p.fs.pipe2(p.m, a0, low1)
+    if nr == 316:
+        return p.fs.rename(p.m, at, a1, at2, a3, a4 & 4294967295)
+    if nr == 439:
+        return p.fs.access(p.m, at, a1, low2)
+    return -TU_ENOSYS
+
+
+# -------------------------------------------------------------------- memory ---
+
+def tu_sys_brk(p: TuProc, addr: int) -> int:
+    """Returns the new break, or the unchanged one on failure (Linux semantics)."""
+    if addr < p.brk_start or addr > TU_ADDR_MAX - TU_PAGE:
+        return p.brk_end
+    old_top: int = tu_page_up(p.brk_end)
+    new_top: int = tu_page_up(addr)
+    if new_top > old_top:
+        if len(p.m.regions) >= TU_MAX_REGIONS or not p.m.map(old_top, new_top - old_top, TU_PROT_R | TU_PROT_W):
+            return p.brk_end
+    elif new_top < old_top and not p.m.unmap(new_top, old_top - new_top):
+        return p.brk_end
+    p.brk_end = addr
+    return addr
+
+
+def tu_guest_prot(prot: int) -> int:
+    """PROT_READ/WRITE/EXEC have the TU_PROT_* values; on x86 W or X implies R."""
+    if (prot & (TU_PROT_W | TU_PROT_X)) != 0:
+        return prot | TU_PROT_R
+    return prot
+
+
+def tu_find_free(p: TuProc, size: int) -> int:
+    """A free range of `size` bytes below TU_MMAP_TOP, or 0."""
+    # Just below the previous placement is nearly always free.
+    at: int = p.mmap_next - size
+    if at < TU_ADDR_MIN or p.m.overlaps(at, size):
+        at = TU_MMAP_TOP - size
+        while at >= TU_ADDR_MIN:
+            k: int = p.m.position(at + size - 1)
+            if k >= len(p.m.keys):
+                break
+            r: TuRegion = p.m.regions[p.m.slots[k]]
+            if r.base + r.size <= at:
+                break
+            at = r.base - size
+    if at < TU_ADDR_MIN:
+        return 0
+    p.mmap_next = at
+    return at
+
+
+def tu_sys_mmap(p: TuProc, addr: int, length: int, prot: int, flags: int, fd: int, offset: int) -> int:
+    if length == 0:
+        return -TU_EINVAL
+    if length < 0 or length > TU_MEM_LIMIT:
+        return -TU_ENOMEM
+    kind: int = flags & 15
+    if (prot & ~7) != 0 or kind < 1 or kind > 3:
+        return -TU_EINVAL
+    anonymous: bool = (flags & 32) != 0
+    if not anonymous:
+        # MAP_SHARED and MAP_SHARED_VALIDATE.
+        shared: bool = kind != 2
+        bad: int = p.fs.mappable(fd, shared, prot, offset)
+        if bad < 0:
+            return bad
+        if shared and (prot & TU_PROT_W) != 0:
+            tu_report(p, 9, "unsupported: writable shared file mapping (no write back)")
+            return -TU_ENOSYS
+    size: int = tu_page_up(length)
+    if len(p.m.regions) >= TU_MAX_REGIONS:
+        return -TU_ENOMEM
+    # Anonymous reservations (PROT_NONE, MAP_NORESERVE) are backed here like any mapping. glibc
+    # makes one of 64 MiB for each thread's malloc arena and shares an arena when it is refused:
+    # keep the other half of the quota for stacks and data.
+    if anonymous and prot == 0 and (flags & 16384) != 0 and p.m.used + size > TU_MEM_LIMIT // 2 and tu_has_threads(p):
+        return -TU_ENOMEM
+    perms: int = tu_guest_prot(prot)
+    at: int = 0
+    # MAP_FIXED (16) and MAP_FIXED_NOREPLACE (0x100000).
+    if (flags & (16 | 1048576)) != 0:
+        if addr % TU_PAGE != 0:
+            return -TU_EINVAL
+        if not tu_user_range(addr, size) or addr < TU_ADDR_MIN:
+            return -TU_ENOMEM
+        if p.m.overlaps(addr, size):
+            if (flags & 1048576) != 0:
+                return -TU_EEXIST
+            p.m.unmap(addr, size)
+        at = addr
+    else:
+        if tu_user_range(addr, size + TU_PAGE):
+            hint: int = tu_page_down(addr)
+            if hint >= TU_ADDR_MIN and not p.m.overlaps(hint, size):
+                at = hint
+        if at == 0:
+            at = tu_find_free(p, size)
+    if at == 0 or not p.m.map(at, size, perms):
+        return -TU_ENOMEM
+    if not anonymous:
+        p.fs.fill(p.m, fd, at, size, offset)
+    return at
+
+
+def tu_sys_munmap(p: TuProc, addr: int, length: int) -> int:
+    if length <= 0 or length > TU_MEM_LIMIT or addr % TU_PAGE != 0 or not tu_user_range(addr, length):
+        return -TU_EINVAL
+    if len(p.m.regions) >= TU_MAX_REGIONS:
+        return -TU_ENOMEM
+    if not p.m.unmap(addr, tu_page_up(length)):
+        return -TU_ENOMEM
+    return 0
+
+
+def tu_sys_mremap(p: TuProc, addr: int, old_length: int, new_length: int, flags: int, target: int) -> int:
+    # MREMAP_MAYMOVE 1, MREMAP_FIXED 2; MREMAP_DONTUNMAP is not supported.
+    if addr % TU_PAGE != 0 or (flags & ~3) != 0 or flags == 2 or old_length <= 0 or new_length <= 0:
+        return -TU_EINVAL
+    if old_length > TU_MEM_LIMIT or not tu_user_range(addr, old_length) or addr < TU_ADDR_MIN:
+        return -TU_EFAULT
+    if new_length > TU_MEM_LIMIT or len(p.m.regions) >= TU_MAX_REGIONS:
+        return -TU_ENOMEM
+    old_size: int = tu_page_up(old_length)
+    size: int = tu_page_up(new_length)
+    prot: int = p.m.range_prot(addr, old_size)
+    if prot < 0:
+        return -TU_EFAULT
+    at: int = 0
+    if (flags & 2) != 0:
+        if target % TU_PAGE != 0 or not tu_user_range(target, size) or target < TU_ADDR_MIN:
+            return -TU_EINVAL
+        if target < addr + old_size and addr < target + size:
+            return -TU_EINVAL
+        p.m.unmap(target, size)
+        at = target
+    else:
+        if size == old_size:
+            return addr
+        if size < old_size:
+            p.m.unmap(addr + size, old_size - size)
+            return addr
+        grow: int = size - old_size
+        if tu_user_range(addr, size) and not p.m.overlaps(addr + old_size, grow):
+            if not p.m.map(addr + old_size, grow, prot):
+                return -TU_ENOMEM
+            return addr
+        if (flags & 1) == 0:
+            return -TU_ENOMEM
+        at = tu_find_free(p, size)
+    if at == 0 or not p.m.map(at, size, prot):
+        return -TU_ENOMEM
+    keep: int = min(old_size, size)
+    done: int = 0
+    while done < keep:
+        i: int = p.m.find(addr + done)
+        r: TuRegion = p.m.regions[i]
+        take: int = min(keep - done, r.base + r.size - (addr + done))
+        source: int = r.host + (addr + done - r.base)
+        tu_copy_to_guest(p.m, at + done, source, take)
+        done += take
+    p.m.unmap(addr, old_size)
+    return at
+
+
+def tu_sys_madvise(p: TuProc, addr: int, length: int, advice: int) -> int:
+    # NORMAL, RANDOM, SEQUENTIAL, WILLNEED, DONTNEED, FREE, HUGEPAGE, NOHUGEPAGE, DONTDUMP, DODUMP.
+    known: bool = (advice >= 0 and advice <= 4) or advice == 8 or (advice >= 14 and advice <= 17)
+    if addr % TU_PAGE != 0 or length < 0 or not known:
+        return -TU_EINVAL
+    if length == 0:
+        return 0
+    if length > TU_MEM_LIMIT or not tu_user_range(addr, length):
+        return -TU_ENOMEM
+    end: int = addr + tu_page_up(length)
+    at: int = addr
+    while at < end:
+        i: int = p.m.find(at)
+        if i < 0:
+            return -TU_ENOMEM
+        r: TuRegion = p.m.regions[i]
+        take: int = min(end - at, r.base + r.size - at)
+        # DONTNEED pages of an anonymous mapping read as zero afterwards. The other advice is a
+        # hint with no visible effect (FREE may keep the contents).
+        if advice == 4:
+            mem.fill(r.host + (at - r.base), 0, take)
+        at += take
+    return 0
+
+
+def tu_sys_mprotect(p: TuProc, addr: int, length: int, prot: int) -> int:
+    if addr % TU_PAGE != 0 or (prot & ~7) != 0:
+        return -TU_EINVAL
+    if length == 0:
+        return 0
+    if length < 0 or length > TU_MEM_LIMIT or not tu_user_range(addr, length):
+        return -TU_ENOMEM
+    if len(p.m.regions) >= TU_MAX_REGIONS or not p.m.protect(addr, tu_page_up(length), tu_guest_prot(prot)):
+        return -TU_ENOMEM
+    return 0
+
+
+def tu_sys_arch_prctl(p: TuProc, code: int, addr: int) -> int:
+    # ARCH_SET_GS 0x1001, SET_FS 0x1002, GET_FS 0x1003, GET_GS 0x1004.
+    if code == 4097 or code == 4098:
+        if addr < 0 or addr >= TU_ADDR_MAX:
+            return -TU_EPERM
+        if code == 4097:
+            p.cpu.gs_base = addr
+        else:
+            p.cpu.fs_base = addr
+        return 0
+    if code == 4099 or code == 4100:
+        value: int = p.cpu.fs_base
+        if code == 4100:
+            value = p.cpu.gs_base
+        if not tu_put(p.m, addr, 8, value):
+            return -TU_EFAULT
+        return 0
+    return -TU_EINVAL
+
+
+# ------------------------------------------------------------ time and system ---
+
+def tu_clock_ns(clock: int) -> int:
+    """Value of a Linux clock id in nanoseconds, or -1."""
+    # REALTIME, REALTIME_COARSE.
+    if clock == 0 or clock == 5:
+        return host_realtime_ns()
+    # PROCESS_CPUTIME_ID, THREAD_CPUTIME_ID (one thread).
+    if clock == 2 or clock == 3:
+        return host_cpu_ns()
+    # MONOTONIC, MONOTONIC_RAW, MONOTONIC_COARSE, BOOTTIME.
+    if clock == 1 or clock == 4 or clock == 6 or clock == 7:
+        return host_monotonic_ns()
+    return -1
+
+
+def tu_put_time(p: TuProc, addr: int, ns: int, unit: int) -> int:
+    words: list[int] = [ns // 1000000000, ns % 1000000000 // unit]
+    if not tu_put_words(p.m, addr, words):
+        return -TU_EFAULT
+    return 0
+
+
+def tu_timespec_ns(p: TuProc, addr: int) -> int:
+    """A guest timespec in nanoseconds, or a negative errno."""
+    words: list[int] = []
+    if not tu_get_words(p.m, addr, 2, words):
+        return -TU_EFAULT
+    if words[0] < 0 or words[1] < 0 or words[1] >= 1000000000:
+        return -TU_EINVAL
+    # Capped near 250 years: beyond any realtime deadline, and the sum with a clock value fits.
+    return min(words[0], 8000000000) * 1000000000 + words[1]
+
+
+def tu_sleep_until(clock: int, deadline: int) -> None:
+    while True:
+        left: int = deadline - tu_clock_ns(clock)
+        if left <= 0:
+            return
+        host_sleep_ms((left + 999999) // 1000000)
+
+
+def tu_sys_clock_nanosleep(p: TuProc, clock: int, flags: int, request: int) -> int:
+    if tu_clock_ns(clock) < 0 or clock == 3 or clock == 2:
+        return -TU_EINVAL
+    ns: int = tu_timespec_ns(p, request)
+    if ns < 0:
+        return ns
+    # TIMER_ABSTIME. Nothing interrupts a sleep, so the remaining time is never written.
+    if not tu_alone(p):
+        # Sleep by giving up turns, on the monotonic clock.
+        if p.deadline == 0:
+            if (flags & 1) != 0:
+                ns = max(0, ns - tu_clock_ns(clock))
+            p.deadline = host_monotonic_ns() + ns
+        if host_monotonic_ns() < p.deadline:
+            return TU_DEADLOCK
+        return 0
+    if (flags & 1) != 0:
+        tu_sleep_until(clock, ns)
+    else:
+        tu_sleep_until(1, host_monotonic_ns() + ns)
+    return 0
+
+
+def tu_sys_uname(p: TuProc, addr: int) -> int:
+    """struct utsname: six fields of 65 bytes."""
+    if not tu_accessible(p.m, addr, 390, TU_PROT_W):
+        return -TU_EFAULT
+    fields: list[str] = ["Linux", "tigruniversal", "6.1.0", "#1 SMP TigrUniversal", "x86_64", "(none)"]
+    i: int = 0
+    while i < 390:
+        p.m.store(addr + i, 1, 0)
+        i += 1
+    i = 0
+    while i < len(fields):
+        raw: list[u8] = fields[i].encode_utf8z()
+        k: int = 0
+        while k < len(raw):
+            p.m.store(addr + 65 * i + k, 1, int(raw[k]))
+            k += 1
+        i += 1
+    return 0
+
+
+def tu_sys_getrandom(p: TuProc, addr: int, count: int, flags: int) -> int:
+    if (flags & ~7) != 0:
+        return -TU_EINVAL
+    if count < 0 or not tu_user_range(addr, 0):
+        return -TU_EFAULT
+    count = min(count, 33554431)
+    done: int = 0
+    while done < count:
+        span: int = tu_span(p.m, addr + done, TU_PROT_W)
+        if span == 0:
+            break
+        take: int = min(span, count - done)
+        if host_random(p.m.host_of(addr + done, TU_PROT_W), take) < 0:
+            return -TU_EIO
+        done += take
+    if done == 0 and count > 0:
+        return -TU_EFAULT
+    return done
+
+
+def tu_futex_wake(p: TuProc, addr: int, count: int, bits: int) -> int:
+    """Wake up to `count` waiters on `addr` of this address space, oldest first."""
+    woken: int = 0
+    while woken < count:
+        best: int = -1
+        i: int = 0
+        while i < len(x_procs):
+            q: TuProc = x_procs[i]
+            if q.futex_addr == addr and not q.futex_woken and q.m is p.m and (q.futex_bits & bits) != 0:
+                if best < 0 or q.futex_seq < x_procs[best].futex_seq:
+                    best = i
+            i += 1
+        if best < 0:
+            break
+        x_procs[best].futex_woken = True
+        woken += 1
+    return woken
+
+
+def tu_futex_requeue(p: TuProc, addr: int, count: int, target: int) -> int:
+    moved: int = 0
+    for q in x_procs:
+        if moved >= count:
+            break
+        if q.futex_addr == addr and not q.futex_woken and q.m is p.m:
+            q.futex_addr = target
+            moved += 1
+    return moved
+
+
+def tu_sys_futex(p: TuProc, addr: int, op: int, value: int, timeout: int, addr2: int, value3: int) -> int:
+    global x_futex_seq
+    # A wait that is being tried again.
+    if p.futex_addr != 0:
+        if p.futex_woken:
+            return 0
+        if p.deadline > 0 and host_monotonic_ns() >= p.deadline:
+            return -TU_ETIMEDOUT
+        return TU_DEADLOCK
+    if addr % 4 != 0:
+        return -TU_EINVAL
+    if not tu_accessible(p.m, addr, 4, TU_PROT_R):
+        return -TU_EFAULT
+    # FUTEX_PRIVATE_FLAG 128 and FUTEX_CLOCK_REALTIME 256 modify the command.
+    command: int = op & ~384
+    bits: int = TU_FUTEX_ALL
+    if command == 9 or command == 10:
+        bits = value3 & TU_FUTEX_ALL
+        if bits == 0:
+            return -TU_EINVAL
+    # FUTEX_WAKE, FUTEX_WAKE_BITSET.
+    if command == 1 or command == 10:
+        return tu_futex_wake(p, addr, value, bits)
+    # FUTEX_REQUEUE, FUTEX_CMP_REQUEUE; `timeout` is the number to requeue.
+    if command == 3 or command == 4:
+        if addr2 % 4 != 0:
+            return -TU_EINVAL
+        if not tu_accessible(p.m, addr2, 4, TU_PROT_R):
+            return -TU_EFAULT
+        if command == 4 and p.m.load(addr, 4) != (value3 & TU_FUTEX_ALL):
+            return -TU_EAGAIN
+        count: int = tu_futex_wake(p, addr, value, bits)
+        moved: int = tu_futex_requeue(p, addr, timeout & TU_FUTEX_ALL, addr2)
+        if command == 4:
+            return count + moved
+        return count
+    # FUTEX_WAIT (relative timeout), FUTEX_WAIT_BITSET (absolute).
+    if command != 0 and command != 9:
+        tu_report(p, 202, "unsupported futex operation " + str(command))
+        return -TU_ENOSYS
+    if p.m.load(addr, 4) != (value & TU_FUTEX_ALL):
+        return -TU_EAGAIN
+    ns: int = 0
+    if timeout != 0:
+        ns = tu_timespec_ns(p, timeout)
+        if ns < 0:
+            return ns
+    clock: int = 1
+    if command == 9 and (op & 256) != 0:
+        clock = 0
+    if tu_alone(p):
+        if timeout == 0:
+            tu_diag("futex wait without a timeout and no other thread never returns; stopping")
+            p.exited = True
+            p.thread_only = False
+            p.exit_code = 124
+            return 0
+        if command == 0:
+            tu_sleep_until(1, host_monotonic_ns() + ns)
+        else:
+            tu_sleep_until(clock, ns)
+        return -TU_ETIMEDOUT
+    if timeout != 0:
+        if command == 9:
+            ns = max(0, ns - tu_clock_ns(clock))
+        if ns == 0:
+            return -TU_ETIMEDOUT
+        p.deadline = host_monotonic_ns() + ns
+    p.futex_addr = addr
+    p.futex_bits = bits
+    p.futex_woken = False
+    x_futex_seq += 1
+    p.futex_seq = x_futex_seq
+    return TU_DEADLOCK
+
+# ------------------------------------------------------------------- signals ---
+
+def tu_sigbit(sig: int) -> int:
+    # Bit 63 is the sign bit: `<<` would trap.
+    if sig == 64:
+        return -9223372036854775807 - 1
+    return 1 << (sig - 1)
+
+
+def tu_default_ignored(sig: int) -> bool:
+    # SIGCHLD, SIGCONT, SIGURG, SIGWINCH.
+    return sig == 17 or sig == 18 or sig == 23 or sig == 28
+
+
+def tu_kill(p: TuProc, sig: int) -> None:
+    """Default action of a fatal signal; the exit code is what a shell reports."""
+    # In a pipeline or job these deaths are routine for a child.
+    if p.ppid == 1 or (sig != TU_SIGPIPE and sig != 2 and sig != TU_SIGKILL and sig != 15):
+        tu_diag("killed by signal " + str(sig))
+    p.term_signal = sig
+    p.exited = True
+    p.thread_only = False
+    p.exit_code = 128 + sig
+
+
+def tu_rflags(cpu: TuCpu) -> int:
+    flags: int = 514
+    if cpu.cf:
+        flags = flags | 1
+    if cpu.pf:
+        flags = flags | 4
+    if cpu.af:
+        flags = flags | 16
+    if cpu.zf:
+        flags = flags | 64
+    if cpu.sf:
+        flags = flags | 128
+    if cpu.df:
+        flags = flags | 1024
+    if cpu.of:
+        flags = flags | 2048
+    return flags
+
+
+def tu_set_rflags(cpu: TuCpu, flags: int) -> None:
+    cpu.cf = (flags & 1) != 0
+    cpu.pf = (flags & 4) != 0
+    cpu.af = (flags & 16) != 0
+    cpu.zf = (flags & 64) != 0
+    cpu.sf = (flags & 128) != 0
+    cpu.df = (flags & 1024) != 0
+    cpu.of = (flags & 2048) != 0
+
+
+def tu_context_order() -> list[int]:
+    """Register indices in the order of the kernel's struct sigcontext."""
+    return [TU_R8, TU_R9, TU_R10, TU_R11, TU_R12, TU_R13, TU_R14, TU_R15, TU_RDI, TU_RSI, TU_RBP, TU_RBX, TU_RDX, TU_RAX, TU_RCX, TU_RSP]
+
+
+def tu_save_fp(p: TuProc, addr: int) -> bool:
+    control: int = p.cpu.fpu[0]
+    words: list[int] = [(control & 65535) | (((control >> 32) & 65535) << 16), 0, 0, p.cpu.mxcsr]
+    while len(words) < 20:
+        words.append(0)
+    for v in p.cpu.xmm:
+        words.append(v)
+    while len(words) < 64:
+        words.append(0)
+    for w in p.cpu.fpu:
+        words.append(w)
+    return tu_put_words(p.m, addr, words)
+
+
+def tu_restore_fp(p: TuProc, addr: int) -> bool:
+    words: list[int] = []
+    if not tu_get_words(p.m, addr, TU_FP_SIZE // 8, words):
+        return False
+    p.cpu.mxcsr = words[3] & 65535
+    i: int = 0
+    while i < len(p.cpu.xmm):
+        p.cpu.xmm[i] = words[20 + i]
+        i += 1
+    i = 0
+    while i < len(p.cpu.fpu):
+        p.cpu.fpu[i] = words[64 + i]
+        i += 1
+    return True
+
+
+def tu_enter_handler(p: TuProc, sig: int, code: int, fault_addr: int) -> bool:
+    """Build a Linux signal frame and continue in the handler; False if that is impossible."""
+    flags: int = p.sig_flags[sig]
+    rsp: int = p.cpu.regs[TU_RSP]
+    if (flags & TU_SA_RESTORER) == 0 or rsp < TU_ADDR_MIN or rsp > TU_ADDR_MAX:
+        return False
+    # Below the red zone: the FP state (64-byte aligned), then the frame, placed so that rsp + 8 is
+    # 16-byte aligned at handler entry.
+    below: int = rsp - 128 - TU_FP_SIZE
+    fp_at: int = below - below % 64
+    low: int = fp_at - TU_FRAME_SIZE
+    frame: int = low - low % 16 - 8
+    # pretcode, uc_flags, uc_link, ss_sp, ss_flags (SS_DISABLE), ss_size.
+    words: list[int] = [p.sig_restorer[sig], 0, 0, 0, 2, 0]
+    order: list[int] = tu_context_order()
+    for r in order:
+        words.append(p.cpu.regs[r])
+    words.append(p.cpu.rip)
+    words.append(tu_rflags(p.cpu))
+    # cs/ss selectors, err, trapno, oldmask, cr2, fpstate, reserved[8].
+    words.append(12103423998558259)
+    words.append(0)
+    words.append(0)
+    # After rt_sigsuspend the handler returns to the mask from before the call.
+    restore: int = p.sig_mask
+    if p.suspended:
+        restore = p.saved_mask
+    words.append(restore)
+    words.append(fault_addr)
+    words.append(fp_at)
+    i: int = 0
+    while i < 8:
+        words.append(0)
+        i += 1
+    words.append(restore)
+    # siginfo: si_signo, si_code, then si_addr (faults) or si_pid and si_uid.
+    words.append(sig)
+    words.append(code & 4294967295)
+    if code > 0:
+        words.append(fault_addr)
+    else:
+        words.append(p.pid | (1000 << 32))
+    while len(words) < TU_FRAME_SIZE // 8:
+        words.append(0)
+    if not tu_put_words(p.m, frame, words) or not tu_save_fp(p, fp_at):
+        return False
+    p.suspended = False
+    # As on Linux, the handler starts with a clean FP state.
+    fresh: TuCpu = TuCpu()
+    p.cpu.copy_fp(fresh)
+    p.cpu.regs[TU_RSP] = frame
+    p.cpu.regs[TU_RDI] = sig
+    p.cpu.regs[TU_RSI] = frame + 312
+    p.cpu.regs[TU_RDX] = frame + 8
+    p.cpu.regs[TU_RAX] = 0
+    p.cpu.rip = p.sig_handler[sig]
+    p.cpu.df = False
+    mask: int = p.sig_mask | p.sig_action_mask[sig]
+    if (flags & TU_SA_NODEFER) == 0:
+        mask = mask | tu_sigbit(sig)
+    p.sig_mask = mask & ~TU_UNBLOCKABLE
+    if (flags & TU_SA_RESETHAND) != 0:
+        p.sig_handler[sig] = 0
+    return True
+
+
+def tu_sys_rt_sigreturn(p: TuProc) -> None:
+    """Restore the context from the frame, which the handler may have edited."""
+    words: list[int] = []
+    # From uc_mcontext (ucontext + 40) through uc_sigmask (ucontext + 296).
+    rsp: int = p.cpu.regs[TU_RSP]
+    if not tu_user_range(rsp, TU_FRAME_SIZE) or not tu_get_words(p.m, rsp + 40, 33, words):
+        tu_kill(p, TU_SIGSEGV)
+        return
+    order: list[int] = tu_context_order()
+    i: int = 0
+    while i < len(order):
+        p.cpu.regs[order[i]] = words[i]
+        i += 1
+    p.cpu.rip = words[16]
+    tu_set_rflags(p.cpu, words[17])
+    p.sig_mask = words[32] & ~TU_UNBLOCKABLE
+    if words[23] != 0 and not tu_restore_fp(p, words[23]):
+        tu_kill(p, TU_SIGSEGV)
+
+
+def tu_deliver_pending(p: TuProc) -> None:
+    """Act on signals the process sent to itself and no longer blocks."""
+    sig: int = 1
+    while sig <= TU_NSIG and not p.exited:
+        bit: int = tu_sigbit(sig)
+        if (p.sig_pending & bit) == 0 or (p.sig_mask & bit) != 0:
+            sig += 1
+            continue
+        p.sig_pending = p.sig_pending & ~bit
+        handler: int = p.sig_handler[sig]
+        if handler == 0 and not tu_default_ignored(sig):
+            tu_kill(p, sig)
+        elif handler > 1 or handler < 0:
+            if not tu_enter_handler(p, sig, p.sig_codes[sig], 0):
+                tu_kill(p, TU_SIGSEGV)
+        sig += 1
+
+
+def tu_raise(p: TuProc, sig: int, code: int) -> int:
+    if sig < 0 or sig > TU_NSIG:
+        return -TU_EINVAL
+    if sig == 0:
+        return 0
+    if sig >= TU_SIGSTOP and sig <= 22 and p.sig_handler[sig] == 0:
+        tu_report(p, 62, "unsupported: stopping the process with signal " + str(sig))
+        return -TU_ENOSYS
+    p.sig_pending = p.sig_pending | tu_sigbit(sig)
+    p.sig_codes[sig] = code
+    return 0
+
+
+def tu_signal_target(lead: TuProc, sig: int) -> TuProc:
+    """The thread of a process that takes a signal sent to the process: the leader, else one
+    that does not block it."""
+    bit: int = 0
+    if sig > 0 and sig <= TU_NSIG:
+        bit = tu_sigbit(sig)
+    if not lead.done and (lead.sig_mask & bit) == 0:
+        return lead
+    for q in x_procs:
+        if q.pid == lead.pid and not q.done and not q.zombie and (q.sig_mask & bit) == 0:
+            return q
+    if lead.done:
+        for q in x_procs:
+            if q.pid == lead.pid and not q.done and not q.zombie:
+                return q
+    return lead
+
+
+def tu_sys_kill(p: TuProc, pid: int, sig: int) -> int:
+    # 0 and negative values address a process group; only the guest's own processes exist.
+    if pid == -1:
+        tu_report(p, 62, "unsupported syscall kill of every process")
+        return -TU_ENOSYS
+    if pid > 0:
+        target: TuProc = tu_find_proc(p, pid)
+        if target.pid == 0:
+            return -TU_ESRCH
+        if target.zombie:
+            return 0
+        return tu_raise(tu_signal_target(target, sig), sig, 0)
+    group: int = -pid
+    if pid == 0:
+        group = p.pgid
+    result: int = -TU_ESRCH
+    if p.pgid == group:
+        result = tu_raise(tu_signal_target(tu_find_proc(p, p.pid), sig), sig, 0)
+    for q in x_procs:
+        if q.pid != p.pid and q.tid == q.pid and not q.zombie and q.pgid == group:
+            result = tu_raise(tu_signal_target(q, sig), sig, 0)
+    return result
+
+
+def tu_sys_tgkill(p: TuProc, tgid: int, tid: int, sig: int) -> int:
+    """tgkill, and tkill with `tgid` 0."""
+    if tid <= 0 or tgid < 0:
+        return -TU_EINVAL
+    target: TuProc = tu_find_thread(p, tid)
+    if target.pid == 0 or (tgid != 0 and target.pid != tgid) or target.zombie or target.done:
+        return -TU_ESRCH
+    # SI_TKILL.
+    return tu_raise(target, sig, -6)
+
+def tu_sys_rt_sigaction(p: TuProc, sig: int, act: int, old: int, size: int) -> int:
+    if size != 8 or sig < 1 or sig > TU_NSIG:
+        return -TU_EINVAL
+    if act != 0 and (sig == TU_SIGKILL or sig == TU_SIGSTOP):
+        return -TU_EINVAL
+    # struct k_sigaction: handler, flags, restorer, mask.
+    words: list[int] = []
+    if act != 0 and not tu_get_words(p.m, act, 4, words):
+        return -TU_EFAULT
+    if old != 0:
+        previous: list[int] = [p.sig_handler[sig], p.sig_flags[sig], p.sig_restorer[sig], p.sig_action_mask[sig]]
+        if not tu_put_words(p.m, old, previous):
+            return -TU_EFAULT
+    if act != 0:
+        p.sig_handler[sig] = words[0]
+        p.sig_flags[sig] = words[1]
+        p.sig_restorer[sig] = words[2]
+        p.sig_action_mask[sig] = words[3] & ~TU_UNBLOCKABLE
+        # Setting a disposition that ignores a signal discards it if pending.
+        if words[0] == 1 or (words[0] == 0 and tu_default_ignored(sig)):
+            p.sig_pending = p.sig_pending & ~tu_sigbit(sig)
+            for q in x_procs:
+                if q.pid == p.pid:
+                    q.sig_pending = q.sig_pending & ~tu_sigbit(sig)
+    return 0
+
+
+def tu_sys_rt_sigprocmask(p: TuProc, how: int, set: int, old: int, size: int) -> int:
+    if size != 8:
+        return -TU_EINVAL
+    words: list[int] = []
+    if set != 0 and not tu_get_words(p.m, set, 1, words):
+        return -TU_EFAULT
+    if set != 0 and (how < 0 or how > 2):
+        return -TU_EINVAL
+    if old != 0:
+        previous: list[int] = [p.sig_mask]
+        if not tu_put_words(p.m, old, previous):
+            return -TU_EFAULT
+    if set != 0:
+        value: int = words[0]
+        if how == 0:
+            value = p.sig_mask | value
+        elif how == 1:
+            value = p.sig_mask & ~value
+        p.sig_mask = value & ~TU_UNBLOCKABLE
+    return 0
+
+
+def tu_fault_signal(p: TuProc, sig: int, code: int, addr: int) -> bool:
+    """Hand a CPU fault to the guest's handler; False means the fault stays fatal."""
+    handler: int = p.sig_handler[sig]
+    if handler == 0 or handler == 1 or (p.sig_mask & tu_sigbit(sig)) != 0:
+        return False
+    p.m.faulted = False
+    return tu_enter_handler(p, sig, code, addr)
+
+
+# --------------------------------------------------------- blocking read/write ---
+
+def tu_sys_read(p: TuProc, nr: int, fd: int, addr: int, count: int) -> int:
+    # Reading the host's input stops the whole runtime: do it when nothing else can run.
+    if not x_stdin_now and p.fs.fds.open(fd) and not tu_alone(p):
+        f: TuFile = p.fs.fds.get(fd)
+        if f.kind == TU_F_STREAM and f.handle == 0:
+            for q in x_procs:
+                if not (q is p) and not q.zombie and not q.done and not q.blocked and q.vfork_child == 0:
+                    p.wants_stdin = True
+                    return TU_DEADLOCK
+    if nr == 0:
+        return p.fs.read(p.m, fd, addr, count)
+    return p.fs.readv(p.m, fd, addr, count)
+
+
+def tu_sys_write(p: TuProc, nr: int, fd: int, addr: int, count: int) -> int:
+    """write and writev; a blocking write to a pipe returns only when everything is in it."""
+    blocking: bool = False
+    if p.fs.fds.open(fd):
+        f: TuFile = p.fs.fds.get(fd)
+        blocking = f.kind == TU_F_PIPE_W and (f.flags & TU_O_NONBLOCK) == 0
+    if not blocking:
+        if nr == 1:
+            return p.fs.write(p.m, fd, addr, count)
+        return p.fs.writev(p.m, fd, addr, count)
+    bases: list[int] = [addr]
+    lens: list[int] = [count]
+    if nr == 20:
+        bases = []
+        lens = []
+        bad: int = p.fs.iovec(p.m, addr, count, bases, lens)
+        if bad < 0:
+            return bad
+    # Skip what earlier turns delivered.
+    skip: int = p.written
+    i: int = 0
+    while i < len(bases):
+        length: int = lens[i]
+        if skip >= length:
+            skip -= length
+            i += 1
+            continue
+        n: int = p.fs.write(p.m, fd, bases[i] + skip, length - skip)
+        if n > 0:
+            p.written += n
+            p.moved = True
+        if n == length - skip:
+            skip = 0
+            i += 1
+            continue
+        if n == TU_DEADLOCK or n > 0:
+            return TU_DEADLOCK
+        # An error after part of the data reports the part.
+        done: int = p.written
+        p.written = 0
+        if done > 0:
+            return done
+        return n
+    total: int = p.written
+    p.written = 0
+    return total
+
+
+def tu_sys_poll(p: TuProc, addr: int, count: int, timeout_ms: int) -> int:
+    """POLLIN 1, POLLOUT 4, POLLERR 8, POLLHUP 0x10, POLLNVAL 0x20."""
+    if count > 1024:
+        return -TU_EINVAL
+    if not tu_accessible(p.m, addr, 8 * count, TU_PROT_R | TU_PROT_W):
+        return -TU_EFAULT
+    ready: int = 0
+    i: int = 0
+    while i < count:
+        fd: int = p.m.load(addr + 8 * i, 4)
+        events: int = p.m.load(addr + 8 * i + 4, 2)
+        found: int = 0
+        # A negative descriptor is skipped.
+        if fd < 2147483648:
+            if not p.fs.fds.open(fd):
+                found = 32
+            else:
+                f: TuFile = p.fs.fds.get(fd)
+                found = tu_net_events(f, events)
+        p.m.store(addr + 8 * i + 6, 2, found)
+        if found != 0:
+            ready += 1
+        i += 1
+    if ready > 0 or timeout_ms == 0:
+        return ready
+    wait: int = min(timeout_ms, 1000000000) * 1000000
+    # With sockets open the host may make a descriptor ready: wait in the scheduler.
+    if tu_alone(p) and not tu_net_idle(0):
+        if timeout_ms > 0:
+            tu_sleep_until(1, host_monotonic_ns() + wait)
+            return 0
+        return TU_DEADLOCK
+    if timeout_ms > 0:
+        if p.deadline == 0:
+            p.deadline = host_monotonic_ns() + wait
+        if host_monotonic_ns() >= p.deadline:
+            return 0
+    return TU_DEADLOCK
+
+
+def tu_sys_rt_sigsuspend(p: TuProc, addr: int, size: int) -> int:
+    words: list[int] = []
+    if size != 8:
+        return -TU_EINVAL
+    if not tu_get_words(p.m, addr, 1, words):
+        return -TU_EFAULT
+    if not p.suspended:
+        p.suspended = True
+        p.saved_mask = p.sig_mask
+    p.sig_mask = words[0] & ~TU_UNBLOCKABLE
+    if (p.sig_pending & ~p.sig_mask) != 0:
+        return -TU_EINTR
+    if tu_alone(p):
+        tu_diag("sigsuspend with no other process never returns; stopping")
+        p.exited = True
+        p.exit_code = 124
+        return 0
+    return TU_DEADLOCK
+
+
+# ------------------------------------------------------------------- processes ---
+
+def tu_copy_cpu(source: TuCpu) -> TuCpu:
+    out: TuCpu = TuCpu()
+    i: int = 0
+    while i < 16:
+        out.regs[i] = source.regs[i]
+        i += 1
+    out.rip = source.rip
+    tu_set_rflags(out, tu_rflags(source))
+    out.fs_base = source.fs_base
+    out.gs_base = source.gs_base
+    out.engine = source.engine
+    out.copy_fp(source)
+    return out
+
+
+def tu_sys_thread(p: TuProc, flags: int, stack: int, parent_tid: int, child_tid: int, tls: int) -> int:
+    """clone with CLONE_THREAD: a thread sharing everything with the caller."""
+    global x_next_pid
+    # CLONE_THREAD needs CLONE_SIGHAND, which needs CLONE_VM.
+    if (flags & (256 | 2048)) != (256 | 2048):
+        return -TU_EINVAL
+    # Required: CLONE_FS 512 and FILES 1024. Also accepted: SYSVSEM, SETTLS, PARENT_SETTID,
+    # CHILD_CLEARTID, DETACHED, CHILD_SETTID.
+    if (flags & (512 | 1024)) != (512 | 1024) or (flags & ~(255 | 256 | 512 | 1024 | 2048 | 65536 | 262144 | 524288 | 1048576 | 2097152 | 4194304 | 16777216)) != 0:
+        tu_report(p, 56, "unsupported: thread clone flags " + tu_hex(flags))
+        return -TU_ENOSYS
+    if len(x_procs) == 0 or len(x_procs) >= TU_MAX_THREADS:
+        return -TU_EAGAIN
+    if (flags & 524288) != 0 and (tls < 0 or tls >= TU_ADDR_MAX):
+        return -TU_EPERM
+    child: TuProc = TuProc()
+    x_next_pid = max(x_next_pid, p.tid + 1)
+    child.tid = x_next_pid
+    x_next_pid += 1
+    child.pid = p.pid
+    child.ppid = p.ppid
+    child.pgid = p.pgid
+    child.m = p.m
+    child.fs = p.fs
+    child.sig_handler = p.sig_handler
+    child.sig_flags = p.sig_flags
+    child.sig_restorer = p.sig_restorer
+    child.sig_action_mask = p.sig_action_mask
+    child.reported = p.reported
+    child.brk_start = p.brk_start
+    child.brk_end = p.brk_end
+    child.mmap_next = p.mmap_next
+    child.exe_path = p.exe_path
+    child.sig_mask = p.sig_mask
+    child.cpu = tu_copy_cpu(p.cpu)
+    child.cpu.regs[TU_RAX] = 0
+    if stack != 0:
+        child.cpu.regs[TU_RSP] = stack
+    if (flags & 524288) != 0:
+        child.cpu.fs_base = tls
+    if (flags & 1048576) != 0:
+        tu_put(p.m, parent_tid, 4, child.tid)
+    if (flags & 16777216) != 0:
+        tu_put(p.m, child_tid, 4, child.tid)
+    if (flags & 2097152) != 0:
+        child.clear_tid = child_tid
+    x_procs.append(child)
+    return child.tid
+
+
+def tu_sys_clone(p: TuProc, nr: int, flags: int, stack: int, parent_tid: int, child_tid: int, tls: int) -> int:
+    """fork (57), vfork (58) and clone (56)."""
+    global x_next_pid
+    if nr == 57:
+        # SIGCHLD
+        flags = 17
+        stack = 0
+    elif nr == 58:
+        # CLONE_VM | CLONE_VFORK | SIGCHLD
+        flags = 16657
+        stack = 0
+    elif (flags & 65536) != 0:
+        return tu_sys_thread(p, flags, stack, parent_tid, child_tid, tls)
+    shared: bool = (flags & 256) != 0
+    vfork: bool = (flags & 16384) != 0
+    # Accepted: VM with VFORK, SYSVSEM, SETTLS, PARENT_SETTID, CHILD_CLEARTID, CHILD_SETTID and
+    # an exit signal of SIGCHLD or none. Other shared state without CLONE_THREAD is not.
+    if (flags & ~(255 | 256 | 16384 | 262144 | 524288 | 1048576 | 2097152 | 16777216)) != 0 or (shared and not vfork) or ((flags & 255) != 17 and (flags & 255) != 0):
+        tu_report(p, 56, "unsupported: clone flags " + tu_hex(flags))
+        return -TU_ENOSYS
+    live: int = 0
+    used: int = p.m.used
+    for q in x_procs:
+        if not q.zombie and q.tid == q.pid:
+            live += 1
+            if q.pid != p.pid and q.vfork_parent == 0:
+                used += q.m.used
+    if live == 0 or live >= TU_MAX_PROCS or len(x_procs) >= TU_MAX_THREADS:
+        return -TU_EAGAIN
+    if not shared and used + p.m.used > TU_MEM_ALL:
+        return -TU_ENOMEM
+    # Only the calling thread is in the child.
+    child: TuProc = TuProc()
+    child.pid = x_next_pid
+    child.tid = child.pid
+    x_next_pid += 1
+    child.ppid = p.pid
+    child.pgid = p.pgid
+    if shared:
+        child.m = p.m
+    elif not p.m.duplicate_into(child.m):
+        x_next_pid -= 1
+        return -TU_ENOMEM
+    child.cpu = tu_copy_cpu(p.cpu)
+    child.cpu.regs[TU_RAX] = 0
+    if stack != 0:
+        child.cpu.regs[TU_RSP] = stack
+    if (flags & 524288) != 0:
+        child.cpu.fs_base = tls
+    child.fs = p.fs.duplicate()
+    child.brk_start = p.brk_start
+    child.brk_end = p.brk_end
+    child.mmap_next = p.mmap_next
+    child.exe_path = p.exe_path
+    child.sig_mask = p.sig_mask
+    i: int = 0
+    while i <= TU_NSIG:
+        child.sig_handler[i] = p.sig_handler[i]
+        child.sig_flags[i] = p.sig_flags[i]
+        child.sig_restorer[i] = p.sig_restorer[i]
+        child.sig_action_mask[i] = p.sig_action_mask[i]
+        i += 1
+    if (flags & 1048576) != 0:
+        tu_put(p.m, parent_tid, 4, child.pid)
+    if (flags & 16777216) != 0:
+        tu_put(child.m, child_tid, 4, child.pid)
+    if (flags & 2097152) != 0:
+        child.clear_tid = child_tid
+    if vfork:
+        p.vfork_child = child.pid
+        child.vfork_parent = p.tid
+    x_procs.append(child)
+    return child.pid
+
+def tu_get_string(p: TuProc, addr: int, budget: int, out: list[str]) -> int:
+    """Append the NUL terminated UTF-8 string at `addr`; returns its size with the NUL, or a
+    negative errno."""
+    raw: list[u8] = []
+    at: int = addr
+    while True:
+        if not tu_user_range(at, 1) or tu_span(p.m, at, TU_PROT_R) == 0:
+            return -TU_EFAULT
+        b: int = p.m.load(at, 1)
+        if b == 0:
+            break
+        raw.append(u8(b))
+        at += 1
+        if len(raw) >= budget:
+            return -TU_E2BIG
+    text: str = raw.decode_utf8()
+    if len(text.encode_utf8z()) != len(raw) + 1:
+        return -TU_EINVAL
+    out.append(text)
+    return len(raw) + 1
+
+
+def tu_get_strings(p: TuProc, addr: int, out: list[str]) -> int:
+    """A NULL terminated array of string pointers; 0 or a negative errno."""
+    if addr == 0:
+        return 0
+    total: int = 0
+    at: int = addr
+    while True:
+        words: list[int] = []
+        if not tu_user_range(at, 8) or not tu_get_words(p.m, at, 1, words):
+            return -TU_EFAULT
+        if words[0] == 0:
+            return 0
+        n: int = tu_get_string(p, words[0], TU_ARGS_LIMIT - total, out)
+        if n < 0:
+            return n
+        total += n + 8
+        if total >= TU_ARGS_LIMIT:
+            return -TU_E2BIG
+        at += 8
+
+
+def tu_drop_threads(lead: TuProc) -> None:
+    """Remove every thread of the process but the leader."""
+    i: int = len(x_procs) - 1
+    while i >= 0:
+        q: TuProc = x_procs[i]
+        if q.pid == lead.pid and not (q is lead):
+            q.gone = True
+            q.exited = True
+            q.blocked = False
+            q.futex_addr = 0
+            x_procs.pop(i)
+        i -= 1
+
+
+def tu_drop_mem(p: TuProc) -> None:
+    """Release the address space unless a vfork child or parent still runs in it."""
+    for q in x_procs:
+        if not (q is p) and not q.zombie and q.m is p.m:
+            return
+    p.m.release()
+
+
+def tu_sys_execve(p: TuProc, path_at: int, argv_at: int, envp_at: int) -> int:
+    """Replace the image of `p`; 0 (nothing to write back) or a negative errno, `p` unchanged."""
+    name: list[str] = []
+    bad: int = tu_get_string(p, path_at, 4096, name)
+    if bad < 0:
+        return bad
+    argv: list[str] = []
+    envp: list[str] = []
+    bad = tu_get_strings(p, argv_at, argv)
+    if bad < 0:
+        return bad
+    bad = tu_get_strings(p, envp_at, envp)
+    if bad < 0:
+        return bad
+    execfn: str = name[0]
+    path: str = execfn
+    if path == "/proc/self/exe" and p.exe_path != "":
+        path = p.exe_path
+    fresh: TuProc = TuProc()
+    fresh.fs = p.fs
+    fresh.cpu.engine = p.cpu.engine
+    depth: int = 0
+    while True:
+        own: bool = path == "/proc/self/exe"
+        image: TuImage = TuImage()
+        if own:
+            if x_image == 0:
+                return -TU_ENOENT
+            image.data = x_image
+            image.size = x_image_size
+        else:
+            image = p.fs.read_image(path)
+            if image.err != 0:
+                return image.err
+        # "#!interpreter [argument]"
+        line: list[u8] = []
+        script: bool = image.size > 2 and mem.read_u16(image.data) == 8483
+        if script:
+            i: int = 2
+            while i < image.size and i < 256:
+                b: int = mem.read_u8(image.data + i)
+                if b == 10:
+                    break
+                line.append(u8(b))
+                i += 1
+        else:
+            tu_load_into(fresh, image.data, image.size, argv, envp, execfn)
+        if not own:
+            tu_block_free(image.data)
+        if not script:
+            break
+        text: str = line.decode_utf8().strip()
+        if text == "" or depth >= 4:
+            return -TU_ENOEXEC
+        depth += 1
+        cut: int = text.find(" ")
+        next: list[str] = []
+        if cut < 0:
+            next.append(text)
+        else:
+            next.append(text[0:cut])
+            next.append(text[cut + 1:len(text)].strip())
+        next.append(path)
+        k: int = 1
+        while k < len(argv):
+            next.append(argv[k])
+            k += 1
+        path = next[0]
+        argv = next
+    if fresh.error != "":
+        fresh.m.release()
+        tu_diag("execve " + path + ": " + fresh.error)
+        return -TU_ENOEXEC
+    # The other threads end. The leader object lives on as the process: a thread that is not the
+    # leader hands its state over to it and is dropped.
+    lead: TuProc = tu_find_proc(p, p.pid)
+    tu_drop_threads(lead)
+    fresh.cpu.insns = p.cpu.insns
+    if not (lead is p):
+        lead.sig_mask = p.sig_mask
+        lead.sig_pending = lead.sig_pending | p.sig_pending
+        lead.vfork_parent = p.vfork_parent
+        lead.syscalls += p.syscalls
+        lead.blocked = False
+        lead.done = False
+        lead.exited = False
+        p = lead
+    p.clear_tid = 0
+    p.robust = 0
+    p.futex_addr = 0
+    p.deadline = 0
+    p.suspended = False
+    if p.vfork_parent != 0:
+        tu_find_thread(p, p.vfork_parent).vfork_child = 0
+        p.vfork_parent = 0
+    else:
+        tu_drop_mem(p)
+    p.m = fresh.m
+    p.cpu = fresh.cpu
+    p.brk_start = fresh.brk_start
+    p.brk_end = fresh.brk_end
+    p.mmap_next = fresh.mmap_next
+    if path == "/proc/self/exe":
+        p.exe_path = ""
+    elif path.startswith("/"):
+        p.exe_path = path
+    else:
+        p.exe_path = "/" + "/".join(p.fs.vfs.cwd) + "/" + path
+    fd: int = 0
+    while fd < len(p.fs.fds.files):
+        if p.fs.fds.cloexec[fd]:
+            p.fs.fds.close(fd)
+        fd += 1
+    # Caught signals go back to their default; ignored ones stay ignored.
+    sig: int = 0
+    while sig <= TU_NSIG:
+        if p.sig_handler[sig] != 1:
+            p.sig_handler[sig] = 0
+        p.sig_flags[sig] = 0
+        sig += 1
+    return 0
+
+
+def tu_forget(dead: TuProc) -> None:
+    i: int = 0
+    while i < len(x_procs):
+        if x_procs[i] is dead:
+            x_procs.pop(i)
+            return
+        i += 1
+
+
+def tu_sys_wait4(p: TuProc, pid: int, status: int, options: int, usage: int) -> int:
+    # WNOHANG 1; WUNTRACED and WCONTINUED never have anything to report.
+    if (options & ~11) != 0:
+        return -TU_EINVAL
+    if status != 0 and not tu_accessible(p.m, status, 4, TU_PROT_W):
+        return -TU_EFAULT
+    if usage != 0 and not tu_accessible(p.m, usage, 144, TU_PROT_W):
+        return -TU_EFAULT
+    any_child: bool = False
+    for q in x_procs:
+        if q.tid != q.pid or q.ppid != p.pid or (pid > 0 and q.pid != pid) or (pid == 0 and q.pgid != p.pgid) or (pid < -1 and q.pgid != -pid):
+            continue
+        any_child = True
+        if not q.zombie:
+            continue
+        if status != 0:
+            tu_put(p.m, status, 4, q.status)
+        if usage != 0:
+            i: int = 0
+            while i < 144:
+                p.m.store(usage + i, 8, 0)
+                i += 8
+        tu_forget(q)
+        return q.pid
+    if not any_child:
+        return -TU_ECHILD
+    if (options & 1) != 0:
+        return 0
+    return TU_DEADLOCK
+
+
+def tu_sys_waitid(p: TuProc, idtype: int, id: int, info: int, options: int, usage: int) -> int:
+    # P_ALL 0, P_PID 1, P_PGID 2; WNOHANG 1, WSTOPPED 2, WEXITED 4, WCONTINUED 8, WNOWAIT.
+    if idtype > 2 or (options & ~(15 | 16777216)) != 0 or (options & 14) == 0:
+        return -TU_EINVAL
+    if info != 0 and not tu_accessible(p.m, info, 128, TU_PROT_W):
+        return -TU_EFAULT
+    any_child: bool = False
+    for q in x_procs:
+        if q.tid != q.pid or q.ppid != p.pid or (idtype == 1 and q.pid != id) or (idtype == 2 and id != 0 and q.pgid != id) or (idtype == 2 and id == 0 and q.pgid != p.pgid):
+            continue
+        any_child = True
+        if not q.zombie or (options & 4) == 0:
+            continue
+        if info != 0:
+            # si_signo SIGCHLD, si_errno; si_code CLD_EXITED 1 or CLD_KILLED 2; si_pid, si_uid, si_status.
+            code: int = 1
+            value: int = (q.status >> 8) & 255
+            if (q.status & 127) != 0:
+                code = 2
+                value = q.status & 127
+            words: list[int] = [17, code, q.pid | (1000 << 32), value]
+            while len(words) < 16:
+                words.append(0)
+            tu_put_words(p.m, info, words)
+        if (options & 16777216) == 0:
+            tu_forget(q)
+        return 0
+    if not any_child:
+        return -TU_ECHILD
+    if (options & 1) != 0:
+        if info != 0:
+            tu_put(p.m, info, 8, 0)
+            tu_put(p.m, info + 16, 8, 0)
+        return 0
+    return TU_DEADLOCK
+
+
+def tu_finish(p: TuProc) -> None:
+    """An exited process: release it, wake its parent, leave a zombie if someone will wait."""
+    p.zombie = True
+    p.blocked = False
+    p.status = p.term_signal
+    if p.term_signal == 0:
+        p.status = (p.exit_code & 255) << 8
+    root: bool = p is x_procs[0]
+    p.fs.release()
+    if p.vfork_parent != 0:
+        tu_find_thread(p, p.vfork_parent).vfork_child = 0
+    elif not root:
+        tu_drop_mem(p)
+    # Orphans go to init, which collects them at once.
+    i: int = len(x_procs) - 1
+    while i > 0:
+        q: TuProc = x_procs[i]
+        if q.ppid == p.pid:
+            q.ppid = 1
+            if q.zombie:
+                x_procs.pop(i)
+        i -= 1
+    if root:
+        return
+    parent: TuProc = tu_find_proc(p, p.ppid)
+    if p.ppid == 1 or parent.pid == 0 or parent.zombie:
+        tu_forget(p)
+        return
+    # SIGCHLD ignored: the child is not kept.
+    if parent.sig_handler[17] == 1:
+        tu_forget(p)
+    # CLD_EXITED
+    tu_raise(tu_signal_target(parent, 17), 17, 1)
+
+
+def tu_robust_entry(p: TuProc, entry: int, offset: int) -> None:
+    """A futex the dead thread held: mark it FUTEX_OWNER_DIED and wake one waiter."""
+    at: int = entry + offset
+    if at % 4 != 0 or not tu_user_range(at, 4) or not tu_accessible(p.m, at, 4, TU_PROT_R | TU_PROT_W):
+        return
+    word: int = p.m.load(at, 4)
+    if (word & 1073741823) != p.tid:
+        return
+    p.m.store(at, 4, (word & 2147483648) | 1073741824)
+    if (word & 2147483648) != 0:
+        tu_futex_wake(p, at, 1, TU_FUTEX_ALL)
+
+
+def tu_thread_exit(p: TuProc) -> None:
+    """What the kernel does for the threads left when one exits: the robust list, then
+    CLONE_CHILD_CLEARTID."""
+    head: list[int] = []
+    if p.robust != 0 and tu_user_range(p.robust, 24) and tu_get_words(p.m, p.robust, 3, head):
+        # The low bit of a pointer marks a priority-inheritance futex.
+        entry: int = head[0] & ~1
+        offset: int = head[1]
+        pending: int = head[2] & ~1
+        if offset > -65536 and offset < 65536:
+            count: int = 0
+            while entry != p.robust and entry != 0 and count < 2048:
+                next: list[int] = []
+                if not tu_user_range(entry, 8) or not tu_get_words(p.m, entry, 1, next):
+                    break
+                if entry != pending:
+                    tu_robust_entry(p, entry, offset)
+                entry = next[0] & ~1
+                count += 1
+            if pending != 0 and tu_user_range(pending, 8):
+                tu_robust_entry(p, pending, offset)
+    if p.clear_tid != 0 and p.clear_tid % 4 == 0 and tu_put(p.m, p.clear_tid, 4, 0):
+        tu_futex_wake(p, p.clear_tid, 1, TU_FUTEX_ALL)
+
+
+def tu_reap(p: TuProc) -> None:
+    """A thread that has `exited`: end it alone, or its whole process."""
+    if p.gone:
+        return
+    if p.thread_only and tu_has_threads(p):
+        tu_thread_exit(p)
+        p.exited = False
+        p.thread_only = False
+        p.blocked = False
+        p.futex_addr = 0
+        if p.tid == p.pid:
+            # The leader stands for the process until the last thread ends; its code stays.
+            p.done = True
+        else:
+            p.gone = True
+            tu_forget(p)
+        return
+    lead: TuProc = tu_find_proc(p, p.pid)
+    if not p.thread_only:
+        lead.exit_code = p.exit_code
+        lead.term_signal = p.term_signal
+    tu_drop_threads(lead)
+    lead.exited = True
+    tu_finish(lead)
+
+
+def tu_sys_limits(p: TuProc, nr: int, a0: int, a1: int, a2: int, a3: int) -> int:
+    """Resource limits, usage and the small queries about the machine."""
+    if nr == 97 or nr == 302:
+        # getrlimit(resource, out); prlimit64(pid, resource, new, old).
+        resource: int = a0
+        out: int = a1
+        if nr == 302:
+            resource = a1 & 4294967295
+            out = a3
+            if a0 != 0 and a0 != p.pid:
+                return -TU_ESRCH
+        if resource > 15:
+            return -TU_EINVAL
+        # RLIM_INFINITY is all ones; STACK and NOFILE have values.
+        values: list[int] = [-1, -1]
+        if resource == 3:
+            values[0] = TU_STACK_SIZE
+        elif resource == 7:
+            values[0] = 1024
+            values[1] = 1024
+        if out != 0 and not tu_put_words(p.m, out, values):
+            return -TU_EFAULT
+        return 0
+    if nr == 160:
+        return 0
+    if nr == 98 or nr == 99:
+        address: int = a1
+        size: int = 144
+        if nr == 99:
+            address = p.cpu.regs[TU_RDI]
+            size = 112
+        words: list[int] = []
+        while len(words) < size // 8:
+            words.append(0)
+        if nr == 99:
+            # uptime, total and free RAM, one process, mem_unit 1.
+            words[0] = host_monotonic_ns() // 1000000000
+            words[4] = TU_MEM_ALL
+            words[5] = TU_MEM_ALL // 2
+            words[10] = 1
+            words[13] = 1
+        if not tu_put_words(p.m, address, words):
+            return -TU_EFAULT
+        return 0
+    if nr == 204:
+        # sched_getaffinity: one processor.
+        if a1 < 8:
+            return -TU_EINVAL
+        if not tu_put(p.m, a2, 8, 1):
+            return -TU_EFAULT
+        return 8
+    # prctl: PR_SET_NAME 15, PR_GET_NAME 16.
+    if a0 == 15:
+        return 0
+    if a0 == 16:
+        if not tu_put(p.m, a1, 8, 0):
+            return -TU_EFAULT
+        return 0
+    return -TU_EINVAL
+
+
+def tu_sys_identity(p: TuProc, nr: int, a0: int, a1: int, a2: int) -> int:
+    """Users, groups, process groups and the attribute calls the host cannot represent."""
+    if nr == 105 or nr == 106:
+        if a0 != 1000:
+            return -TU_EPERM
+        return 0
+    if nr == 113 or nr == 114 or nr == 117 or nr == 119:
+        ids: list[int] = [a0, ((a1 & 4294967295) ^ 2147483648) - 2147483648]
+        if nr == 117 or nr == 119:
+            ids.append(((a2 & 4294967295) ^ 2147483648) - 2147483648)
+        for v in ids:
+            if v != -1 and v != 1000:
+                return -TU_EPERM
+        return 0
+    if nr == 115:
+        return 0
+    if nr == 111:
+        return p.pgid
+    if nr == 109 or nr == 121 or nr == 124:
+        pid: int = a0
+        if pid == 0:
+            pid = p.pid
+        target: TuProc = tu_find_proc(p, pid)
+        if target.pid == 0:
+            return -TU_ESRCH
+        if nr != 109:
+            return target.pgid
+        group: int = a1 & 4294967295
+        if group == 0:
+            group = pid
+        for q in x_procs:
+            if q.pid == target.pid:
+                q.pgid = group
+        target.pgid = group
+        return 0
+    if nr == 112:
+        for q in x_procs:
+            if q.pid == p.pid:
+                q.pgid = p.pid
+        p.pgid = p.pid
+        return p.pid
+    if nr == 90 or nr == 91 or nr == 268 or nr == 280:
+        # chmod, fchmod, fchmodat, utimensat: success on an existing writable file, with a
+        # diagnostic, because neither mode bits nor times are stored.
+        if nr == 91 or (nr == 280 and p.cpu.regs[TU_RSI] == 0):
+            if not p.fs.fds.open(a0):
+                return -TU_EBADF
+        else:
+            at: int = TU_AT_FDCWD
+            path: int = p.cpu.regs[TU_RDI]
+            if nr != 90:
+                at = a0
+                path = a1
+            found: int = p.fs.access(p.m, at, path, 2)
+            if found < 0:
+                return found
+        tu_report(p, nr, "file modes and times are not stored (syscall " + str(nr) + " ignored)")
+        return 0
+    return -TU_EPERM
+
+
+# ------------------------------------------------------------------ dispatch ---
+
+def tu_host_may_wake(nr: int) -> bool:
+    """A call that activity on a host socket could complete."""
+    return tu_net_handles(nr) or nr == 0 or nr == 1 or nr == 19 or nr == 20 or nr == 7 or nr == 271
+
+
+def tu_can_block(p: TuProc, nr: int) -> bool:
+    if not tu_alone(p):
+        return True
+    return tu_host_may_wake(nr) and (p.wait.deadline > 0 or tu_net_idle(0))
+
+
+def tu_syscall(p: TuProc) -> None:
+    """Execute the syscall described by the registers; sets rax, or `exited`."""
+    nr: int = p.cpu.regs[TU_RAX]
+    a0: int = p.cpu.regs[TU_RDI]
+    a1: int = p.cpu.regs[TU_RSI]
+    a2: int = p.cpu.regs[TU_RDX]
+    a3: int = p.cpu.regs[TU_R10]
+    a4: int = p.cpu.regs[TU_R8]
+    result: int = 0
+    # File descriptors and prot/flag arguments are C ints: only the low 32 bits count.
+    fd: int = a0 & 4294967295
+    # The same, signed, for process ids.
+    id0: int = ((a0 & 4294967295) ^ 2147483648) - 2147483648
+    # read, write, readv and writev of a socket belong to tu_net too.
+    socket_io: bool = (nr == 0 or nr == 1 or nr == 19 or nr == 20) and p.fs.fds.open(fd) and p.fs.fds.get(fd).kind == TU_F_SOCK
+    if socket_io or tu_net_handles(nr):
+        args: list[int] = [a0, a1, a2, a3, a4, p.cpu.regs[TU_R9]]
+        result = tu_net_syscall(p.m, p.fs.fds, p.wait, nr, args)
+        # sendto, sendmsg and sendmmsg raise SIGPIPE unless MSG_NOSIGNAL.
+        if result == -TU_EPIPE:
+            flags: int = a3
+            if nr == 46:
+                flags = a2
+            if (nr == 44 or nr == 46 or nr == 307) and (flags & 16384) == 0:
+                tu_raise(p, TU_SIGPIPE, 0)
+    elif nr == 9:
+        result = tu_sys_mmap(p, a0, a1, a2 & 4294967295, a3 & 4294967295, a4 & 4294967295, p.cpu.regs[TU_R9])
+    elif nr == 10:
+        result = tu_sys_mprotect(p, a0, a1, a2 & 4294967295)
+    elif nr == 11:
+        result = tu_sys_munmap(p, a0, a1)
+    elif nr == 12:
+        result = tu_sys_brk(p, a0)
+        for q in x_procs:
+            if q.pid == p.pid:
+                q.brk_end = result
+    elif nr == 13:
+        result = tu_sys_rt_sigaction(p, fd, a1, a2, a3)
+    elif nr == 14:
+        result = tu_sys_rt_sigprocmask(p, fd, a1, a2, a3)
+    elif nr == 127:
+        # rt_sigpending: blocked signals waiting for this thread or for the process.
+        lead: TuProc = tu_find_proc(p, p.pid)
+        if a1 != 8:
+            result = -TU_EINVAL
+        elif not tu_put(p.m, a0, 8, (p.sig_pending | lead.sig_pending) & p.sig_mask):
+            result = -TU_EFAULT
+    elif nr == 15:
+        tu_sys_rt_sigreturn(p)
+        tu_deliver_pending(p)
+        return
+    elif nr == 16:
+        result = tu_sys_ioctl(p, fd, a1 & 4294967295, a2)
+
+    elif nr == 24:
+        p.yielded = True
+    elif nr == 25:
+        result = tu_sys_mremap(p, a0, a1, a2, a3 & 4294967295, a4)
+    elif nr == 28:
+        result = tu_sys_madvise(p, a0, a1, a2 & 4294967295)
+    elif nr == 35:
+        # nanosleep
+        result = tu_sys_clock_nanosleep(p, 1, 0, a0)
+    elif nr == 39:
+        result = p.pid
+    elif nr == 186:
+        result = p.tid
+    elif nr == 0 or nr == 19:
+        result = tu_sys_read(p, nr, fd, a1, a2)
+    elif nr == 1 or nr == 20:
+        result = tu_sys_write(p, nr, fd, a1, a2)
+    elif nr == 7:
+        result = tu_sys_poll(p, a0, a1 & 4294967295, ((a2 & 4294967295) ^ 2147483648) - 2147483648)
+    elif nr == 271:
+        # ppoll: the signal mask argument is ignored.
+        limit: int = -1
+        if a2 != 0:
+            limit = tu_timespec_ns(p, a2)
+        if a2 != 0 and limit < 0:
+            result = limit
+        else:
+            if limit >= 0:
+                limit = (limit + 999999) // 1000000
+            result = tu_sys_poll(p, a0, a1 & 4294967295, limit)
+    elif nr == 56 or nr == 57 or nr == 58:
+        result = tu_sys_clone(p, nr, a0, a1, a2, a3, a4)
+    elif nr == 59:
+        result = tu_sys_execve(p, a0, a1, a2)
+        if result == 0:
+            p.wait.deadline = 0
+            # A new image: every register comes from the loader.
+            return
+    elif nr == 61:
+        result = tu_sys_wait4(p, id0, a1, a2 & 4294967295, a3)
+    elif nr == 247:
+        result = tu_sys_waitid(p, a0 & 4294967295, ((a1 & 4294967295) ^ 2147483648) - 2147483648, a2, a3 & 4294967295, a4)
+    elif nr == 130:
+        result = tu_sys_rt_sigsuspend(p, a0, a1)
+    elif nr == 60 or nr == 231:
+        p.exited = True
+        p.thread_only = nr == 60
+        p.exit_code = a0 & 255
+        return
+    elif nr == 62:
+        result = tu_sys_kill(p, id0, a1 & 4294967295)
+    elif nr == 63:
+        result = tu_sys_uname(p, a0)
+    elif nr == 96:
+        # gettimeofday: the time zone argument is obsolete and left untouched.
+        if a0 != 0:
+            result = tu_put_time(p, a0, host_realtime_ns(), 1000)
+    elif nr == 102 or nr == 104 or nr == 107 or nr == 108:
+        # getuid, getgid, geteuid, getegid: as in the auxiliary vector.
+        result = 1000
+    elif nr == 110:
+        # getppid
+        result = p.ppid
+    elif nr == 158:
+        result = tu_sys_arch_prctl(p, fd, a1)
+    elif nr == 200:
+        result = tu_sys_tgkill(p, 0, id0, a1 & 4294967295)
+    elif nr == 201:
+        # time
+        result = host_realtime_ns() // 1000000000
+        if a0 != 0 and not tu_put(p.m, a0, 8, result):
+            result = -TU_EFAULT
+    elif nr == 202:
+        result = tu_sys_futex(p, a0, a1 & 4294967295, a2 & 4294967295, a3, a4, p.cpu.regs[TU_R9])
+    elif nr == 218:
+        p.clear_tid = a0
+        result = p.tid
+    elif nr == 324:
+        # membarrier: one host thread, so every barrier already holds. 0 queries the commands.
+        if fd == 0:
+            result = 63
+    elif nr == 228:
+        now: int = tu_clock_ns(fd)
+        if now < 0:
+            result = -TU_EINVAL
+        else:
+            result = tu_put_time(p, a1, now, 1)
+    elif nr == 229:
+        # clock_getres
+        if tu_clock_ns(fd) < 0:
+            result = -TU_EINVAL
+        elif a1 != 0:
+            result = tu_put_time(p, a1, 100, 1)
+    elif nr == 230:
+        result = tu_sys_clock_nanosleep(p, fd, a1 & 4294967295, a2)
+    elif nr == 234:
+        result = tu_sys_tgkill(p, id0, ((a1 & 4294967295) ^ 2147483648) - 2147483648, a2 & 4294967295)
+
+    elif nr == 334 or nr == 435 or nr == 40 or nr == 326:
+        # rseq, clone3, sendfile, copy_file_range: callers fall back, so no diagnostic.
+        result = -TU_ENOSYS
+    elif nr == 97 or nr == 98 or nr == 99 or nr == 157 or nr == 160 or nr == 204 or nr == 302:
+        result = tu_sys_limits(p, nr, fd, a1, a2, a3)
+    elif (nr >= 105 and nr <= 124) or nr == 90 or nr == 91 or nr == 268 or nr == 280:
+        result = tu_sys_identity(p, nr, id0, a1, a2)
+    elif nr == 273:
+        # set_robust_list: walked when a thread exits and others remain.
+        if a1 != 24:
+            result = -TU_EINVAL
+        else:
+            p.robust = a0
+    elif nr == 274:
+        # get_robust_list: how musl asks whether robust mutexes work.
+        owner: TuProc = p
+        if id0 != 0:
+            owner = tu_find_thread(p, id0)
+        if owner.pid == 0:
+            result = -TU_ESRCH
+        elif not tu_put(p.m, a1, 8, owner.robust) or not tu_put(p.m, a2, 8, 24):
+            result = -TU_EFAULT
+    elif nr == 318:
+        result = tu_sys_getrandom(p, a0, a1, a2 & 4294967295)
+    else:
+        result = tu_sys_files(p, nr, a0, a1, a2, a3, a4)
+        if result == -TU_ENOSYS:
+            tu_report(p, nr, "unsupported syscall " + str(nr))
+    p.blocked = False
+    if result == TU_DEADLOCK:
+        if tu_can_block(p, nr):
+            # Back to the `syscall` instruction (0F 05); it runs again on a later turn.
+            p.blocked = True
+            p.blocked_nr = nr
+            p.cpu.rip -= 2
+            return
+        tu_diag("blocking operation with no other process never returns; stopping")
+        p.exited = True
+        p.thread_only = False
+        p.exit_code = 124
+        result = 0
+    p.wants_stdin = False
+    p.deadline = 0
+    p.wait.deadline = 0
+    p.wait.done = 0
+    p.futex_addr = 0
+    p.futex_woken = False
+    p.cpu.regs[TU_RAX] = result
+    if result == -TU_EPIPE and (nr == 1 or nr == 20):
+        tu_raise(p, TU_SIGPIPE, 0)
+    if p.sig_pending != 0 and not p.exited:
+        tu_deliver_pending(p)
+
+
+def tu_interrupt(p: TuProc) -> None:
+    """Deliver pending signals to a process that is not executing; a blocked call restarts or
+    fails with EINTR."""
+    deliverable: int = p.sig_pending & ~p.sig_mask
+    if deliverable == 0:
+        return
+    if p.blocked and p.futex_woken:
+        # The wake came first: the wait succeeded.
+        p.cpu.rip += 2
+        p.cpu.regs[TU_RAX] = 0
+        p.blocked = False
+        p.futex_addr = 0
+        p.futex_woken = False
+        p.deadline = 0
+    if p.blocked:
+        sig: int = 1
+        while (deliverable & tu_sigbit(sig)) == 0:
+            sig += 1
+        handler: int = p.sig_handler[sig]
+        if handler == 1 or (handler == 0 and tu_default_ignored(sig)):
+            tu_deliver_pending(p)
+            return
+        if handler != 0:
+            # SA_RESTART does not apply to sigsuspend, sleeps and poll.
+            nr: int = p.blocked_nr
+            # nor to select and epoll_wait.
+            if (p.sig_flags[sig] & 268435456) == 0 or nr == 130 or nr == 35 or nr == 230 or nr == 7 or nr == 271 or nr == 23 or nr == 270 or nr == 232 or nr == 281 or nr == 441:
+                p.cpu.rip += 2
+                p.cpu.regs[TU_RAX] = -TU_EINTR
+                if p.written > 0:
+                    p.cpu.regs[TU_RAX] = p.written
+                if p.wait.done > 0:
+                    p.cpu.regs[TU_RAX] = p.wait.done
+                p.written = 0
+                p.wait.done = 0
+            p.deadline = 0
+            p.wait.deadline = 0
+            p.futex_addr = 0
+        p.blocked = False
+        p.wants_stdin = False
+    tu_deliver_pending(p)
+
+
+def tu_fault_exit(p: TuProc, sig: int, status: int) -> int:
+    """An unhandled fault ends the run for the first process (returning `status`), and kills a
+    child with `sig`."""
+    if len(x_procs) == 0 or p.pid == x_procs[0].pid:
+        return status
+    p.term_signal = sig
+    p.exit_code = 128 + sig
+    p.exited = True
+    p.thread_only = False
+    return -1
+
+
+def tu_turn(p: TuProc, max_insns: int) -> int:
+    """Run `p` for one quantum; -1 to go on, else the exit code of the whole run."""
+    global x_insns, x_calls
+    used: int = 0
+    quantum: int = TU_QUANTUM
+    if len(x_procs) > 1:
+        quantum = TU_THREAD_QUANTUM
+    ran: int = 0
+    # A waiting call is tried again without entering the CPU engine, whose code caches are
+    # dropped whenever it switches to another address space.
+    if p.blocked:
+        p.cpu.rip += 2
+        tu_syscall(p)
+        if p.blocked:
+            return -1
+    while not p.exited and p.vfork_child == 0 and used < quantum:
+        # Syscalls are counted too, so a syscall loop cannot outrun the limit.
+        left: int = max_insns - max(x_insns, x_calls)
+        if left <= 0:
+            tu_diag("instruction limit reached, rip " + tu_hex(p.cpu.rip))
+            return 124
+        before: int = p.cpu.insns
+        code: int = tu_run(p.cpu, p.m, min(left, quantum - used))
+        done: int = p.cpu.insns - before
+        x_insns += done
+        used += done
+        fatal: int = -1
+        if code == TU_SYSCALL:
+            used += 1
+            p.syscalls += 1
+            x_calls += 1
+            tu_syscall(p)
+            ran += 1
+            if p.blocked:
+                if done > 1 or ran > 1:
+                    p.moved = True
+                return -1
+            if p.yielded:
+                p.yielded = False
+                return -1
+        elif code == TU_FAULT_PAGE:
+            # SEGV_MAPERR 1, SEGV_ACCERR 2.
+            reason: int = 1
+            if p.m.find(p.cpu.fault_addr) >= 0:
+                reason = 2
+            x_calls += 1
+            if not tu_fault_signal(p, TU_SIGSEGV, reason, p.cpu.fault_addr):
+                tu_diag("page fault at " + tu_hex(p.cpu.fault_addr) + ", rip " + tu_hex(p.cpu.rip))
+                fatal = tu_fault_exit(p, TU_SIGSEGV, 139)
+        elif code == TU_FAULT_GP:
+            x_calls += 1
+            # SI_KERNEL.
+            if not tu_fault_signal(p, TU_SIGSEGV, 128, 0):
+                tu_diag("general protection fault, rip " + tu_hex(p.cpu.rip))
+                fatal = tu_fault_exit(p, TU_SIGSEGV, 139)
+        elif code == TU_FAULT_UNDEF:
+            tu_diag("unsupported instruction at " + tu_hex(p.cpu.rip) + ": " + p.cpu.fault_info)
+            fatal = tu_fault_exit(p, TU_SIGILL, 132)
+        elif code == TU_FAULT_DIVIDE:
+            x_calls += 1
+            # FPE_INTDIV.
+            if not tu_fault_signal(p, TU_SIGFPE, 1, p.cpu.rip):
+                tu_diag("divide error, rip " + tu_hex(p.cpu.rip))
+                fatal = tu_fault_exit(p, TU_SIGFPE, 136)
+        if fatal >= 0:
+            return fatal
+    return -1
+
+
+def tu_clear_procs() -> None:
+    while len(x_procs) > 0:
+        x_procs.pop()
+
+
+def tu_run_guest(p: TuProc, max_insns: int) -> int:
+    """Run `p` and the processes it starts until all have exited, or a fault or the instruction
+    limit ends the run; returns the CLI exit code (that of `p`)."""
+    global x_next_pid, x_stdin_now, x_insns, x_calls
+    # Changed in place: the compiler never frees the old value of a reassigned global list.
+    tu_clear_procs()
+    x_procs.append(p)
+    x_next_pid = p.pid + 1
+    p.tid = p.pid
+    x_stdin_now = False
+    x_insns = 0
+    x_calls = 0
+    result: int = -1
+    while result < 0:
+        turn: list[TuProc] = []
+        for q in x_procs:
+            if not q.zombie and not q.done:
+                turn.append(q)
+        if len(turn) == 0:
+            result = p.exit_code
+            break
+        progressed: bool = False
+        for q in turn:
+            if q.zombie or q.gone or result >= 0:
+                continue
+            q.moved = False
+            tu_interrupt(q)
+            if q.vfork_child == 0:
+                result = tu_turn(q, max_insns)
+                if not q.blocked or q.moved:
+                    progressed = True
+            if q.exited and result < 0:
+                if not q.gone:
+                    tu_reap(q)
+                progressed = True
+        x_stdin_now = False
+        if result >= 0 or progressed:
+            continue
+        # Everything waits: for time, for the host's input or sockets, or forever.
+        wake: int = 0
+        wants: bool = False
+        external: bool = False
+        for q in x_procs:
+            if q.zombie or q.done:
+                continue
+            for d in [q.deadline, q.wait.deadline]:
+                if d > 0 and (wake == 0 or d < wake):
+                    wake = d
+            if q.wants_stdin:
+                wants = True
+            if q.blocked and tu_host_may_wake(q.blocked_nr):
+                external = True
+        if wake > 0:
+            left: int = wake - host_monotonic_ns()
+            if left > 0:
+                ms: int = min(50, (left + 999999) // 1000000)
+                if not (external and tu_net_idle(ms)):
+                    host_sleep_ms(ms)
+        elif wants:
+            x_stdin_now = True
+        elif not (external and tu_net_idle(50)):
+            tu_diag("every thread is blocked; stopping")
+            result = 124
+    # Whatever is left when a run ends early.
+    for q in x_procs:
+        if q.pid != p.pid and q.tid == q.pid and not q.zombie:
+            q.fs.release()
+    tu_clear_procs()
+    return result

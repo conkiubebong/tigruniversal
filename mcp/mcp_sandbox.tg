@@ -1,0 +1,525 @@
+"""Windows confinement of one worker: AppContainer without capabilities, born in a job.
+
+sandbox_spawn either starts a confined process or starts nothing: there is no
+unconfined fallback. Every launch has its own AppContainer profile (Windows
+will not start the process without one); the worker's write access to the
+profile folder and profile registry key is removed before the start, and the
+profile is deleted afterwards. What is and is not covered: tigruniversal/docs/SANDBOX.md.
+"""
+
+import mem
+import time
+from proc_command import ProcBuffer, proc_make_command_line
+from proc_windows import ProcChild, proc_getenv, CloseHandle, CreateFileW, CreatePipe, SetHandleInformation, ResumeThread, TerminateProcess, WaitForSingleObject, GetLastError, CreateJobObjectW, DeleteFileW, CreateProcessW
+
+@extern("C", dll="userenv.dll")
+def CreateAppContainerProfile(name: list[u16], display: list[u16], description: list[u16], capabilities: int, count: u32, sid: list[int]) -> i32:
+    pass
+
+@extern("C", dll="userenv.dll")
+def DeleteAppContainerProfile(name: list[u16]) -> i32:
+    pass
+
+@extern("C", dll="advapi32.dll")
+def GetSecurityDescriptorDacl(descriptor: int, present: list[i32], acl: list[int], defaulted: list[i32]) -> i32:
+    pass
+
+@extern("C", dll="advapi32.dll")
+def SetNamedSecurityInfoW(name: list[u16], kind: u32, what: u32, owner: int, group: int, dacl: int, sacl: int) -> u32:
+    pass
+
+@extern("C", dll="advapi32.dll")
+def FreeSid(sid: int) -> int:
+    pass
+
+@extern("C", dll="advapi32.dll")
+def ConvertSidToStringSidW(sid: int, text: list[int]) -> i32:
+    pass
+
+@extern("C", dll="advapi32.dll")
+def ConvertStringSecurityDescriptorToSecurityDescriptorW(text: list[u16], revision: u32, descriptor: list[int], size: int) -> i32:
+    pass
+
+@extern("C", dll="advapi32.dll")
+def OpenProcessToken(process: int, access: u32, token: list[int]) -> i32:
+    pass
+
+@extern("C", dll="advapi32.dll")
+def GetTokenInformation(token: int, info_class: u32, info: int, length: u32, needed: list[u32]) -> i32:
+    pass
+
+@extern("C", dll="advapi32.dll")
+def OpenSCManagerW(machine: int, database: int, access: u32) -> int:
+    pass
+
+@extern("C", dll="advapi32.dll")
+def OpenServiceW(manager: int, name: list[u16], access: u32) -> int:
+    pass
+
+@extern("C", dll="advapi32.dll")
+def QueryServiceStatus(service: int, status: int) -> i32:
+    pass
+
+@extern("C", dll="advapi32.dll")
+def CloseServiceHandle(handle: int) -> i32:
+    pass
+
+@extern("C", dll="kernel32.dll")
+def GetCurrentProcess() -> int:
+    pass
+
+@extern("C", dll="kernel32.dll")
+def LocalFree(block: int) -> int:
+    pass
+
+@extern("C", dll="kernel32.dll")
+def CreateDirectoryW(path: list[u16], security: int) -> i32:
+    pass
+
+@extern("C", dll="kernel32.dll")
+def RemoveDirectoryW(path: list[u16]) -> i32:
+    pass
+
+@extern("C", dll="kernel32.dll")
+def CopyFileW(source: list[u16], target: list[u16], fail_if_exists: i32) -> i32:
+    pass
+
+@extern("C", dll="kernel32.dll")
+def GetVolumePathNameW(path: list[u16], root: list[u16], size: u32) -> i32:
+    pass
+
+@extern("C", dll="kernel32.dll")
+def GetVolumeInformationW(root: list[u16], name: int, name_size: u32, serial: int, component: int, flags: list[u32], fs: int, fs_size: u32) -> i32:
+    pass
+
+@extern("C", dll="kernel32.dll")
+def SetInformationJobObject(job: int, info_class: u32, info: int, length: u32) -> i32:
+    pass
+
+@extern("C", dll="kernel32.dll")
+def IsProcessInJob(process: int, job: int, result: list[i32]) -> i32:
+    pass
+
+@extern("C", dll="kernel32.dll")
+def InitializeProcThreadAttributeList(list: int, count: u32, flags: u32, size: int) -> i32:
+    pass
+
+@extern("C", dll="kernel32.dll")
+def UpdateProcThreadAttribute(list: int, flags: u32, attribute: int, value: int, size: int, previous: int, returned: int) -> i32:
+    pass
+
+@extern("C", dll="kernel32.dll")
+def DeleteProcThreadAttributeList(list: int) -> None:
+    pass
+
+# Steps a test may force to fail (--sandbox-fault). Forcing one only ever refuses the run.
+SANDBOX_STEPS: list[str] = ["identity", "profile", "network", "directory", "job", "spawn", "verify"]
+
+
+class SandboxPlan:
+    """The identity and private directories of one launch. `error` is "" when usable."""
+
+    error: str
+    fault: str
+    sid: int
+    profile: str
+    user_text: str
+    package_text: str
+    base: str
+    stage: str
+    scratch: str
+    staged: list[str]
+
+    def __init__(self, fault: str) -> None:
+        self.error = ""
+        self.fault = fault
+        self.sid = 0
+        self.profile = ""
+        self.user_text = ""
+        self.package_text = ""
+        self.base = ""
+        self.stage = ""
+        self.scratch = ""
+        self.staged = []
+
+
+def _failed(step: str, code: int) -> str:
+    return "sandbox unavailable: " + step + " (error " + str(code) + ")"
+
+
+def _last() -> int:
+    return int(GetLastError())
+
+
+def _forced(p: SandboxPlan, step: str) -> bool:
+    if p.fault != step:
+        return False
+    p.error = "sandbox unavailable: forced failure of step " + step
+    return True
+
+
+def _sid_text(sid: int) -> str:
+    out: list[int] = [0]
+    if ConvertSidToStringSidW(sid, out) == i32(0):
+        return ""
+    units: list[u16] = []
+    n: int = 0
+    while mem.read_u16(out[0] + n * 2) != 0:
+        units.append(u16(mem.read_u16(out[0] + n * 2)))
+        n += 1
+    LocalFree(out[0])
+    return units.decode_utf16(n)
+
+
+def _user_sid_text() -> str:
+    token: list[int] = [0]
+    if OpenProcessToken(GetCurrentProcess(), u32(8), token) == i32(0):
+        return ""
+    info: int = mem.alloc(256)
+    needed: list[u32] = [u32(0)]
+    text: str = ""
+    # TokenUser: SID_AND_ATTRIBUTES, the SID pointer first.
+    if GetTokenInformation(token[0], u32(1), info, u32(256), needed) != i32(0):
+        text = _sid_text(mem.read_u64(info))
+    mem.free(info)
+    CloseHandle(token[0])
+    return text
+
+
+def _firewall_running() -> bool:
+    """AppContainer network blocking is enforced by the Windows Filtering Platform
+    rules that the firewall service (MpsSvc) maintains."""
+    manager: int = OpenSCManagerW(0, 0, u32(1))
+    if manager == 0:
+        return False
+    name: list[u16] = "MpsSvc".encode_utf16z()
+    service: int = OpenServiceW(manager, name, u32(4))
+    running: bool = False
+    if service != 0:
+        status: int = mem.alloc(32)
+        if QueryServiceStatus(service, status) != i32(0):
+            running = mem.read_u32(status + 4) == 4
+        mem.free(status)
+        CloseServiceHandle(service)
+    CloseServiceHandle(manager)
+    return running
+
+
+def _volume_has_acls(path: str) -> bool:
+    wide: list[u16] = path.encode_utf16z()
+    root: list[u16] = []
+    root.resize(1024)
+    if GetVolumePathNameW(wide, root, u32(1024)) == i32(0):
+        return False
+    flags: list[u32] = [u32(0)]
+    if GetVolumeInformationW(root, 0, u32(0), 0, 0, flags, 0, u32(0)) == i32(0):
+        return False
+    return (int(flags[0]) & 8) != 0
+
+
+def _create_directory(path: str, sddl: str) -> int:
+    """0, or the Win32 error. The directory must not exist: its ACL is set at creation."""
+    text: list[u16] = sddl.encode_utf16z()
+    descriptor: list[int] = [0]
+    if ConvertStringSecurityDescriptorToSecurityDescriptorW(text, u32(1), descriptor, 0) == i32(0):
+        return _last()
+    attributes: int = mem.alloc(24)
+    mem.fill(attributes, 0, 24)
+    mem.write_u32(attributes, 24)
+    mem.write_u64(attributes + 8, descriptor[0])
+    wide: list[u16] = path.encode_utf16z()
+    code: int = 0
+    if CreateDirectoryW(wide, attributes) == i32(0):
+        code = _last()
+    mem.free(attributes)
+    LocalFree(descriptor[0])
+    return code
+
+
+def _replace_dacl(name: str, kind: int, sddl: str) -> int:
+    """Replace the DACL of a file (kind 1) or registry key (kind 4) and of what inherits it."""
+    text: list[u16] = sddl.encode_utf16z()
+    descriptor: list[int] = [0]
+    if ConvertStringSecurityDescriptorToSecurityDescriptorW(text, u32(1), descriptor, 0) == i32(0):
+        return _last()
+    present: list[i32] = [i32(0)]
+    acl: list[int] = [0]
+    defaulted: list[i32] = [i32(0)]
+    code: int = 0
+    if GetSecurityDescriptorDacl(descriptor[0], present, acl, defaulted) == i32(0) or int(present[0]) == 0:
+        code = 1336
+    else:
+        wide: list[u16] = name.encode_utf16z()
+        # DACL_SECURITY_INFORMATION | PROTECTED_DACL_SECURITY_INFORMATION
+        code = int(SetNamedSecurityInfoW(wide, u32(kind), u32(2147483652), 0, 0, acl[0], 0))
+    LocalFree(descriptor[0])
+    return code
+
+
+def _lock_profile(p: SandboxPlan) -> None:
+    """Leave the package read access only to its own profile folder and registry key."""
+    folder: str = proc_getenv("LOCALAPPDATA") + "\\Packages\\" + p.profile + "\\AC"
+    files: str = "D:P(A;OICI;FA;;;SY)(A;OICI;FA;;;" + p.user_text + ")(A;OICI;0x1200a9;;;" + p.package_text + ")"
+    code: int = _replace_dacl(folder, 1, files)
+    if code != 0:
+        p.error = _failed("profile folder lock", code)
+        return
+    key: str = "CURRENT_USER\\Software\\Classes\\Local Settings\\Software\\Microsoft\\Windows\\CurrentVersion\\AppContainer\\Storage\\" + p.profile
+    keys: str = "D:P(A;CI;KA;;;SY)(A;CI;KA;;;" + p.user_text + ")(A;CI;KR;;;" + p.package_text + ")"
+    code = _replace_dacl(key, 4, keys)
+    if code != 0:
+        p.error = _failed("profile registry lock", code)
+
+
+def sandbox_prepare(name: str, base: str, fault: str) -> SandboxPlan:
+    """Create base, base\\in (worker: read and execute) and base\\out (worker: modify).
+    `name` is at most 64 characters and unique per launch; `base` must not exist."""
+    p: SandboxPlan = SandboxPlan(fault)
+    p.base = base
+    p.stage = base + "\\in"
+    p.scratch = base + "\\out"
+    if _forced(p, "identity"):
+        return p
+    wide: list[u16] = name.encode_utf16z()
+    sid: list[int] = [0]
+    result: int = int(CreateAppContainerProfile(wide, wide, wide, 0, u32(0), sid))
+    if result != 0 or sid[0] == 0:
+        p.error = _failed("AppContainer profile", result)
+        return p
+    p.sid = sid[0]
+    p.profile = name
+    p.package_text = _sid_text(p.sid)
+    p.user_text = _user_sid_text()
+    if p.package_text == "" or p.user_text == "":
+        p.error = _failed("SID to text", _last())
+        return p
+    if _forced(p, "profile"):
+        return p
+    _lock_profile(p)
+    if p.error != "":
+        return p
+    if _forced(p, "network"):
+        return p
+    if not _firewall_running():
+        p.error = "sandbox unavailable: the firewall service is not running, so network blocking cannot be relied on"
+        return p
+    if _forced(p, "directory"):
+        return p
+    owners: str = "D:P(A;OICI;FA;;;SY)(A;OICI;FA;;;" + p.user_text + ")"
+    paths: list[str] = [p.base, p.stage, p.scratch]
+    # base: the worker gets nothing; in: FILE_GENERIC_READ|EXECUTE; out: modify, low integrity label.
+    descriptors: list[str] = [owners, owners + "(A;OICI;0x1200a9;;;" + p.package_text + ")", owners + "(A;OICI;0x1301bf;;;" + p.package_text + ")S:(ML;OICI;NW;;;LW)"]
+    for i in range(len(paths)):
+        code: int = _create_directory(paths[i], descriptors[i])
+        if code != 0:
+            p.error = _failed("private directory", code)
+            return p
+    if not _volume_has_acls(p.base):
+        p.error = "sandbox unavailable: the artifact volume does not enforce ACLs"
+    return p
+
+
+def sandbox_stage(p: SandboxPlan, source: str, name: str) -> str:
+    """Copy a file into the read-only directory; its path, or "" with p.error set."""
+    target: str = p.stage + "\\" + name
+    from_wide: list[u16] = source.encode_utf16z()
+    to_wide: list[u16] = target.encode_utf16z()
+    if CopyFileW(from_wide, to_wide, i32(1)) == i32(0):
+        p.error = _failed("staging " + name, _last())
+        return ""
+    p.staged.append(target)
+    return target
+
+
+def sandbox_cleanup(p: SandboxPlan) -> None:
+    """Remove the staged copies and every directory left empty. Worker output stays."""
+    for path in p.staged:
+        wide: list[u16] = path.encode_utf16z()
+        DeleteFileW(wide)
+    for d in [p.stage, p.scratch, p.base]:
+        dir_wide: list[u16] = d.encode_utf16z()
+        RemoveDirectoryW(dir_wide)
+    if p.sid != 0:
+        FreeSid(p.sid)
+        p.sid = 0
+    if p.profile != "":
+        name: list[u16] = p.profile.encode_utf16z()
+        DeleteAppContainerProfile(name)
+        p.profile = ""
+
+
+def _make_job(memory_bytes: int) -> int:
+    """A job with every limit set, or 0."""
+    job: int = CreateJobObjectW(0, 0)
+    if job == 0:
+        return 0
+    info: int = mem.alloc(144)
+    mem.fill(info, 0, 144)
+    # KILL_ON_JOB_CLOSE | DIE_ON_UNHANDLED_EXCEPTION | PROCESS_MEMORY | ACTIVE_PROCESS
+    mem.write_u32(info + 16, 9480)
+    mem.write_u32(info + 40, 1)
+    mem.write_u64(info + 112, memory_bytes)
+    ok: bool = int(SetInformationJobObject(job, u32(9), info, u32(144))) != 0
+    # every JOB_OBJECT_UILIMIT_*: desktop, display, exit, atoms, handles, clipboard, parameters
+    mem.write_u32(info, 255)
+    ok = ok and int(SetInformationJobObject(job, u32(4), info, u32(4))) != 0
+    mem.free(info)
+    if not ok:
+        CloseHandle(job)
+        return 0
+    return job
+
+
+def _pipe(inherit: int) -> list[int]:
+    """[read, write]; only the write end can be inherited."""
+    r: list[int] = [0]
+    w: list[int] = [0]
+    if CreatePipe(r, w, inherit, u32(65536)) == i32(0):
+        return []
+    SetHandleInformation(r[0], u32(1), u32(0))
+    return [r[0], w[0]]
+
+
+def _wide_block(text: str) -> int:
+    units: list[u16] = text.encode_utf16z()
+    block: int = mem.alloc(len(units) * 2 + 4)
+    mem.fill(block, 0, len(units) * 2 + 4)
+    for i in range(len(units)):
+        mem.write_u16(block + i * 2, int(units[i]))
+    return block
+
+
+def _environment(entries: list[str]) -> int:
+    total: int = 2
+    for e in entries:
+        total += len(e) * 2 + 1
+    block: int = mem.alloc(total * 2)
+    mem.fill(block, 0, total * 2)
+    at: int = block
+    for entry in entries:
+        units: list[u16] = entry.encode_utf16z()
+        for i in range(len(units)):
+            mem.write_u16(at + i * 2, int(units[i]))
+        at += len(units) * 2
+    return block
+
+
+def _confined(process: int, job: int) -> bool:
+    """The suspended process really is in the job and really has an AppContainer token."""
+    inside: list[i32] = [i32(0)]
+    if IsProcessInJob(process, job, inside) == i32(0) or int(inside[0]) == 0:
+        return False
+    token: list[int] = [0]
+    if OpenProcessToken(process, u32(8), token) == i32(0):
+        return False
+    info: int = mem.alloc(8)
+    mem.fill(info, 0, 8)
+    needed: list[u32] = [u32(0)]
+    # TokenIsAppContainer
+    ok: bool = GetTokenInformation(token[0], u32(29), info, u32(4), needed) != i32(0) and mem.read_u32(info) != 0
+    mem.free(info)
+    CloseHandle(token[0])
+    return ok
+
+
+def sandbox_spawn(p: SandboxPlan, program: str, args: list[str], memory_bytes: int, max_output: int) -> ProcChild:
+    """Start `program` confined, with cwd p.scratch, an environment holding only
+    SystemRoot, a null stdin and two output pipes (the only inherited handles).
+    On any failure the returned child is not running and nothing has executed."""
+    child: ProcChild = ProcChild()
+    if p.error != "":
+        child.result_value.error = p.error
+        return child
+    child.out_buf = ProcBuffer(max_output)
+    child.err_buf = ProcBuffer(max_output)
+    child.scratch = mem.alloc(16)
+    child.chunk = bytearray(65536)
+    inherit: int = mem.alloc(24)
+    mem.fill(inherit, 0, 24)
+    mem.write_u32(inherit, 24)
+    mem.write_u32(inherit + 16, 1)
+    null_name: list[u16] = "NUL".encode_utf16z()
+    h_in: int = CreateFileW(null_name, u32(2147483648), u32(7), inherit, u32(3), u32(128), 0)
+    out_pipe: list[int] = _pipe(inherit)
+    err_pipe: list[int] = _pipe(inherit)
+    mem.free(inherit)
+    if len(out_pipe) > 0:
+        child.out_read = out_pipe[0]
+    if len(err_pipe) > 0:
+        child.err_read = err_pipe[0]
+    job: int = 0
+    if not _forced(p, "job"):
+        job = _make_job(memory_bytes)
+        if job == 0:
+            p.error = _failed("job object limits", _last())
+    if p.error == "" and (h_in == -1 or len(out_pipe) == 0 or len(err_pipe) == 0):
+        p.error = _failed("standard handles", _last())
+    # SECURITY_CAPABILITIES {sid, no capabilities}, handle list, job list, child policy.
+    block: int = mem.alloc(64)
+    mem.fill(block, 0, 64)
+    size_field: int = mem.alloc(8)
+    mem.write_u64(size_field, 0)
+    InitializeProcThreadAttributeList(0, u32(4), u32(0), size_field)
+    size: int = mem.read_i64(size_field)
+    attributes: int = mem.alloc(size)
+    listed: bool = False
+    if p.error == "":
+        listed = InitializeProcThreadAttributeList(attributes, u32(4), u32(0), size_field) != i32(0)
+        mem.write_u64(block, p.sid)
+        mem.write_u64(block + 24, h_in)
+        mem.write_u64(block + 32, out_pipe[1])
+        mem.write_u64(block + 40, err_pipe[1])
+        mem.write_u64(block + 48, job)
+        mem.write_u32(block + 56, 1)
+        ok: bool = listed
+        ok = ok and UpdateProcThreadAttribute(attributes, u32(0), 131081, block, 24, 0, 0) != i32(0)
+        ok = ok and UpdateProcThreadAttribute(attributes, u32(0), 131074, block + 24, 24, 0, 0) != i32(0)
+        ok = ok and UpdateProcThreadAttribute(attributes, u32(0), 131085, block + 48, 8, 0, 0) != i32(0)
+        ok = ok and UpdateProcThreadAttribute(attributes, u32(0), 131086, block + 56, 4, 0, 0) != i32(0)
+        if not ok:
+            p.error = _failed("process attributes", _last())
+    info: list[int] = [0, 0, 0]
+    if p.error == "" and not _forced(p, "spawn"):
+        # STARTUPINFOEXW as 14 qwords: cb 112, STARTF_USESTDHANDLES, std handles, attribute list.
+        startup: list[int] = [112, 0, 0, 0, 0, 0, 0, 256 << 32, 0, 0, h_in, out_pipe[1], err_pipe[1], attributes]
+        # Sorted, NUL separated. CreateProcess wants LOCALAPPDATA for an AppContainer.
+        entries: list[str] = ["LOCALAPPDATA=" + p.scratch, "SystemRoot=" + proc_getenv("SystemRoot"), "TEMP=" + p.scratch, "TMP=" + p.scratch]
+        environment: int = _environment(entries)
+        application: list[u16] = program.encode_utf16z()
+        line: list[u16] = proc_make_command_line(program, args, False).encode_utf16z()
+        directory: int = _wide_block(p.scratch)
+        # SUSPENDED | DETACHED_PROCESS | UNICODE_ENVIRONMENT | EXTENDED_STARTUPINFO_PRESENT
+        if CreateProcessW(application, line, 0, 0, i32(1), u32(525324), environment, directory, startup, info) == i32(0):
+            p.error = _failed("confined process creation", _last())
+        mem.free(environment)
+        mem.free(directory)
+    if listed:
+        DeleteProcThreadAttributeList(attributes)
+    mem.free(attributes)
+    mem.free(size_field)
+    mem.free(block)
+    if h_in != -1:
+        CloseHandle(h_in)
+    if len(out_pipe) > 0:
+        CloseHandle(out_pipe[1])
+    if len(err_pipe) > 0:
+        CloseHandle(err_pipe[1])
+    child.job = job
+    child.process = info[0]
+    child.thread = info[1]
+    if p.error == "" and (_forced(p, "verify") or not _confined(child.process, job)):
+        if p.error == "":
+            p.error = "sandbox unavailable: the new process is not confined"
+    if p.error == "" and int(ResumeThread(child.thread)) == 4294967295:
+        p.error = _failed("resume", _last())
+    if p.error != "":
+        if child.process != 0:
+            TerminateProcess(child.process, u32(1))
+            WaitForSingleObject(child.process, u32(5000))
+        child._close()
+        child.result_value.error = p.error
+        return child
+    child.start_ms = int(time.monotonic() * 1000.0)
+    child.result_value.started = True
+    child.running = True
+    return child

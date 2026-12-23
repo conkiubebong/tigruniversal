@@ -1,0 +1,1481 @@
+"""Socket, epoll, select and eventfd system calls. Contract: tigruniversal/docs/THREADS_NET.md.
+
+Every function returns the syscall result (negative errno on failure) or TU_DEADLOCK. Guest
+pointers and lengths are checked before host state is changed or data is consumed.
+"""
+import mem
+
+from tigruniversal.tu_types import TU_PROT_R, TU_PROT_W
+from tigruniversal.tu_gmem import TuMem, tu_span, tu_user_range, tu_accessible, tu_put, tu_put_words, tu_get_words
+from tigruniversal.tu_vfs_errno import TU_EPERM, TU_ENOENT, TU_EBADF, TU_EAGAIN, TU_EACCES, TU_EFAULT, TU_EEXIST, TU_EINVAL, TU_EMFILE, TU_ENOTTY, TU_ENOSYS, TU_ELOOP, TU_EOPNOTSUPP, TU_ENOTSOCK, TU_EMSGSIZE, TU_ENOPROTOOPT, TU_EPROTONOSUPPORT, TU_ESOCKTNOSUPPORT, TU_EAFNOSUPPORT, TU_EISCONN, TU_ENOTCONN, TU_ECONNREFUSED, TU_EALREADY, TU_EINPROGRESS
+from tigruniversal.tu_vfs_fd import TuFds, TuFile, TuPipe, TuNetState, TuWatch, TU_F_STREAM, TU_F_FILE, TU_F_DIR, TU_F_PIPE_R, TU_F_PIPE_W, TU_F_DEV, TU_F_SOCK, TU_F_EPOLL, TU_F_EVENT, TU_O_RDWR, TU_O_NONBLOCK, TU_PIPE_SIZE, TU_DEADLOCK, TU_MSG_PEEK, TU_MSG_DONTWAIT, TU_DGRAM_SEND_MAX, tu_block, tu_sock_settle, tu_sock_take_error, tu_sock_recv, tu_sock_send, tu_unix_shutdown, tu_file_size
+from tigruniversal.tu_host import host_monotonic_ns, host_sleep_ms
+from tigruniversal.tu_host_api import TuSockAddr, TU_SOCK_IP4, TU_SOCK_IP6, TU_SOCK_STREAM, TU_SOCK_DGRAM
+from tigruniversal.tu_sock import host_sock_open, host_sock_close, host_sock_connect, host_sock_bind, host_sock_listen, host_sock_accept, host_sock_shutdown, host_sock_name, host_sock_setopt, host_sock_available, host_sock_poll, host_sock_wait
+
+TU_AF_UNIX: int = 1
+TU_AF_INET: int = 2
+TU_AF_INET6: int = 10
+
+TU_SOCK_NONBLOCK: int = 2048
+TU_SOCK_CLOEXEC: int = 524288
+
+TU_MSG_OOB: int = 1
+TU_MSG_TRUNC: int = 32
+TU_MSG_WAITALL: int = 256
+TU_MSG_FASTOPEN: int = 536870912
+TU_MSG_CMSG_CLOEXEC: int = 1073741824
+
+TU_EPOLLIN: int = 1
+TU_EPOLLOUT: int = 4
+TU_EPOLLERR: int = 8
+TU_EPOLLHUP: int = 16
+TU_EPOLLRDHUP: int = 8192
+TU_EPOLLONESHOT: int = 1073741824
+TU_EPOLLET: int = 2147483648
+
+# Bytes moved by one host call on a stream, and by one receive.
+TU_NET_CHUNK: int = 1048576
+TU_NET_TOTAL_MAX: int = 2147479552
+
+
+class TuWait:
+    """State a blocked system call keeps between retries."""
+
+    deadline: int
+    done: int
+
+    def __init__(self) -> None:
+        self.deadline = 0
+        self.done = 0
+
+
+class TuMsg:
+    """A guest struct msghdr."""
+
+    name: int
+    namelen: int
+    control: int
+    controllen: int
+    bases: list[int]
+    lens: list[int]
+
+    def __init__(self) -> None:
+        self.name = 0
+        self.namelen = 0
+        self.control = 0
+        self.controllen = 0
+        self.bases = []
+        self.lens = []
+
+
+x_allow: bool = False
+# Every host socket, for tu_net_idle; dead entries are reused (the list is only changed in place).
+x_socks: list[TuFile] = []
+
+
+def tu_net_allow(on: bool) -> None:
+    global x_allow
+    x_allow = on
+
+
+def tu_net_handles(nr: int) -> bool:
+    if nr >= 41 and nr <= 55:
+        return True
+    if nr == 23 or nr == 213 or nr == 232 or nr == 233 or nr == 270 or nr == 281:
+        return True
+    return nr == 284 or nr == 288 or nr == 290 or nr == 291 or nr == 299 or nr == 307 or nr == 441
+
+
+def tu_int32(v: int) -> int:
+    return ((v & 4294967295) ^ 2147483648) - 2147483648
+
+
+# ------------------------------------------------------------------- readiness ---
+
+def tu_sock_ready(f: TuFile, mask: int) -> int:
+    tu_sock_settle(f)
+    s: TuNetState = f.net
+    r: int = 0
+    if s.domain == TU_AF_UNIX:
+        if not s.connected:
+            return 20
+        if f.pipe.count > 0 or f.pipe.writers == 0 or s.shut_rd:
+            r = 1
+        if f.pipe.writers == 0 or s.shut_rd:
+            r = r | TU_EPOLLRDHUP
+        if s.tx.count < TU_PIPE_SIZE or s.tx.readers == 0 or s.shut_wr:
+            r = r | 4
+        if (f.pipe.writers == 0 and s.tx.readers == 0) or (s.shut_rd and s.shut_wr):
+            r = r | 16
+    elif s.listening:
+        r = host_sock_poll(f.handle, 1) & 9
+    elif s.connecting:
+        r = 0
+    elif s.failed:
+        r = 21
+        if s.err != 0:
+            r = r | 8
+    elif s.kind == TU_SOCK_STREAM and not s.connected:
+        r = 20
+    elif not s.bound:
+        r = 4
+    else:
+        r = host_sock_poll(f.handle, 5) & 29
+        if s.err != 0:
+            r = r | 13
+        if (r & 1) != 0:
+            have: int = host_sock_available(f.handle)
+            # More queued than at the last look is an edge of its own.
+            if have > s.avail:
+                s.gen_in += 1
+                s.avail = have
+            # Readable with nothing queued is the peer's end of stream.
+            elif have == 0 and s.kind == TU_SOCK_STREAM and (mask & TU_EPOLLRDHUP) != 0:
+                r = r | TU_EPOLLRDHUP
+        if s.shut_rd:
+            r = r | 1 | TU_EPOLLRDHUP
+        if s.shut_wr:
+            r = r | 4
+        if (s.shut_rd and s.shut_wr) or (r & 16) != 0:
+            r = r | 16 | TU_EPOLLRDHUP
+    s.want = s.want | (mask & 5 & ~r)
+    return r
+
+
+def tu_ready(f: TuFile, mask: int, depth: int) -> int:
+    if f.kind == TU_F_SOCK:
+        return tu_sock_ready(f, mask)
+    r: int = 0
+    if f.kind == TU_F_PIPE_R:
+        if f.pipe.count > 0:
+            r = 1
+        if f.pipe.writers == 0:
+            r = r | 16
+        return r
+    if f.kind == TU_F_PIPE_W:
+        if f.pipe.count < TU_PIPE_SIZE:
+            r = 4
+        if f.pipe.readers == 0:
+            r = r | 8
+        return r
+    if f.kind == TU_F_EVENT:
+        if f.net.count != 0:
+            r = 1
+        if f.net.count != -2:
+            r = r | 4
+        return r
+    if f.kind == TU_F_EPOLL:
+        if depth >= 4:
+            return 0
+        for w in f.net.watches:
+            if w.file.refs > 0 and not w.off and tu_fired(w, tu_watch_report(w, depth + 1)) != 0:
+                return 1
+        return 0
+    return 5
+
+
+def tu_net_events(f: TuFile, events: int) -> int:
+    """poll bits (IN 1, OUT 4, ERR 8, HUP 16) of any open description."""
+    return tu_ready(f, events, 0) & (events | 24)
+
+
+def tu_net_idle(timeout_ms: int) -> bool:
+    handles: list[int] = []
+    events: list[int] = []
+    socks: list[TuFile] = []
+    live: int = 0
+    for f in x_socks:
+        if f.refs > 0:
+            live += 1
+            want: int = f.net.want & 5
+            if f.net.connecting:
+                want = want | 4
+            # A fresh or failed TCP socket always reports HUP: waiting on it would spin.
+            if f.net.failed or (f.net.kind == TU_SOCK_STREAM and not (f.net.connected or f.net.connecting or f.net.listening)):
+                want = 0
+            if want != 0:
+                handles.append(f.handle)
+                events.append(want)
+                socks.append(f)
+    if live == 0:
+        return False
+    # Capped, so that a readiness nobody recorded only delays the guest.
+    limit: int = 100
+    if timeout_ms >= 0:
+        limit = min(timeout_ms, 100)
+    if len(handles) == 0:
+        host_sleep_ms(min(limit, 10))
+        return True
+    host_sock_wait(handles, events, limit)
+    i: int = 0
+    while i < len(socks):
+        g: TuFile = socks[i]
+        g.net.want = g.net.want & ~host_sock_poll(g.handle, events[i])
+        i += 1
+    return True
+
+
+def tu_register(f: TuFile) -> None:
+    i: int = 0
+    while i < len(x_socks):
+        if x_socks[i].refs == 0:
+            x_socks[i] = f
+            return
+        i += 1
+    x_socks.append(f)
+
+
+# ------------------------------------------------------------- waiting helpers ---
+
+def tu_wait_more(wait: TuWait, ns: int) -> bool:
+    """Whether a call with timeout `ns` (negative = none, 0 = poll) still has to wait."""
+    if ns == 0:
+        return False
+    if ns < 0:
+        return True
+    if wait.deadline == 0:
+        wait.deadline = host_monotonic_ns() + ns
+        return True
+    return host_monotonic_ns() < wait.deadline
+
+
+def tu_timed(wait: TuWait, ns: int, result: int) -> int:
+    """Apply SO_RCVTIMEO or SO_SNDTIMEO to a result that would block."""
+    if result == TU_DEADLOCK and ns > 0 and not tu_wait_more(wait, ns):
+        return -TU_EAGAIN
+    return result
+
+
+def tu_nonblocking(f: TuFile, flags: int) -> bool:
+    return (flags & TU_MSG_DONTWAIT) != 0 or (f.flags & TU_O_NONBLOCK) != 0
+
+
+# -------------------------------------------------------------- guest memory ---
+
+def tu_iov(m: TuMem, iov: int, count: int, bases: list[int], lens: list[int]) -> int:
+    if count < 0 or count > 1024:
+        return -TU_EMSGSIZE
+    words: list[int] = []
+    if not tu_get_words(m, iov, 2 * count, words):
+        return -TU_EFAULT
+    total: int = 0
+    i: int = 0
+    while i < count:
+        length: int = words[2 * i + 1]
+        if length < 0:
+            return -TU_EINVAL
+        length = min(length, TU_NET_TOTAL_MAX - total)
+        total += length
+        bases.append(words[2 * i])
+        lens.append(length)
+        i += 1
+    return 0
+
+
+def tu_total(lens: list[int]) -> int:
+    total: int = 0
+    for length in lens:
+        total += min(length, TU_NET_TOTAL_MAX - total)
+    return total
+
+
+def tu_copy_iov(m: TuMem, bases: list[int], lens: list[int], skip: int, count: int, block: int, to_guest: bool) -> bool:
+    """Move `count` bytes between `block` and the vectors from offset `skip`; False on a bad
+    guest range. With `block` 0 the range is only checked."""
+    need: int = TU_PROT_R
+    if to_guest:
+        need = TU_PROT_W
+    done: int = 0
+    i: int = 0
+    while i < len(bases) and done < count:
+        length: int = lens[i]
+        if skip >= length:
+            skip -= length
+            i += 1
+            continue
+        take: int = min(length - skip, count - done)
+        if not tu_user_range(bases[i], length):
+            return False
+        at: int = bases[i] + skip
+        if not tu_accessible(m, at, take, need):
+            return False
+        moved: int = 0
+        while block != 0 and moved < take:
+            span: int = min(tu_span(m, at + moved, need), take - moved)
+            host: int = m.host_of(at + moved, need)
+            if to_guest:
+                mem.copy(host, block + done + moved, span)
+            else:
+                mem.copy(block + done + moved, host, span)
+            moved += span
+        done += take
+        skip = 0
+        i += 1
+    return True
+
+
+def tu_put_bytes(m: TuMem, addr: int, data: list[int], count: int) -> bool:
+    if not tu_accessible(m, addr, count, TU_PROT_W):
+        return False
+    i: int = 0
+    while i < count:
+        m.store(addr + i, 1, data[i])
+        i += 1
+    return True
+
+
+def tu_get_int(m: TuMem, addr: int) -> int:
+    """A checked int32."""
+    return tu_int32(m.load(addr, 4))
+
+
+# ------------------------------------------------------------------- addresses ---
+
+def tu_read_addr(m: TuMem, addr: int, length: int, out: TuSockAddr) -> int:
+    """A sockaddr_in or sockaddr_in6; returns the guest family or a negative errno."""
+    length = tu_int32(length)
+    if length < 2 or length > 128:
+        return -TU_EINVAL
+    if not tu_accessible(m, addr, length, TU_PROT_R):
+        return -TU_EFAULT
+    family: int = m.load(addr, 2)
+    at: int = 4
+    count: int = 4
+    if family == TU_AF_INET:
+        if length < 16:
+            return -TU_EINVAL
+        out.family = TU_SOCK_IP4
+    elif family == TU_AF_INET6:
+        if length < 24:
+            return -TU_EINVAL
+        out.family = TU_SOCK_IP6
+        at = 8
+        count = 16
+    else:
+        return family
+    out.port = m.load(addr + 2, 1) * 256 + m.load(addr + 3, 1)
+    out.ip = []
+    i: int = 0
+    while i < count:
+        out.ip.append(m.load(addr + at + i, 1))
+        i += 1
+    return family
+
+
+def tu_addr_bytes(domain: int, a: TuSockAddr) -> list[int]:
+    if domain == TU_AF_UNIX:
+        unix: list[int] = [1, 0]
+        return unix
+    size: int = 16
+    family: int = TU_AF_INET
+    at: int = 4
+    count: int = 4
+    if domain == TU_AF_INET6:
+        size = 28
+        family = TU_AF_INET6
+        at = 8
+        count = 16
+    out: list[int] = []
+    while len(out) < size:
+        out.append(0)
+    out[0] = family
+    out[2] = (a.port >> 8) & 255
+    out[3] = a.port & 255
+    i: int = 0
+    while i < count and i < len(a.ip):
+        out[at + i] = a.ip[i] & 255
+        i += 1
+    return out
+
+
+def tu_check_addr_out(m: TuMem, addr: int, lenptr: int) -> int:
+    """Validate an (address, value-result length) pair before anything is consumed."""
+    if addr == 0:
+        return 0
+    if not tu_accessible(m, lenptr, 4, TU_PROT_W) or not tu_accessible(m, lenptr, 4, TU_PROT_R):
+        return -TU_EFAULT
+    length: int = tu_get_int(m, lenptr)
+    if length < 0:
+        return -TU_EINVAL
+    if not tu_accessible(m, addr, min(length, 28), TU_PROT_W):
+        return -TU_EFAULT
+    return 0
+
+
+def tu_write_addr(m: TuMem, addr: int, lenptr: int, data: list[int]) -> int:
+    """`tu_check_addr_out` passed."""
+    if addr == 0:
+        return 0
+    length: int = tu_get_int(m, lenptr)
+    if not tu_put_bytes(m, addr, data, min(length, len(data))) or not tu_put(m, lenptr, 4, len(data)):
+        return -TU_EFAULT
+    return 0
+
+
+# ---------------------------------------------------------------- send, receive ---
+
+def tu_send(m: TuMem, f: TuFile, wait: TuWait, bases: list[int], lens: list[int], flags: int, has_to: bool, to: TuSockAddr) -> int:
+    """A datagram goes whole; a blocking stream send returns only when everything is out."""
+    total: int = tu_total(lens)
+    stream: bool = f.net.kind == TU_SOCK_STREAM
+    if not stream and total > TU_DGRAM_SEND_MAX:
+        return -TU_EMSGSIZE
+    done: int = 0
+    if stream and wait.done <= total:
+        done = wait.done
+    while True:
+        take: int = min(total - done, TU_NET_CHUNK)
+        block: int = mem.alloc(take + 1)
+        result: int = -TU_EFAULT
+        if tu_copy_iov(m, bases, lens, done, take, block, False):
+            result = tu_sock_send(f, block, take, flags, has_to, to)
+        mem.free(block)
+        if result == TU_DEADLOCK:
+            result = tu_timed(wait, f.net.snd_timeout, result)
+            if result == TU_DEADLOCK:
+                wait.done = done
+                return result
+        if result < 0:
+            wait.done = 0
+            if done > 0:
+                return done
+            return result
+        done += result
+        if done >= total or not stream or result == 0:
+            break
+        if result < take:
+            if tu_nonblocking(f, flags):
+                break
+            if f.net.snd_timeout > 0 and not tu_wait_more(wait, f.net.snd_timeout):
+                break
+            wait.done = done
+            return TU_DEADLOCK
+    wait.done = 0
+    return done
+
+
+def tu_recv(m: TuMem, f: TuFile, wait: TuWait, bases: list[int], lens: list[int], flags: int, peer: TuSockAddr, out: list[int]) -> int:
+    """`out` gets one element: the received msg_flags."""
+    if (flags & TU_MSG_OOB) != 0:
+        return -TU_EINVAL
+    total: int = tu_total(lens)
+    stream: bool = f.net.kind == TU_SOCK_STREAM
+    peek: bool = (flags & TU_MSG_PEEK) != 0
+    whole: bool = stream and not peek and (flags & TU_MSG_WAITALL) != 0 and not tu_nonblocking(f, flags)
+    if not whole:
+        total = min(total, TU_NET_CHUNK)
+    done: int = 0
+    if whole and wait.done <= total:
+        done = wait.done
+    out.append(0)
+    if stream and total == 0:
+        return 0
+    want: int = min(total - done, TU_NET_CHUNK)
+    if not tu_copy_iov(m, bases, lens, done, want, 0, True):
+        return -TU_EFAULT
+    block: int = mem.alloc(want + 1)
+    result: int = tu_sock_recv(f, block, want, flags, peer)
+    if result > 0:
+        tu_copy_iov(m, bases, lens, done, min(result, want), block, True)
+    mem.free(block)
+    if result == TU_DEADLOCK:
+        result = tu_timed(wait, f.net.rcv_timeout, result)
+        if result == TU_DEADLOCK:
+            wait.done = done
+            return result
+    if result < 0:
+        wait.done = 0
+        if done > 0:
+            return done
+        return result
+    if whole:
+        done += result
+        if result > 0 and done < total:
+            wait.done = done
+            return TU_DEADLOCK
+        wait.done = 0
+        return done
+    if not stream and result > total:
+        out[0] = TU_MSG_TRUNC
+        if (flags & TU_MSG_TRUNC) == 0:
+            return total
+    return result
+
+
+def tu_get_msg(m: TuMem, addr: int, out: TuMsg) -> int:
+    words: list[int] = []
+    if not tu_get_words(m, addr, 7, words):
+        return -TU_EFAULT
+    out.name = words[0]
+    out.namelen = tu_int32(words[1])
+    out.control = words[4]
+    out.controllen = words[5]
+    return tu_iov(m, words[2], words[3], out.bases, out.lens)
+
+
+def tu_sendmsg(m: TuMem, f: TuFile, wait: TuWait, addr: int, flags: int) -> int:
+    msg: TuMsg = TuMsg()
+    bad: int = tu_get_msg(m, addr, msg)
+    if bad < 0:
+        return bad
+    if (flags & TU_MSG_OOB) != 0:
+        return -TU_EOPNOTSUPP
+    if f.net.domain == TU_AF_UNIX and msg.controllen != 0:
+        # SCM_RIGHTS and friends: refused rather than silently dropped.
+        return -TU_EOPNOTSUPP
+    to: TuSockAddr = TuSockAddr()
+    has_to: bool = False
+    stream: bool = f.net.kind == TU_SOCK_STREAM
+    if stream and (flags & TU_MSG_FASTOPEN) != 0:
+        return -TU_EOPNOTSUPP
+    if not stream and msg.name != 0 and msg.namelen != 0 and f.net.domain != TU_AF_UNIX:
+        family: int = tu_read_addr(m, msg.name, msg.namelen, to)
+        if family < 0:
+            return family
+        if family != f.net.domain:
+            return -TU_EAFNOSUPPORT
+        has_to = True
+    return tu_send(m, f, wait, msg.bases, msg.lens, flags, has_to, to)
+
+
+def tu_recvmsg(m: TuMem, f: TuFile, wait: TuWait, addr: int, flags: int) -> int:
+    msg: TuMsg = TuMsg()
+    bad: int = tu_get_msg(m, addr, msg)
+    if bad < 0:
+        return bad
+    if not tu_accessible(m, addr, 56, TU_PROT_W):
+        return -TU_EFAULT
+    if msg.name != 0:
+        if msg.namelen < 0:
+            return -TU_EINVAL
+        if not tu_accessible(m, msg.name, min(msg.namelen, 28), TU_PROT_W):
+            return -TU_EFAULT
+    peer: TuSockAddr = TuSockAddr()
+    out: list[int] = []
+    result: int = tu_recv(m, f, wait, msg.bases, msg.lens, flags, peer, out)
+    if result < 0:
+        return result
+    if msg.name != 0:
+        used: int = 0
+        if f.net.kind == TU_SOCK_DGRAM and f.net.domain != TU_AF_UNIX:
+            data: list[int] = tu_addr_bytes(f.net.domain, peer)
+            used = len(data)
+            tu_put_bytes(m, msg.name, data, min(used, msg.namelen))
+        tu_put(m, addr + 8, 4, used)
+    tu_put(m, addr + 40, 8, 0)
+    tu_put(m, addr + 48, 4, out[0])
+    return result
+
+
+def tu_mmsg(m: TuMem, f: TuFile, wait: TuWait, addr: int, count: int, flags: int, sending: bool) -> int:
+    """sendmmsg and recvmmsg: only the first message may block."""
+    count = min(count & 4294967295, 1024)
+    if not tu_user_range(addr, count * 64):
+        return -TU_EFAULT
+    done: int = 0
+    while done < count:
+        at: int = addr + done * 64
+        if not tu_accessible(m, at, 64, TU_PROT_W):
+            if done > 0:
+                return done
+            return -TU_EFAULT
+        how: int = flags & ~65536
+        if done > 0:
+            how = how | TU_MSG_DONTWAIT
+        result: int = 0
+        if sending:
+            result = tu_sendmsg(m, f, wait, at, how)
+        else:
+            result = tu_recvmsg(m, f, wait, at, how)
+        if result < 0:
+            if done > 0:
+                return done
+            return result
+        tu_put(m, at + 56, 4, result)
+        done += 1
+    return done
+
+
+# ------------------------------------------------------------------ socket calls ---
+
+def tu_new_sock(fds: TuFds, domain: int, kind: int, protocol: int, handle: int, nonblock: bool) -> TuFile:
+    flags: int = TU_O_RDWR
+    if nonblock:
+        flags = flags | TU_O_NONBLOCK
+    f: TuFile = TuFile(TU_F_SOCK, handle, flags)
+    f.net.domain = domain
+    f.net.kind = kind
+    f.net.protocol = protocol
+    f.ino = fds.next_ino
+    fds.next_ino += 1
+    return f
+
+
+def tu_socket(fds: TuFds, domain: int, kind: int, protocol: int) -> int:
+    domain = tu_int32(domain)
+    kind = tu_int32(kind)
+    protocol = tu_int32(protocol)
+    if (kind & ~(15 | TU_SOCK_NONBLOCK | TU_SOCK_CLOEXEC)) != 0:
+        return -TU_EINVAL
+    base: int = kind & 15
+    if domain != TU_AF_UNIX and domain != TU_AF_INET and domain != TU_AF_INET6:
+        return -TU_EAFNOSUPPORT
+    if domain != TU_AF_UNIX and not x_allow:
+        return -TU_EACCES
+    if base == 3 and domain != TU_AF_UNIX:
+        return -TU_EPERM
+    if base != TU_SOCK_STREAM and base != TU_SOCK_DGRAM:
+        return -TU_ESOCKTNOSUPPORT
+    usual: int = 6
+    if base == TU_SOCK_DGRAM:
+        usual = 17
+    if domain == TU_AF_UNIX:
+        usual = 1
+    if protocol != 0 and protocol != usual:
+        return -TU_EPROTONOSUPPORT
+    if fds.free_slot(0) < 0:
+        return -TU_EMFILE
+    handle: int = -1
+    if domain != TU_AF_UNIX:
+        family: int = TU_SOCK_IP4
+        if domain == TU_AF_INET6:
+            family = TU_SOCK_IP6
+        handle = host_sock_open(family, base)
+        if handle < 0:
+            return handle
+        if protocol == 0:
+            protocol = usual
+    f: TuFile = tu_new_sock(fds, domain, base, protocol, handle, (kind & TU_SOCK_NONBLOCK) != 0)
+    if domain != TU_AF_UNIX:
+        tu_register(f)
+    return fds.add(f, 0, (kind & TU_SOCK_CLOEXEC) != 0)
+
+
+def tu_socketpair(m: TuMem, fds: TuFds, domain: int, kind: int, protocol: int, addr: int) -> int:
+    domain = tu_int32(domain)
+    kind = tu_int32(kind)
+    protocol = tu_int32(protocol)
+    if (kind & ~(15 | TU_SOCK_NONBLOCK | TU_SOCK_CLOEXEC)) != 0:
+        return -TU_EINVAL
+    base: int = kind & 15
+    # AF_UNIX streams and datagrams.
+    if domain != TU_AF_UNIX or (base != TU_SOCK_STREAM and base != TU_SOCK_DGRAM):
+        return -TU_EOPNOTSUPP
+    if protocol != 0 and protocol != 1:
+        return -TU_EPROTONOSUPPORT
+    if not tu_accessible(m, addr, 8, TU_PROT_W):
+        return -TU_EFAULT
+    first: int = fds.free_slot(0)
+    if first < 0 or fds.free_slot(first + 1) < 0:
+        return -TU_EMFILE
+    nonblock: bool = (kind & TU_SOCK_NONBLOCK) != 0
+    a: TuFile = tu_new_sock(fds, TU_AF_UNIX, base, 0, -1, nonblock)
+    b: TuFile = tu_new_sock(fds, TU_AF_UNIX, base, 0, -1, nonblock)
+    a.pipe.block = mem.alloc(TU_PIPE_SIZE)
+    a.net.tx.block = mem.alloc(TU_PIPE_SIZE)
+    a.pipe.readers = 1
+    a.pipe.writers = 1
+    a.net.tx.readers = 1
+    a.net.tx.writers = 1
+    b.pipe = a.net.tx
+    b.net.tx = a.pipe
+    a.net.connected = True
+    b.net.connected = True
+    cloexec: bool = (kind & TU_SOCK_CLOEXEC) != 0
+    x: int = fds.add(a, 0, cloexec)
+    y: int = fds.add(b, 0, cloexec)
+    tu_put(m, addr, 8, x | (y << 32))
+    return 0
+
+
+def tu_connect(m: TuMem, f: TuFile, wait: TuWait, addr: int, length: int) -> int:
+    to: TuSockAddr = TuSockAddr()
+    if f.net.domain == TU_AF_UNIX:
+        # No path based AF_UNIX server can exist.
+        if f.net.connected:
+            return -TU_EISCONN
+        if not tu_accessible(m, addr, max(2, min(tu_int32(length), 110)), TU_PROT_R):
+            return -TU_EFAULT
+        return -TU_ENOENT
+    family: int = tu_read_addr(m, addr, length, to)
+    if family < 0:
+        return family
+    stream: bool = f.net.kind == TU_SOCK_STREAM
+    if family == 0 and not stream:
+        f.net.connected = False
+        return 0
+    if family != f.net.domain:
+        return -TU_EAFNOSUPPORT
+    tu_sock_settle(f)
+    if f.net.listening:
+        return -TU_EISCONN
+    if f.net.connecting:
+        if (f.flags & TU_O_NONBLOCK) != 0:
+            return -TU_EALREADY
+        if f.net.snd_timeout > 0 and not tu_wait_more(wait, f.net.snd_timeout):
+            return -TU_EINPROGRESS
+        return TU_DEADLOCK
+    if f.net.unreported:
+        # The outcome of the connect that was still running at the last call.
+        f.net.unreported = False
+        if f.net.connected:
+            return 0
+        error: int = tu_sock_take_error(f)
+        if error == 0:
+            error = TU_ECONNREFUSED
+        return -error
+    if stream and f.net.connected:
+        return -TU_EISCONN
+    f.net.failed = False
+    f.net.err = 0
+    result: int = host_sock_connect(f.handle, to)
+    if result == -TU_EINPROGRESS or result == -TU_EAGAIN:
+        f.net.bound = True
+        f.net.connecting = True
+        f.net.unreported = True
+        if (f.flags & TU_O_NONBLOCK) != 0:
+            return -TU_EINPROGRESS
+        if f.net.snd_timeout > 0:
+            tu_wait_more(wait, f.net.snd_timeout)
+        return TU_DEADLOCK
+    if result < 0:
+        return result
+    f.net.bound = True
+    f.net.connected = True
+    return 0
+
+
+def tu_bind(m: TuMem, f: TuFile, addr: int, length: int) -> int:
+    a: TuSockAddr = TuSockAddr()
+    if f.net.domain == TU_AF_UNIX:
+        return -TU_EACCES
+    family: int = tu_read_addr(m, addr, length, a)
+    if family < 0:
+        return family
+    if family != f.net.domain:
+        return -TU_EAFNOSUPPORT
+    if f.net.bound:
+        return -TU_EINVAL
+    result: int = host_sock_bind(f.handle, a)
+    if result < 0:
+        return result
+    f.net.bound = True
+    return 0
+
+
+def tu_listen(f: TuFile, backlog: int) -> int:
+    if f.net.domain == TU_AF_UNIX:
+        return -TU_EINVAL
+    if f.net.kind != TU_SOCK_STREAM:
+        return -TU_EOPNOTSUPP
+    if f.net.connected or f.net.connecting:
+        return -TU_EINVAL
+    if not f.net.bound:
+        # Linux picks an address; not every host does.
+        any: TuSockAddr = TuSockAddr()
+        count: int = 4
+        if f.net.domain == TU_AF_INET6:
+            any.family = TU_SOCK_IP6
+            count = 16
+        while len(any.ip) < count:
+            any.ip.append(0)
+        bound: int = host_sock_bind(f.handle, any)
+        if bound < 0:
+            return bound
+        f.net.bound = True
+    result: int = host_sock_listen(f.handle, max(0, min(tu_int32(backlog), 4096)))
+    if result < 0:
+        return result
+    f.net.listening = True
+    return 0
+
+
+def tu_accept(m: TuMem, fds: TuFds, f: TuFile, wait: TuWait, addr: int, lenptr: int, flags: int) -> int:
+    flags = tu_int32(flags)
+    if (flags & ~(TU_SOCK_NONBLOCK | TU_SOCK_CLOEXEC)) != 0:
+        return -TU_EINVAL
+    if f.net.kind != TU_SOCK_STREAM:
+        return -TU_EOPNOTSUPP
+    if not f.net.listening or f.net.shut_rd:
+        return -TU_EINVAL
+    bad: int = tu_check_addr_out(m, addr, lenptr)
+    if bad < 0:
+        return bad
+    if fds.free_slot(0) < 0:
+        return -TU_EMFILE
+    peer: TuSockAddr = TuSockAddr()
+    handle: int = host_sock_accept(f.handle, peer)
+    if handle == -TU_EAGAIN:
+        f.net.want = f.net.want | 1
+        f.net.gen_in += 1
+        return tu_timed(wait, f.net.rcv_timeout, tu_block(f, 0))
+    if handle < 0:
+        return handle
+    g: TuFile = tu_new_sock(fds, f.net.domain, TU_SOCK_STREAM, f.net.protocol, handle, (flags & TU_SOCK_NONBLOCK) != 0)
+    # Edge triggered: report the listener again while more connections wait.
+    f.net.gen_in += 1
+    g.net.connected = True
+    g.net.bound = True
+    tu_register(g)
+    result: int = fds.add(g, 0, (flags & TU_SOCK_CLOEXEC) != 0)
+    tu_write_addr(m, addr, lenptr, tu_addr_bytes(f.net.domain, peer))
+    return result
+
+
+def tu_shutdown(f: TuFile, how: int) -> int:
+    how = tu_int32(how)
+    if how < 0 or how > 2:
+        return -TU_EINVAL
+    tu_sock_settle(f)
+    rd: bool = how != 1
+    wr: bool = how != 0
+    if f.net.domain == TU_AF_UNIX:
+        if not f.net.connected:
+            return -TU_ENOTCONN
+        tu_unix_shutdown(f, rd, wr)
+        return 0
+    if f.net.kind == TU_SOCK_STREAM and not f.net.connected and not f.net.listening and not f.net.connecting:
+        return -TU_ENOTCONN
+    if f.net.kind == TU_SOCK_DGRAM and not f.net.connected:
+        return -TU_ENOTCONN
+    result: int = host_sock_shutdown(f.handle, how)
+    if result < 0:
+        return result
+    if rd:
+        f.net.shut_rd = True
+        f.net.gen_in += 1
+    if wr:
+        f.net.shut_wr = True
+        f.net.gen_out += 1
+    return 0
+
+
+def tu_getname(m: TuMem, f: TuFile, addr: int, lenptr: int, peer: bool) -> int:
+    tu_sock_settle(f)
+    if peer and not f.net.connected:
+        return -TU_ENOTCONN
+    if addr == 0:
+        return -TU_EFAULT
+    bad: int = tu_check_addr_out(m, addr, lenptr)
+    if bad < 0:
+        return bad
+    a: TuSockAddr = TuSockAddr()
+    if f.net.domain != TU_AF_UNIX:
+        status: int = host_sock_name(f.handle, peer, a)
+        if status < 0:
+            if peer or f.net.bound:
+                return status
+            a = TuSockAddr()
+    return tu_write_addr(m, addr, lenptr, tu_addr_bytes(f.net.domain, a))
+
+
+# --------------------------------------------------------------------- options ---
+
+def tu_option_class(level: int, name: int) -> int:
+    """0 unknown, 1 passed to the host, 2 accepted and only remembered."""
+    if level == 1:
+        # REUSEADDR, BROADCAST, SNDBUF, RCVBUF, KEEPALIVE, LINGER.
+        if name == 2 or name == 6 or name == 7 or name == 8 or name == 9 or name == 13:
+            return 1
+        # DONTROUTE, OOBINLINE, PRIORITY, REUSEPORT, SNDBUFFORCE, RCVBUFFORCE, BUSY_POLL.
+        if name == 5 or name == 10 or name == 12 or name == 15 or name == 32 or name == 33 or name == 46:
+            return 2
+    elif level == 6:
+        # TCP_NODELAY.
+        if name == 1:
+            return 1
+        # CORK, KEEPIDLE, KEEPINTVL, KEEPCNT, DEFER_ACCEPT, QUICKACK, USER_TIMEOUT.
+        if name == 3 or name == 4 or name == 5 or name == 6 or name == 9 or name == 12 or name == 18:
+            return 2
+    elif level == 0:
+        # IP_TOS, IP_TTL, IP_RECVERR.
+        if name == 1 or name == 2 or name == 11:
+            return 2
+    elif level == 41:
+        # IPV6_V6ONLY; IPV6_RECVERR.
+        if name == 26:
+            return 1
+        if name == 25:
+            return 2
+    return 0
+
+
+def tu_setsockopt(m: TuMem, f: TuFile, level: int, name: int, addr: int, length: int) -> int:
+    level = tu_int32(level)
+    name = tu_int32(name)
+    length = tu_int32(length)
+    if length < 0:
+        return -TU_EINVAL
+    # SO_RCVTIMEO 20 / 66, SO_SNDTIMEO 21 / 67: kept here, host sockets never block.
+    if level == 1 and (name == 20 or name == 21 or name == 66 or name == 67):
+        if length < 16:
+            return -TU_EINVAL
+        words: list[int] = []
+        if not tu_get_words(m, addr, 2, words):
+            return -TU_EFAULT
+        if words[1] < 0 or words[1] >= 1000000:
+            return -33
+        ns: int = 0
+        if words[0] > 0 or words[1] > 0:
+            ns = max(0, min(words[0], 1000000000)) * 1000000000 + words[1] * 1000
+        if name == 20 or name == 66:
+            f.net.rcv_timeout = ns
+        else:
+            f.net.snd_timeout = ns
+        return 0
+    how: int = tu_option_class(level, name)
+    if how == 0:
+        return -TU_ENOPROTOOPT
+    if length < 4:
+        return -TU_EINVAL
+    if not tu_accessible(m, addr, min(length, 8), TU_PROT_R):
+        return -TU_EFAULT
+    value: int = tu_get_int(m, addr)
+    passed: int = value
+    if level == 1 and name == 13:
+        if length < 8 or not tu_accessible(m, addr + 4, 4, TU_PROT_R):
+            return -TU_EINVAL
+        seconds: int = tu_get_int(m, addr + 4)
+        passed = -1
+        if value != 0:
+            passed = max(0, min(seconds, 65535))
+    if how == 1 and f.net.domain != TU_AF_UNIX:
+        status: int = host_sock_setopt(f.handle, level, name, passed)
+        # Buffer sizes are only hints.
+        if status < 0 and name != 7 and name != 8:
+            return status
+    key: int = level * 1000 + name
+    i: int = 0
+    while i < len(f.net.opt_keys):
+        if f.net.opt_keys[i] == key:
+            f.net.opt_values[i] = value
+            return 0
+        i += 1
+    f.net.opt_keys.append(key)
+    f.net.opt_values.append(value)
+    return 0
+
+
+def tu_getsockopt(m: TuMem, f: TuFile, level: int, name: int, addr: int, lenptr: int) -> int:
+    level = tu_int32(level)
+    name = tu_int32(name)
+    if not tu_accessible(m, lenptr, 4, TU_PROT_R) or not tu_accessible(m, lenptr, 4, TU_PROT_W):
+        return -TU_EFAULT
+    length: int = tu_get_int(m, lenptr)
+    if length < 0:
+        return -TU_EINVAL
+    size: int = 4
+    if level == 1 and (name == 20 or name == 21 or name == 66 or name == 67):
+        size = 16
+    elif level == 1 and name == 13:
+        size = 8
+    # Checked before SO_ERROR is consumed.
+    if not tu_accessible(m, addr, min(length, size), TU_PROT_W):
+        return -TU_EFAULT
+    value: int = 0
+    second: int = 0
+    found: bool = True
+    if level == 1 and name == 4:
+        tu_sock_settle(f)
+        value = tu_sock_take_error(f)
+    elif level == 1 and name == 3:
+        value = f.net.kind
+    elif level == 1 and name == 39:
+        value = f.net.domain
+    elif level == 1 and name == 38:
+        value = f.net.protocol
+    elif level == 1 and name == 30:
+        if f.net.listening:
+            value = 1
+    elif size == 16:
+        ns: int = f.net.rcv_timeout
+        if name == 21 or name == 67:
+            ns = f.net.snd_timeout
+        value = ns // 1000000000
+        second = ns % 1000000000 // 1000
+    elif tu_option_class(level, name) != 0:
+        if level == 1 and (name == 7 or name == 8):
+            value = 212992
+        key: int = level * 1000 + name
+        i: int = 0
+        while i < len(f.net.opt_keys):
+            if f.net.opt_keys[i] == key:
+                value = f.net.opt_values[i]
+            i += 1
+    else:
+        found = False
+    if not found:
+        return -TU_ENOPROTOOPT
+    count: int = min(length, size)
+    i: int = 0
+    while i < count:
+        part: int = value
+        shift: int = i
+        if size == 16 and i >= 8:
+            part = second
+            shift = i - 8
+        elif size != 16 and i >= 4:
+            part = second
+            shift = i - 4
+        tu_put(m, addr + i, 1, (part >> (8 * shift)) & 255)
+        i += 1
+    tu_put(m, lenptr, 4, count)
+    return 0
+
+
+# ----------------------------------------------------------------------- ioctl ---
+
+def tu_net_ioctl(m: TuMem, fds: TuFds, fd: int, request: int, addr: int) -> int:
+    """FIONREAD, FIONBIO, FIOCLEX and FIONCLEX of a descriptor; -ENOTTY for anything else."""
+    fd = fd & 4294967295
+    request = request & 4294967295
+    if not fds.open(fd):
+        return -TU_EBADF
+    f: TuFile = fds.get(fd)
+    if request == 21585 or request == 21584:
+        fds.cloexec[fd] = request == 21585
+        return 0
+    if request == 21537:
+        if not tu_accessible(m, addr, 4, TU_PROT_R):
+            return -TU_EFAULT
+        if tu_get_int(m, addr) != 0:
+            f.flags = f.flags | TU_O_NONBLOCK
+        else:
+            f.flags = f.flags & ~TU_O_NONBLOCK
+        return 0
+    if request != 21531:
+        return -TU_ENOTTY
+    count: int = 0
+    if f.kind == TU_F_PIPE_R or f.kind == TU_F_PIPE_W:
+        count = f.pipe.count
+    elif f.kind == TU_F_FILE:
+        count = max(0, tu_file_size(f) - f.pos)
+    elif f.kind != TU_F_SOCK:
+        return -TU_ENOTTY
+    elif f.net.listening:
+        return -TU_EINVAL
+    elif f.net.domain == TU_AF_UNIX:
+        if f.net.connected:
+            count = f.pipe.count
+    else:
+        count = host_sock_available(f.handle)
+        if count < 0:
+            return count
+    if not tu_accessible(m, addr, 4, TU_PROT_W):
+        return -TU_EFAULT
+    tu_put(m, addr, 4, min(count, 2147483647))
+    return 0
+
+
+# ----------------------------------------------------------------------- epoll ---
+
+def tu_gen_in(f: TuFile) -> int:
+    if f.kind == TU_F_PIPE_R:
+        return f.pipe.wgen
+    if f.kind == TU_F_SOCK and f.net.domain == TU_AF_UNIX:
+        return f.pipe.wgen
+    return f.net.gen_in
+
+
+def tu_gen_out(f: TuFile) -> int:
+    if f.kind == TU_F_PIPE_W:
+        return f.pipe.rgen
+    if f.kind == TU_F_SOCK and f.net.domain == TU_AF_UNIX:
+        return f.net.tx.rgen
+    return f.net.gen_out
+
+
+def tu_watch_report(w: TuWatch, depth: int) -> int:
+    return tu_ready(w.file, w.events, depth) & (w.events | TU_EPOLLERR | TU_EPOLLHUP)
+
+
+def tu_fired(w: TuWatch, report: int) -> int:
+    """What a wait would deliver for `report`; `w` is not changed."""
+    if report == 0:
+        return 0
+    if (w.events & TU_EPOLLET) == 0:
+        return report
+    fire: int = report & ~w.seen
+    if tu_gen_in(w.file) != w.gen_in:
+        fire = fire | (report & TU_EPOLLIN)
+    if tu_gen_out(w.file) != w.gen_out:
+        fire = fire | (report & TU_EPOLLOUT)
+    if fire != 0:
+        return report
+    return 0
+
+
+def tu_seen(w: TuWatch, report: int) -> None:
+    w.seen = report
+    w.gen_in = tu_gen_in(w.file)
+    w.gen_out = tu_gen_out(w.file)
+
+
+def tu_prune(e: TuFile) -> None:
+    """Forget the descriptions whose last descriptor was closed."""
+    i: int = 0
+    while i < len(e.net.watches):
+        if e.net.watches[i].file.refs > 0:
+            i += 1
+            continue
+        last: TuWatch = e.net.watches.pop()
+        if i < len(e.net.watches):
+            e.net.watches[i] = last
+
+
+def tu_reaches(f: TuFile, target: TuFile, depth: int) -> bool:
+    if f is target:
+        return True
+    if f.kind != TU_F_EPOLL:
+        return False
+    if depth >= 4:
+        return True
+    for w in f.net.watches:
+        if w.file.refs > 0 and tu_reaches(w.file, target, depth + 1):
+            return True
+    return False
+
+
+def tu_epoll_create(fds: TuFds, flags: int) -> int:
+    if (flags & ~TU_SOCK_CLOEXEC) != 0:
+        return -TU_EINVAL
+    e: TuFile = TuFile(TU_F_EPOLL, 0, TU_O_RDWR)
+    e.ino = fds.next_ino
+    fds.next_ino += 1
+    return fds.add(e, 0, flags != 0)
+
+
+def tu_epoll_ctl(m: TuMem, fds: TuFds, epfd: int, op: int, fd: int, addr: int) -> int:
+    epfd = epfd & 4294967295
+    fd = fd & 4294967295
+    op = tu_int32(op)
+    events: int = 0
+    data: int = 0
+    if op != 2:
+        if not tu_accessible(m, addr, 12, TU_PROT_R):
+            return -TU_EFAULT
+        events = m.load(addr, 4)
+        data = m.load(addr + 4, 8)
+    if not fds.open(epfd) or not fds.open(fd):
+        return -TU_EBADF
+    e: TuFile = fds.get(epfd)
+    f: TuFile = fds.get(fd)
+    if f.kind == TU_F_FILE or f.kind == TU_F_DIR or f.kind == TU_F_DEV:
+        return -TU_EPERM
+    if e.kind != TU_F_EPOLL or e is f:
+        return -TU_EINVAL
+    tu_prune(e)
+    at: int = -1
+    i: int = 0
+    while i < len(e.net.watches):
+        if e.net.watches[i].fd == fd and e.net.watches[i].file is f:
+            at = i
+        i += 1
+    if op == 1:
+        if at >= 0:
+            return -TU_EEXIST
+        if f.kind == TU_F_EPOLL and tu_reaches(f, e, 0):
+            return -TU_ELOOP
+        e.net.watches.append(TuWatch(fd, f, events, data))
+        return 0
+    if op != 2 and op != 3:
+        return -TU_EINVAL
+    if at < 0:
+        return -TU_ENOENT
+    if op == 3:
+        e.net.watches[at] = TuWatch(fd, f, events, data)
+        return 0
+    last: TuWatch = e.net.watches.pop()
+    if at < len(e.net.watches):
+        e.net.watches[at] = last
+    return 0
+
+
+def tu_epoll_wait(m: TuMem, fds: TuFds, wait: TuWait, epfd: int, addr: int, limit: int, ns: int) -> int:
+    """`ns` is the timeout, negative for none."""
+    epfd = epfd & 4294967295
+    limit = tu_int32(limit)
+    if not fds.open(epfd):
+        return -TU_EBADF
+    e: TuFile = fds.get(epfd)
+    if e.kind != TU_F_EPOLL or limit <= 0 or limit > 178956970:
+        return -TU_EINVAL
+    if not tu_user_range(addr, limit * 12):
+        return -TU_EFAULT
+    tu_prune(e)
+    count: int = len(e.net.watches)
+    chosen: list[int] = []
+    reports: list[int] = []
+    k: int = 0
+    while k < count and len(chosen) < limit:
+        i: int = (e.net.cursor + k) % count
+        w: TuWatch = e.net.watches[i]
+        if not w.off:
+            report: int = tu_watch_report(w, 1)
+            if tu_fired(w, report) != 0:
+                chosen.append(i)
+                reports.append(report)
+            else:
+                tu_seen(w, report)
+        k += 1
+    n: int = len(chosen)
+    if n > 0:
+        if not tu_accessible(m, addr, n * 12, TU_PROT_W):
+            return -TU_EFAULT
+        j: int = 0
+        while j < n:
+            x: TuWatch = e.net.watches[chosen[j]]
+            tu_put(m, addr + 12 * j, 4, reports[j])
+            tu_put(m, addr + 12 * j + 4, 8, x.data)
+            tu_seen(x, reports[j])
+            if (x.events & TU_EPOLLONESHOT) != 0:
+                x.off = True
+            j += 1
+        # The next wait starts after the last one delivered, so none starves.
+        e.net.cursor = (chosen[n - 1] + 1) % count
+        return n
+    if tu_wait_more(wait, ns):
+        return TU_DEADLOCK
+    return 0
+
+
+def tu_ms_ns(ms: int) -> int:
+    ms = tu_int32(ms)
+    if ms < 0:
+        return -1
+    return ms * 1000000
+
+
+def tu_timeout_ns(m: TuMem, addr: int, unit: int) -> int:
+    """A timeval (unit 1000) or timespec (unit 1) as ns; -1 for NULL, else a negative errno
+    below -1."""
+    if addr == 0:
+        return -1
+    words: list[int] = []
+    if not tu_get_words(m, addr, 2, words):
+        return -TU_EFAULT
+    if words[0] < 0 or words[1] < 0 or words[1] >= 1000000000:
+        return -TU_EINVAL
+    return min(words[0], 1000000000) * 1000000000 + words[1] * unit
+
+
+# ---------------------------------------------------------------------- select ---
+
+def tu_select(m: TuMem, fds: TuFds, wait: TuWait, nfds: int, readfds: int, writefds: int, exceptfds: int, timeout: int, unit: int) -> int:
+    nfds = tu_int32(nfds)
+    if nfds < 0:
+        return -TU_EINVAL
+    nfds = min(nfds, 1024)
+    ns: int = tu_timeout_ns(m, timeout, unit)
+    if timeout != 0 and ns < 0:
+        return ns
+    size: int = (nfds + 63) // 64 * 8
+    sets: list[int] = [readfds, writefds, exceptfds]
+    # The three sets back to back: `size` bytes each.
+    wanted: list[int] = []
+    found: list[int] = []
+    for addr in sets:
+        if addr != 0 and (not tu_accessible(m, addr, size, TU_PROT_R) or not tu_accessible(m, addr, size, TU_PROT_W)):
+            return -TU_EFAULT
+        i: int = 0
+        while i < size:
+            b: int = 0
+            if addr != 0:
+                b = m.load(addr + i, 1)
+            wanted.append(b)
+            found.append(0)
+            i += 1
+    count: int = 0
+    fd: int = 0
+    while fd < nfds:
+        at: int = fd // 8
+        bit: int = 1 << (fd % 8)
+        r: bool = (wanted[at] & bit) != 0
+        w: bool = (wanted[size + at] & bit) != 0
+        x: bool = (wanted[2 * size + at] & bit) != 0
+        if r or w or x:
+            if not fds.open(fd):
+                return -TU_EBADF
+            mask: int = 0
+            if r:
+                mask = 1
+            if w:
+                mask = mask | 4
+            ready: int = tu_net_events(fds.get(fd), mask)
+            if r and (ready & 25) != 0:
+                found[at] = found[at] | bit
+                count += 1
+            if w and (ready & 12) != 0:
+                found[size + at] = found[size + at] | bit
+                count += 1
+        fd += 1
+    if count == 0 and tu_wait_more(wait, ns):
+        return TU_DEADLOCK
+    k: int = 0
+    while k < 3:
+        if sets[k] != 0:
+            j: int = 0
+            while j < size:
+                tu_put(m, sets[k] + j, 1, found[k * size + j])
+                j += 1
+        k += 1
+    # select (not pselect6) reports the time left.
+    if unit == 1000 and timeout != 0:
+        left: int = 0
+        if count > 0:
+            left = ns
+            if wait.deadline != 0:
+                left = max(0, wait.deadline - host_monotonic_ns())
+        words: list[int] = [left // 1000000000, left % 1000000000 // 1000]
+        tu_put_words(m, timeout, words)
+    return count
+
+
+# --------------------------------------------------------------------- eventfd ---
+
+def tu_eventfd(fds: TuFds, initial: int, flags: int) -> int:
+    # EFD_SEMAPHORE 1, EFD_NONBLOCK, EFD_CLOEXEC.
+    if (flags & ~(1 | TU_SOCK_NONBLOCK | TU_SOCK_CLOEXEC)) != 0:
+        return -TU_EINVAL
+    f: TuFile = TuFile(TU_F_EVENT, 0, TU_O_RDWR | (flags & TU_SOCK_NONBLOCK))
+    f.net.count = initial & 4294967295
+    f.net.semaphore = (flags & 1) != 0
+    f.ino = fds.next_ino
+    fds.next_ino += 1
+    return fds.add(f, 0, (flags & TU_SOCK_CLOEXEC) != 0)
+
+
+# ------------------------------------------------------------------- dispatcher ---
+
+def tu_stream_io(m: TuMem, f: TuFile, wait: TuWait, nr: int, addr: int, count: int) -> int:
+    """read, write, readv and writev of a socket, which unlike the file layer can wait with a
+    timeout and finish a blocking send."""
+    bases: list[int] = []
+    lens: list[int] = []
+    if nr == 0 or nr == 1:
+        if count < 0 or not tu_user_range(addr, 0):
+            return -TU_EFAULT
+        bases.append(addr)
+        lens.append(min(count, TU_NET_TOTAL_MAX))
+    else:
+        bad: int = tu_iov(m, addr, count, bases, lens)
+        if bad == -TU_EMSGSIZE:
+            return -TU_EINVAL
+        if bad < 0:
+            return bad
+    if nr == 0 or nr == 19:
+        if tu_total(lens) == 0:
+            return 0
+        out: list[int] = []
+        result: int = tu_recv(m, f, wait, bases, lens, 0, TuSockAddr(), out)
+        return result
+    return tu_send(m, f, wait, bases, lens, 0, False, TuSockAddr())
+
+
+def tu_net_syscall(m: TuMem, fds: TuFds, wait: TuWait, nr: int, args: list[int]) -> int:
+    """The calls of `tu_net_handles`, plus ioctl and read/write/readv/writev on a socket."""
+    a: list[int] = []
+    for value in args:
+        a.append(value)
+    while len(a) < 6:
+        a.append(0)
+    if nr == 41:
+        return tu_socket(fds, a[0], a[1], a[2])
+    if nr == 53:
+        return tu_socketpair(m, fds, a[0], a[1], a[2], a[3])
+    if nr == 23:
+        return tu_select(m, fds, wait, a[0], a[1], a[2], a[3], a[4], 1000)
+    if nr == 270:
+        return tu_select(m, fds, wait, a[0], a[1], a[2], a[3], a[4], 1)
+    if nr == 213:
+        if tu_int32(a[0]) <= 0:
+            return -TU_EINVAL
+        return tu_epoll_create(fds, 0)
+    if nr == 291:
+        return tu_epoll_create(fds, tu_int32(a[0]))
+    if nr == 233:
+        return tu_epoll_ctl(m, fds, a[0], a[1], a[2], a[3])
+    # epoll_wait and epoll_pwait (the signal mask is ignored).
+    if nr == 232 or nr == 281:
+        return tu_epoll_wait(m, fds, wait, a[0], a[1], a[2], tu_ms_ns(a[3]))
+    if nr == 441:
+        ns: int = tu_timeout_ns(m, a[3], 1)
+        if a[3] != 0 and ns < 0:
+            return ns
+        return tu_epoll_wait(m, fds, wait, a[0], a[1], a[2], ns)
+    if nr == 284:
+        return tu_eventfd(fds, a[0], 0)
+    if nr == 290:
+        return tu_eventfd(fds, a[0], tu_int32(a[1]))
+    if nr == 16:
+        return tu_net_ioctl(m, fds, a[0], a[1], a[2])
+    io: bool = nr == 0 or nr == 1 or nr == 19 or nr == 20
+    if not io and not tu_net_handles(nr):
+        return -TU_ENOSYS
+    fd: int = a[0] & 4294967295
+    if not fds.open(fd):
+        return -TU_EBADF
+    f: TuFile = fds.get(fd)
+    if f.kind != TU_F_SOCK:
+        if io:
+            return -TU_ENOSYS
+        return -TU_ENOTSOCK
+    if io:
+        return tu_stream_io(m, f, wait, nr, a[1], a[2])
+    if nr == 42:
+        return tu_connect(m, f, wait, a[1], a[2])
+    if nr == 43:
+        return tu_accept(m, fds, f, wait, a[1], a[2], 0)
+    if nr == 288:
+        return tu_accept(m, fds, f, wait, a[1], a[2], a[3])
+    if nr == 49:
+        return tu_bind(m, f, a[1], a[2])
+    if nr == 50:
+        return tu_listen(f, a[1])
+    if nr == 48:
+        return tu_shutdown(f, a[1])
+    if nr == 51 or nr == 52:
+        return tu_getname(m, f, a[1], a[2], nr == 52)
+    if nr == 54:
+        return tu_setsockopt(m, f, a[1], a[2], a[3], a[4])
+    if nr == 55:
+        return tu_getsockopt(m, f, a[1], a[2], a[3], a[4])
+    if nr == 46:
+        return tu_sendmsg(m, f, wait, a[1], tu_int32(a[2]))
+    if nr == 47:
+        return tu_recvmsg(m, f, wait, a[1], tu_int32(a[2]))
+    if nr == 307:
+        return tu_mmsg(m, f, wait, a[1], a[2], tu_int32(a[3]), True)
+    if nr == 299:
+        return tu_mmsg(m, f, wait, a[1], a[2], tu_int32(a[3]), False)
+    # sendto (44) and recvfrom (45).
+    count: int = a[2]
+    if count < 0 or not tu_user_range(a[1], 0):
+        return -TU_EFAULT
+    bases: list[int] = [a[1]]
+    lens: list[int] = [min(count, TU_NET_TOTAL_MAX)]
+    flags: int = tu_int32(a[3])
+    peer: TuSockAddr = TuSockAddr()
+    if nr == 44:
+        has_to: bool = False
+        # A stream ignores the address.
+        if a[4] != 0 and f.net.kind == TU_SOCK_DGRAM and f.net.domain != TU_AF_UNIX:
+            family: int = tu_read_addr(m, a[4], a[5], peer)
+            if family < 0:
+                return family
+            if family != f.net.domain:
+                return -TU_EAFNOSUPPORT
+            has_to = True
+        return tu_send(m, f, wait, bases, lens, flags, has_to, peer)
+    bad: int = tu_check_addr_out(m, a[4], a[5])
+    if bad < 0:
+        return bad
+    out: list[int] = []
+    result: int = tu_recv(m, f, wait, bases, lens, flags, peer, out)
+    if result >= 0 and a[4] != 0:
+        data: list[int] = []
+        if f.net.kind == TU_SOCK_DGRAM and f.net.domain != TU_AF_UNIX:
+            data = tu_addr_bytes(f.net.domain, peer)
+        tu_write_addr(m, a[4], a[5], data)
+    return result

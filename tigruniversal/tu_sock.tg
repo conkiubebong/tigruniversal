@@ -1,0 +1,6 @@
+"""Selects the socket backend (tigruniversal/docs/THREADS_NET.md)."""
+#if feature("linux-host")
+from tigruniversal.linux.tu_sock_linux import host_sock_open, host_sock_close, host_sock_connect, host_sock_bind, host_sock_listen, host_sock_accept, host_sock_send, host_sock_recv, host_sock_sendto, host_sock_recvfrom, host_sock_shutdown, host_sock_name, host_sock_setopt, host_sock_error, host_sock_available, host_sock_poll, host_sock_wait
+#else
+from tigruniversal.windows.tu_sock_windows import host_sock_open, host_sock_close, host_sock_connect, host_sock_bind, host_sock_listen, host_sock_accept, host_sock_send, host_sock_recv, host_sock_sendto, host_sock_recvfrom, host_sock_shutdown, host_sock_name, host_sock_setopt, host_sock_error, host_sock_available, host_sock_poll, host_sock_wait
+#endif

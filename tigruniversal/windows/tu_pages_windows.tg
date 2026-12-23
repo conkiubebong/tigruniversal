@@ -1,0 +1,24 @@
+"""Host blocks for guest memory on Windows: zeroed, and 0 instead of a trap when memory runs out."""
+@extern("C", dll="kernel32.dll")
+def GetProcessHeap() -> int:
+    pass
+
+
+@extern("C", dll="kernel32.dll")
+def HeapAlloc(heap: int, flags: u32, size: int) -> int:
+    pass
+
+
+@extern("C", dll="kernel32.dll")
+def HeapFree(heap: int, flags: u32, block: int) -> i32:
+    pass
+
+
+def tu_block_alloc(size: int) -> int:
+    """A zeroed block of `size` > 0 bytes, or 0."""
+    # HEAP_ZERO_MEMORY
+    return HeapAlloc(GetProcessHeap(), u32(8), size)
+
+
+def tu_block_free(block: int) -> None:
+    HeapFree(GetProcessHeap(), u32(0), block)

@@ -1,0 +1,31 @@
+# tigruniversal module map
+
+## Capabilities
+| Task | Import | Source |
+|---|---|---|
+| Load an ELF64 program into a guest process | `tu_load` | `tu_linux.tg` |
+| Mounted file system, pipes, processes for the guest | (through `tu_linux`) | `tu_vfs*.tg` |
+| Guest threads and futex | (through `tu_linux`) | `tu_linux.tg` |
+| Sockets, epoll, select, eventfd (off unless allowed) | `tu_net_allow` | `tu_net.tg`, `tu_sock.tg`, `*/tu_sock_*.tg` |
+| Block translator for faster execution | `p.cpu.engine = TU_ENGINE_DBT` | `tu_jit.tg` |
+| Guest calls into listed host DLL functions | `tu_ffi_load`, `tu_ffi_run_guest` | `tu_ffi*.tg` |
+| Parse and map PE32+ and Mach-O 64 files | `tu_pe_parse`, `tu_macho_parse` | `tu_pe*.tg`, `tu_macho*.tg` |
+| Run a loaded process (exit code of the guest) | `tu_run_guest` | `tu_linux.tg` |
+| Parse ELF64 headers and segments | `tu_elf_parse`, `TuElf` | `tu_elf64.tg` |
+| Execute x86-64 instructions (integer, MMX, SSE, SSE2, x87) | `tu_step`, `tu_run`, `TuCpu` | `tu_interp.tg` |
+| Guest address space with page permissions | `TuMem` | `tu_gmem.tg` |
+
+## Internal files
+| File | Role |
+|---|---|
+| `tu_types.tg` | CPU state, stop codes, permissions |
+| `tu_decode.tg` | instruction decoder |
+| `tu_fp_*.tg` | FP/SIMD/x87, cpuid; `tu_fp_host.tg` is the only host-ABI dependent part |
+| `tu_host.tg`, `tu_host_api.tg`, `tu_gmem_pages.tg` | OS-neutral interface; they select a backend |
+| `windows/`, `linux/` | the files with OS calls |
+
+## Dependencies
+None besides the Tigr compiler built-ins.
+
+## Not supported
+Parallel execution of guest threads (they share one host thread), AF_UNIX path sockets, SSE3 and later, AVX, running PE or Mach-O programs, ARM64 and Android hosts. The Linux x64 host works only in `--debug` builds without `dbt`.

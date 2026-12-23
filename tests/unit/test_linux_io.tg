@@ -1,0 +1,42 @@
+"""Byte-exact guest I/O: copies stdin to stdout with read/write, then writev to stdout and stderr.
+
+Run with binary stdin redirected; stdout must be stdin followed by stdin's first chunk again
+(via writev, split in two vectors), stderr the bytes 00 0A FF.
+"""
+import mem
+
+from tigruniversal.tu_types import TU_RAX, TU_RDI, TU_RSI, TU_RDX
+from tigruniversal.tu_linux import TuProc, tu_syscall
+
+def sys3(p: TuProc, nr: int, a: int, b: int, c: int) -> int:
+    p.cpu.regs[TU_RAX] = nr
+    p.cpu.regs[TU_RDI] = a
+    p.cpu.regs[TU_RSI] = b
+    p.cpu.regs[TU_RDX] = c
+    tu_syscall(p)
+    return p.cpu.regs[TU_RAX]
+
+p: TuProc = TuProc()
+p.m.map(65536, 8192, 3)
+buf: int = 65536
+first: int = 0
+while True:
+    n: int = sys3(p, 0, 0, buf, 4096)
+    if n <= 0:
+        break
+    if first == 0:
+        first = n
+        p.m.map(131072, 4096, 3)
+        i: int = 0
+        while i < n:
+            p.m.store(131072 + i, 1, p.m.load(buf + i, 1))
+            i += 1
+    sys3(p, 1, 1, buf, n)
+p.m.store(buf, 8, 131072)
+p.m.store(buf + 8, 8, 3)
+p.m.store(buf + 16, 8, 131075)
+p.m.store(buf + 24, 8, first - 3)
+if first > 3:
+    sys3(p, 20, 1, buf, 2)
+p.m.store(buf, 4, 16714240)
+sys3(p, 1, 2, buf, 3)

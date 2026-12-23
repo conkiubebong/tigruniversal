@@ -1,0 +1,8 @@
+import fs
+
+try:
+    data: list[int] = fs.read_bytes("no_such_file.bin")
+    print(len(data))
+except OSError as e:
+    print("caught OSError", e)
+print("end")

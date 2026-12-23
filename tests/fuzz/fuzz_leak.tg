@@ -1,0 +1,63 @@
+"""Minimal repro: does reassigning a global list release the old one? Prints committed MiB."""
+import mem
+
+class Item:
+    a: int
+
+    def __init__(self) -> None:
+        self.a = 0
+
+
+@extern("C", dll="kernel32.dll")
+def GetCurrentProcess() -> int:
+    pass
+
+
+@extern("C", dll="psapi.dll")
+def GetProcessMemoryInfo(process: int, counters: int, size: u32) -> i32:
+    pass
+
+
+def peak_mb() -> int:
+    c: int = mem.alloc(72)
+    mem.fill(c, 0, 72)
+    GetProcessMemoryInfo(GetCurrentProcess(), c, u32(72))
+    v: int = mem.read_u64(c + 64) // 1048576
+    mem.free(c)
+    return v
+
+
+def fresh() -> list[Item]:
+    out: list[Item] = []
+    none: Item = Item()
+    i: int = 0
+    while i < 8192:
+        out.append(none)
+        i += 1
+    return out
+
+
+slots: list[Item] = fresh()
+
+
+def reset() -> None:
+    global slots
+    slots = fresh()
+
+
+def main() -> None:
+    k: int = 0
+    while k <= 4000:
+        if k % 1000 == 0:
+            print("global reassigns " + str(k) + " peak commit MiB " + str(peak_mb()))
+        reset()
+        k += 1
+    k = 0
+    while k <= 4000:
+        local: list[Item] = fresh()
+        if k % 1000 == 0:
+            print("local lists " + str(k) + " peak commit MiB " + str(peak_mb()))
+        k += 1
+
+
+main()

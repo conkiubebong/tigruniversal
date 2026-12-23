@@ -1,0 +1,419 @@
+"""Guest address space: guest addresses are independent of host pointers.
+
+Single-threaded. Accessors never raise or trap on a bad guest address: they set `faulted` and
+`fault_addr`, and the caller turns that into TU_FAULT_PAGE.
+"""
+import mem
+
+from tigruniversal.tu_types import TU_PROT_R, TU_PROT_W, TU_PROT_X
+from tigruniversal.tu_gmem_pages import tu_block_alloc, tu_block_free
+
+TU_PAGE: int = 4096
+# Lowest and one-past-highest guest address a program may map.
+TU_ADDR_MIN: int = 65536
+TU_ADDR_MAX: int = 140737488355328
+# Quota for all mappings of one guest.
+TU_MEM_LIMIT: int = 536870912
+# A mapping is stored as regions of at most this size, so that splitting one (which copies the
+# pieces) costs a bounded amount however large the mapping is.
+TU_CHUNK: int = 1048576
+
+
+class TuRegion:
+    base: int
+    size: int
+    prot: int
+    host: int
+
+    def __init__(self, base: int, size: int, prot: int, host: int) -> None:
+        self.base = base
+        self.size = size
+        self.prot = prot
+        self.host = host
+
+
+class TuMem:
+    """`regions` is unordered; `keys` (bases, highest first) and `slots` (their indices) index it.
+
+    Highest-first because new mappings are mostly placed below the previous ones, so an insert
+    moves few entries.
+    """
+
+    regions: list[TuRegion]
+    keys: list[int]
+    slots: list[int]
+    last: int
+    used: int
+    faulted: bool
+    fault_addr: int
+
+    def __init__(self) -> None:
+        self.regions = []
+        self.keys = []
+        self.slots = []
+        self.last = 0
+        self.used = 0
+        self.faulted = False
+        self.fault_addr = 0
+
+    def position(self, addr: int) -> int:
+        """First position in `keys` whose base is at most `addr` (len(keys) if none)."""
+        lo: int = 0
+        hi: int = len(self.keys)
+        while lo < hi:
+            mid: int = (lo + hi) // 2
+            if self.keys[mid] <= addr:
+                hi = mid
+            else:
+                lo = mid + 1
+        return lo
+
+    def find(self, addr: int) -> int:
+        """Index of the region holding `addr`, or -1."""
+        i: int = self.last
+        if i < len(self.regions):
+            c: TuRegion = self.regions[i]
+            if addr >= c.base and addr - c.base < c.size:
+                return i
+        k: int = self.position(addr)
+        if k >= len(self.keys):
+            return -1
+        slot: int = self.slots[k]
+        r: TuRegion = self.regions[slot]
+        if addr - r.base >= r.size:
+            return -1
+        self.last = slot
+        return slot
+
+    def add(self, base: int, size: int, prot: int, host: int) -> None:
+        k: int = self.position(base)
+        self.keys.append(0)
+        self.slots.append(0)
+        j: int = len(self.keys) - 1
+        while j > k:
+            self.keys[j] = self.keys[j - 1]
+            self.slots[j] = self.slots[j - 1]
+            j -= 1
+        self.keys[k] = base
+        self.slots[k] = len(self.regions)
+        self.regions.append(TuRegion(base, size, prot, host))
+
+    def drop_at(self, k: int) -> None:
+        """Forget the region at position `k` of `keys` (its host block is the caller's business)."""
+        slot: int = self.slots[k]
+        j: int = k
+        while j + 1 < len(self.keys):
+            self.keys[j] = self.keys[j + 1]
+            self.slots[j] = self.slots[j + 1]
+            j += 1
+        self.keys.pop()
+        self.slots.pop()
+        moved: TuRegion = self.regions.pop()
+        if slot < len(self.regions):
+            self.slots[self.position(moved.base)] = slot
+            self.regions[slot] = moved
+
+    def valid_range(self, addr: int, size: int) -> bool:
+        if size <= 0 or size > TU_MEM_LIMIT or addr < TU_ADDR_MIN:
+            return False
+        return addr <= TU_ADDR_MAX - size
+
+    def overlaps(self, addr: int, size: int) -> bool:
+        # Regions are disjoint: only the highest one starting below the end can reach into the range.
+        k: int = self.position(addr + size - 1)
+        if k >= len(self.keys):
+            return False
+        r: TuRegion = self.regions[self.slots[k]]
+        return addr < r.base + r.size
+
+    def map(self, addr: int, size: int, prot: int) -> bool:
+        """Map zeroed pages. `addr` and `size` must be page aligned and not overlap a mapping.
+        False also when the host has no memory."""
+        if not self.valid_range(addr, size) or addr % TU_PAGE != 0 or size % TU_PAGE != 0:
+            return False
+        if self.used + size > TU_MEM_LIMIT or self.overlaps(addr, size):
+            return False
+        # Highest chunk first: each insert then lands behind the previous one.
+        hosts: list[int] = []
+        left: int = size
+        while left > 0:
+            take: int = (left - 1) % TU_CHUNK + 1
+            host: int = tu_block_alloc(take)
+            if host == 0:
+                for made in hosts:
+                    tu_block_free(made)
+                return False
+            hosts.append(host)
+            left -= take
+        end: int = addr + size
+        for block in hosts:
+            piece: int = (end - addr - 1) % TU_CHUNK + 1
+            end -= piece
+            self.add(end, piece, prot, block)
+        self.used += size
+        return True
+
+    def carve(self, addr: int, size: int, keep: bool, prot: int) -> bool:
+        """Split every region overlapping [addr, addr+size); re-protect or drop the overlap.
+        False, with nothing changed, when the host has no memory for the pieces."""
+        end: int = addr + size
+        # The new regions (base, size, prot, host each), the copies made for them, and the
+        # bases and blocks of the regions they replace.
+        out: list[int] = []
+        made: list[int] = []
+        bases: list[int] = []
+        freed: list[int] = []
+        dropped: int = 0
+        k: int = self.position(end - 1)
+        while k < len(self.keys):
+            r: TuRegion = self.regions[self.slots[k]]
+            base: int = r.base
+            r_end: int = base + r.size
+            if r_end <= addr:
+                break
+            lo: int = max(addr, base)
+            hi: int = min(end, r_end)
+            bases.append(base)
+            if not keep:
+                dropped += hi - lo
+            if lo == base and hi == r_end:
+                # Covered whole: the block stays where it is (or goes).
+                if keep:
+                    self.put_piece(out, base, r.size, prot, r.host)
+                else:
+                    freed.append(r.host)
+            else:
+                # Each piece owns its own host block so it can be freed on its own.
+                if base < lo and not self.copy_piece(out, made, r, base, lo, r.prot):
+                    return False
+                if keep and not self.copy_piece(out, made, r, lo, hi, prot):
+                    return False
+                if hi < r_end and not self.copy_piece(out, made, r, hi, r_end, r.prot):
+                    return False
+                freed.append(r.host)
+            k += 1
+        for gone in bases:
+            self.drop_at(self.position(gone))
+        for block in freed:
+            tu_block_free(block)
+        i: int = 0
+        while i < len(out):
+            self.add(out[i], out[i + 1], out[i + 2], out[i + 3])
+            i += 4
+        self.used -= dropped
+        return True
+
+    def put_piece(self, out: list[int], base: int, size: int, prot: int, host: int) -> None:
+        out.append(base)
+        out.append(size)
+        out.append(prot)
+        out.append(host)
+
+    def copy_piece(self, out: list[int], made: list[int], r: TuRegion, lo: int, hi: int, prot: int) -> bool:
+        """A copy of [lo, hi) of region `r`; on failure frees every copy in `made`."""
+        copy: int = tu_block_alloc(hi - lo)
+        if copy == 0:
+            for block in made:
+                tu_block_free(block)
+            return False
+        mem.copy(copy, r.host + (lo - r.base), hi - lo)
+        made.append(copy)
+        self.put_piece(out, lo, hi - lo, prot, copy)
+        return True
+    def range_prot(self, addr: int, size: int) -> int:
+        """Permissions of a fully mapped range with a single protection, else -1."""
+        prot: int = -1
+        at: int = addr
+        while at < addr + size:
+            i: int = self.find(at)
+            if i < 0:
+                return -1
+            r: TuRegion = self.regions[i]
+            if prot >= 0 and r.prot != prot:
+                return -1
+            prot = r.prot
+            at = r.base + r.size
+        return prot
+
+    def unmap(self, addr: int, size: int) -> bool:
+        if not self.valid_range(addr, size) or addr % TU_PAGE != 0 or size % TU_PAGE != 0:
+            return False
+        return self.carve(addr, size, False, 0)
+
+    def protect(self, addr: int, size: int, prot: int) -> bool:
+        """Fails if any page of the range is unmapped."""
+        if not self.valid_range(addr, size) or addr % TU_PAGE != 0 or size % TU_PAGE != 0:
+            return False
+        at: int = addr
+        while at < addr + size:
+            i: int = self.find(at)
+            if i < 0:
+                return False
+            at = self.regions[i].base + self.regions[i].size
+        return self.carve(addr, size, True, prot)
+    def host_of(self, addr: int, need: int) -> int:
+        """Host address of one guest byte with permission `need`, or 0 after recording a fault."""
+        i: int = self.find(addr)
+        if i >= 0:
+            r: TuRegion = self.regions[i]
+            if (r.prot & need) == need:
+                return r.host + (addr - r.base)
+        self.faulted = True
+        self.fault_addr = addr
+        return 0
+
+    def load_as(self, addr: int, width: int, need: int) -> int:
+        """Little-endian value of `width` (1..8) bytes; byte-wise so it may cross regions."""
+        value: int = 0
+        i: int = 0
+        while i < width:
+            h: int = self.host_of(addr + i, need)
+            if h == 0:
+                return 0
+            b: int = mem.read_u8(h)
+            if i == 7 and b >= 128:
+                b -= 256  # `<<` traps on overflow; the signed byte gives the same bit pattern
+            value = value | (b << (8 * i))
+            i += 1
+        return value
+
+    def load(self, addr: int, width: int) -> int:
+        return self.load_as(addr, width, TU_PROT_R)
+
+    def fetch(self, addr: int) -> int:
+        """One instruction byte; requires execute permission."""
+        return self.load_as(addr, 1, TU_PROT_X)
+
+    def store(self, addr: int, width: int, value: int) -> bool:
+        """Write the low `width` bytes of `value`. Nothing is written if any byte would fault."""
+        i: int = 0
+        while i < width:
+            if self.host_of(addr + i, TU_PROT_W) == 0:
+                return False
+            i += 1
+        i = 0
+        while i < width:
+            mem.write_u8(self.host_of(addr + i, TU_PROT_W), (value >> (8 * i)) & 255)
+            i += 1
+        return True
+
+    def read_bytes(self, addr: int, count: int) -> list[int]:
+        """Guest bytes for syscalls; check `faulted` afterwards."""
+        out: list[int] = []
+        i: int = 0
+        while i < count:
+            h: int = self.host_of(addr + i, TU_PROT_R)
+            if h == 0:
+                return out
+            out.append(mem.read_u8(h))
+            i += 1
+        return out
+
+    def write_bytes(self, addr: int, data: list[int], need: int) -> bool:
+        """`need` is TU_PROT_W for syscalls, 0 for the loader filling read-only segments."""
+        i: int = 0
+        while i < len(data):
+            if self.host_of(addr + i, need) == 0:
+                return False
+            i += 1
+        i = 0
+        while i < len(data):
+            mem.write_u8(self.host_of(addr + i, need), data[i] & 255)
+            i += 1
+        return True
+
+    def duplicate_into(self, out: TuMem) -> bool:
+        """Copy the address space into the empty `out` (fork); False when the host has no
+        memory, leaving `out` empty."""
+        # Highest first, so every insert is at the end.
+        for slot in self.slots:
+            r: TuRegion = self.regions[slot]
+            host: int = tu_block_alloc(r.size)
+            if host == 0:
+                out.release()
+                return False
+            mem.copy(host, r.host, r.size)
+            out.add(r.base, r.size, r.prot, host)
+        out.used = self.used
+        return True
+
+    def release(self) -> None:
+        for r in self.regions:
+            tu_block_free(r.host)
+        self.regions = []
+        self.keys = []
+        self.slots = []
+        self.used = 0
+
+# ------------------------------------------------- guest memory for syscalls ---
+# Range checked access on behalf of the kernel side; False / 0 means -EFAULT, never a fault.
+
+def tu_copy_to_guest(m: TuMem, addr: int, source: int, count: int) -> bool:
+    """Copy into mapped pages, ignoring permissions."""
+    done: int = 0
+    while done < count:
+        i: int = m.find(addr + done)
+        if i < 0:
+            return False
+        r: TuRegion = m.regions[i]
+        take: int = min(count - done, r.base + r.size - (addr + done))
+        mem.copy(r.host + (addr + done - r.base), source + done, take)
+        done += take
+    return True
+
+
+def tu_span(m: TuMem, addr: int, need: int) -> int:
+    """Bytes from `addr` to the end of its region, 0 if unmapped or lacking `need`."""
+    i: int = m.find(addr)
+    if i < 0:
+        return 0
+    r: TuRegion = m.regions[i]
+    if (r.prot & need) != need:
+        return 0
+    return r.base + r.size - addr
+
+
+def tu_user_range(addr: int, size: int) -> bool:
+    """`addr .. addr+size` lies below the user address limit (so arithmetic on it cannot overflow)."""
+    return addr >= 0 and size >= 0 and size <= TU_ADDR_MAX and addr <= TU_ADDR_MAX - size
+
+
+def tu_accessible(m: TuMem, addr: int, size: int, need: int) -> bool:
+    if not tu_user_range(addr, size):
+        return False
+    done: int = 0
+    while done < size:
+        span: int = tu_span(m, addr + done, need)
+        if span == 0:
+            return False
+        done += span
+    return True
+
+
+def tu_put(m: TuMem, addr: int, width: int, value: int) -> bool:
+    if not tu_user_range(addr, width) or not m.store(addr, width, value):
+        m.faulted = False
+        return False
+    return True
+
+
+def tu_put_words(m: TuMem, addr: int, words: list[int]) -> bool:
+    """Store 64-bit words; nothing is written when the range is not writable."""
+    if not tu_accessible(m, addr, 8 * len(words), TU_PROT_W):
+        return False
+    i: int = 0
+    while i < len(words):
+        m.store(addr + 8 * i, 8, words[i])
+        i += 1
+    return True
+
+
+def tu_get_words(m: TuMem, addr: int, count: int, out: list[int]) -> bool:
+    """Append `count` 64-bit words read from the guest to `out`."""
+    if not tu_accessible(m, addr, 8 * count, TU_PROT_R):
+        return False
+    i: int = 0
+    while i < count:
+        out.append(m.load(addr + 8 * i, 8))
+        i += 1
+    return True

@@ -1,0 +1,93 @@
+"""Shared contract between the loader, the CPU engine and the guest ABI (tigruniversal/docs/INTERFACES.md)."""
+
+# Stop codes returned by tu_step / tu_run. TU_OK means "keep going".
+TU_OK: int = 0
+TU_SYSCALL: int = 1
+TU_FAULT_PAGE: int = 2
+TU_FAULT_UNDEF: int = 3
+TU_FAULT_DIVIDE: int = 4
+TU_FAULT_GP: int = 5
+TU_LIMIT: int = 6
+
+# Page permissions.
+TU_PROT_R: int = 1
+TU_PROT_W: int = 2
+TU_PROT_X: int = 4
+
+# Execution engines (TuCpu.engine).
+TU_ENGINE_INTERP: int = 0
+TU_ENGINE_DBT: int = 1
+
+# General register indices, in x86 encoding order.
+TU_RAX: int = 0
+TU_RCX: int = 1
+TU_RDX: int = 2
+TU_RBX: int = 3
+TU_RSP: int = 4
+TU_RBP: int = 5
+TU_RSI: int = 6
+TU_RDI: int = 7
+TU_R8: int = 8
+TU_R9: int = 9
+TU_R10: int = 10
+TU_R11: int = 11
+TU_R12: int = 12
+TU_R13: int = 13
+TU_R14: int = 14
+TU_R15: int = 15
+
+
+class TuCpu:
+    """Guest thread state. Registers and addresses are 64-bit patterns held in `int`."""
+
+    regs: list[int]
+    rip: int
+    cf: bool
+    pf: bool
+    af: bool
+    zf: bool
+    sf: bool
+    of: bool
+    df: bool
+    fs_base: int
+    gs_base: int
+    fault_addr: int
+    fault_info: str
+    insns: int
+    engine: int
+    # FP state: XMMn is xmm[2n] (low), xmm[2n+1] (high); `fpu` is the 108-byte FSAVE image
+    # (x87 and MMX) as 14 little-endian words.
+    xmm: list[int]
+    mxcsr: int
+    fpu: list[int]
+
+    def copy_fp(self, other: TuCpu) -> None:
+        """Copy the FP/SIMD state (thread creation, signal frames)."""
+        self.xmm = []
+        for v in other.xmm:
+            self.xmm.append(v)
+        self.fpu = []
+        for w in other.fpu:
+            self.fpu.append(w)
+        self.mxcsr = other.mxcsr
+
+    def __init__(self) -> None:
+        self.xmm = [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]
+        self.mxcsr = 8064
+        # FNINIT: control 037F, status 0, all tags empty (upper halves read as FFFF).
+        self.fpu = [-281474976710656 + 4294902655, 4294967295, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]
+        self.regs = [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]
+        self.rip = 0
+        self.cf = False
+        self.pf = False
+        self.af = False
+        self.zf = False
+        self.sf = False
+        self.of = False
+        self.df = False
+        self.fs_base = 0
+        self.gs_base = 0
+        self.fault_addr = 0
+        self.fault_info = ""
+        self.insns = 0
+        self.engine = 0

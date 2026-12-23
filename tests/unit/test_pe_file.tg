@@ -1,0 +1,59 @@
+"""Real PE files: `test_pe_file <file> [<file> <base> <out>]`.
+
+One argument prints the parse as JSON and the relocation list. With a base and an output path the
+image is mapped there and its bytes and page permissions are written out, for comparison with the
+Windows loader. Without arguments it does nothing.
+"""
+import fs
+import mem
+import sys
+
+from tigruniversal.tu_gmem import TuMem, TuRegion
+from tigruniversal.tu_host import host_read_file
+from tigruniversal.tu_host_api import TuHostFile
+from tigruniversal.tu_pe import TuPe, tu_pe_parse
+from tigruniversal.tu_pe_image import TuPeMapped, tu_pe_map
+from tigruniversal.tu_pe_info import tu_pe_json
+
+def dump(m: TuMem, base: int, size: int, path: str) -> None:
+    out: list[int] = []
+    prots: list[str] = []
+    at: int = base
+    while at < base + size:
+        i: int = m.find(at)
+        r: TuRegion = m.regions[i]
+        out.append(mem.read_u8(r.host + (at - r.base)))
+        if (at - base) % 4096 == 0:
+            prots.append(str(r.prot))
+        at += 1
+    fs.write_bytes(path, out)
+    print("prots " + " ".join(prots))
+
+def main() -> int:
+    if len(sys.argv) < 2:
+        print("pe file: no input")
+        return 0
+    f: TuHostFile = host_read_file(sys.argv[1], 268435456)
+    if f.status != 0:
+        print("error cannot read")
+        return 2
+    pe: TuPe = tu_pe_parse(f.data, f.size)
+    if pe.error != "":
+        print("error " + pe.error)
+        return 1
+    if len(sys.argv) < 4:
+        print(tu_pe_json(pe))
+        i: int = 0
+        while i < len(pe.reloc_rvas):
+            print("reloc " + str(pe.reloc_rvas[i]) + " " + str(pe.reloc_types[i]))
+            i += 1
+        return 0
+    m: TuMem = TuMem()
+    r: TuPeMapped = tu_pe_map(pe, f.data, f.size, m, int(sys.argv[2]))
+    if r.error != "":
+        print("error " + r.error)
+        return 1
+    dump(m, r.base, r.size, sys.argv[3])
+    return 0
+
+sys.exit(main())

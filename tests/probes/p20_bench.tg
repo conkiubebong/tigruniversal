@@ -1,0 +1,180 @@
+import mem
+
+@extern("C", dll="kernel32.dll")
+def QueryPerformanceCounter(out: list[int]) -> i32:
+    pass
+
+@extern("C", dll="kernel32.dll")
+def QueryPerformanceFrequency(out: list[int]) -> i32:
+    pass
+
+@extern("C", indirect=True)
+def call2(code: int, a: int, b: int) -> int:
+    pass
+
+def now_us() -> int:
+    t: list[int] = [0]
+    f: list[int] = [0]
+    QueryPerformanceCounter(t)
+    QueryPerformanceFrequency(f)
+    return t[0] * 1000000 // f[0]
+
+# guest program: 0 add r0,r2 ; 1 xor r3,r0 ; 2 add r2,r4 ; 3 dec r1 ; 4 jnz 0 ; 5 halt
+# one opcode byte per instruction. 5 dispatches per guest iteration.
+
+def run_int(code: list[int], regs: list[int], n: int) -> int:
+    regs[1] = n
+    pc: int = 0
+    while True:
+        op: int = code[pc]
+        pc += 1
+        if op == 0:
+            regs[0] = (regs[0] + regs[2]) & 4294967295
+        elif op == 1:
+            regs[3] = regs[3] ^ regs[0]
+        elif op == 2:
+            regs[2] = (regs[2] + regs[4]) & 4294967295
+        elif op == 3:
+            regs[1] -= 1
+        elif op == 4:
+            if regs[1] != 0:
+                pc = 0
+        else:
+            break
+    return regs[3]
+
+def run_u64(code: list[u8], regs: list[u64], n: int) -> u64:
+    regs[1] = u64(n)
+    pc: int = 0
+    while True:
+        op: u8 = code[pc]
+        pc += 1
+        if op == u8(0):
+            regs[0] = regs[0].wrapping_add(regs[2])
+        elif op == u8(1):
+            regs[3] = regs[3] ^ regs[0]
+        elif op == u8(2):
+            regs[2] = regs[2].wrapping_add(regs[4])
+        elif op == u8(3):
+            regs[1] = regs[1].wrapping_sub(u64(1))
+        elif op == u8(4):
+            if regs[1] != u64(0):
+                pc = 0
+        else:
+            break
+    return regs[3]
+
+def run_mem(code: int, regs: int, n: int) -> int:
+    mem.write_u64(regs + 8, n)
+    pc: int = code
+    while True:
+        op: int = mem.read_u8(pc)
+        pc += 1
+        if op == 0:
+            a: u64 = i64(mem.read_u64(regs)).cast_unsigned()
+            mem.write_u64(regs, int(a.wrapping_add(i64(mem.read_u64(regs + 16)).cast_unsigned()).cast_signed()))
+        elif op == 1:
+            mem.write_u64(regs + 24, mem.read_u64(regs + 24) ^ mem.read_u64(regs))
+        elif op == 2:
+            b: u64 = i64(mem.read_u64(regs + 16)).cast_unsigned()
+            mem.write_u64(regs + 16, int(b.wrapping_add(i64(mem.read_u64(regs + 32)).cast_unsigned()).cast_signed()))
+        elif op == 3:
+            mem.write_u64(regs + 8, mem.read_u64(regs + 8) - 1)
+        elif op == 4:
+            if mem.read_u64(regs + 8) != 0:
+                pc = code
+        else:
+            break
+    return mem.read_u64(regs + 24)
+
+class Cpu:
+    regs: list[u64]
+    pc: int
+    zf: bool
+
+    def __init__(self) -> None:
+        self.regs = [u64(0), u64(0), u64(1), u64(0), u64(3)]
+        self.pc = 0
+        self.zf = False
+
+    def run(self, code: list[u8], n: int) -> u64:
+        self.regs[1] = u64(n)
+        self.pc = 0
+        while True:
+            op: u8 = code[self.pc]
+            self.pc += 1
+            if op == u8(0):
+                self.regs[0] = self.regs[0].wrapping_add(self.regs[2])
+                self.zf = self.regs[0] == u64(0)
+            elif op == u8(1):
+                self.regs[3] = self.regs[3] ^ self.regs[0]
+                self.zf = self.regs[3] == u64(0)
+            elif op == u8(2):
+                self.regs[2] = self.regs[2].wrapping_add(self.regs[4])
+                self.zf = self.regs[2] == u64(0)
+            elif op == u8(3):
+                self.regs[1] = self.regs[1].wrapping_sub(u64(1))
+                self.zf = self.regs[1] == u64(0)
+            elif op == u8(4):
+                if not self.zf:
+                    self.pc = 0
+            else:
+                break
+        return self.regs[3]
+
+def report(name: str, us: int, n: int, result: str) -> None:
+    ops: int = n * 5
+    print(name, "us", us, "ps_per_dispatch", us * 1000000 // ops, "result", result)
+
+n: int = 10000000
+ic: list[int] = [0, 1, 2, 3, 4, 5]
+ir: list[int] = [0, 0, 1, 0, 3]
+t: int = now_us()
+r1: int = run_int(ic, ir, n)
+report("list_int", now_us() - t, n, str(r1))
+
+bc: list[u8] = [0, 1, 2, 3, 4, 5]
+ur: list[u64] = [u64(0), u64(0), u64(1), u64(0), u64(3)]
+t = now_us()
+r2: u64 = run_u64(bc, ur, n)
+report("list_u64", now_us() - t, n, str(int(r2.wrapping_into(i64))))
+
+code: int = mem.alloc(16)
+regs: int = mem.alloc(64)
+k: int = 0
+while k < 6:
+    mem.write_u8(code + k, k)
+    k += 1
+mem.write_u64(regs + 16, 1)
+mem.write_u64(regs + 32, 3)
+t = now_us()
+r3: int = run_mem(code, regs, n)
+report("raw_mem", now_us() - t, n, str(r3))
+
+cpu: Cpu = Cpu()
+t = now_us()
+r4: u64 = cpu.run(bc, n)
+report("class_u64", now_us() - t, n, str(int(r4.wrapping_into(i64))))
+
+# native baseline, same loop as machine code (rcx = n):
+#   xor eax,eax; mov r8d,1; xor edx,edx; L: add rax,r8; xor rdx,rax; add r8,3; dec rcx; jnz L; mov rax,rdx; ret
+page: int = mem.map(4096, 3)
+m: list[u8] = [0x31, 0xC0, 0x41, 0xB8, 0x01, 0x00, 0x00, 0x00, 0x31, 0xD2, 0x4C, 0x01, 0xC0, 0x48, 0x31, 0xC2, 0x49, 0x83, 0xC0, 0x03, 0x48, 0xFF, 0xC9, 0x75, 0xF1, 0x48, 0x89, 0xD0, 0xC3]
+k = 0
+while k < len(m):
+    mem.write_u8(page + k, int(m[k]))
+    k += 1
+mem.protect(page, 4096, 5)
+t = now_us()
+r5: int = call2(page, n, 0)
+report("jit_native", now_us() - t, n, str(r5))
+
+# 128-bit multiply cost
+i: int = 0
+acc: u64 = u64(1)
+t = now_us()
+while i < 10000000:
+    p: u128 = u128(acc) * u128(11400714819323198485)
+    acc = p.wrapping_into(u64) ^ (p >> 64).wrapping_into(u64)
+    i += 1
+print("u128_mul 10M us", now_us() - t, str(int(acc.wrapping_into(i64))))

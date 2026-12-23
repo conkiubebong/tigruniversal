@@ -1,0 +1,800 @@
+"""TigrUniversal MCP test server (mcp/SPEC.md): stdio JSON-RPC 2.0, one message per line."""
+
+import sys
+from mcp_stdin import prepare_input, read_byte
+from mcp_fixtures import Catalog, Fixture, load_catalog, fixture_problem, valid_id, only_chars, to_u8, read_bytes
+from mcp_worker import WorkerResult, run_worker
+from mcp_sandbox import SandboxPlan, sandbox_prepare, sandbox_stage, sandbox_cleanup, SANDBOX_STEPS
+from proc_command import ProcResult
+from tigr_json_value import SjVal, SjResult, sj_parse_bytes, sj_parse, sj_dumps, sj_get, sj_has, sj_set, sj_push, sj_str, sj_int, sj_bool, sj_arr, sj_struct, sj_null, SJ_OBJ, SJ_STR, SJ_INT
+from win32.console import write_stdout, write_stderr
+from win32.file import exists, make_dirs, write_all
+from win32.path import join, full_path, parent_of, module_path
+from win32.clock import mono_millis, unix_millis
+from sha256 import sha256_hex
+
+FRAME_LIMIT: int = 65536
+SUITE_BUDGET_MS: int = 60000
+MAX_ITERATIONS: int = 20
+MAX_RUNS: int = 200
+LATEST_PROTOCOL: str = "2025-06-18"
+
+@extern("C", dll="kernel32.dll")
+def GetCurrentProcessId() -> u32:
+    pass
+
+
+class Config:
+    fixture_root: str
+    runtime: str
+    artifact_root: str
+    timeout_ms: int
+    memory_mb: int
+    max_output: int
+    sandbox_fault: str
+
+    def __init__(self) -> None:
+        self.fixture_root = "tests\\fixtures"
+        self.runtime = join(parent_of(module_path()), "tigruniversal.exe")
+        self.artifact_root = "work\\mcp-runs"
+        self.timeout_ms = 10000
+        self.memory_mb = 512
+        self.max_output = 65536
+        self.sandbox_fault = ""
+
+
+class Server:
+    cfg: Config
+    catalog: Catalog
+    initialized: bool
+    serial: int
+    launches: int
+    run_ids: list[str]
+    reports: list[str]
+
+    def __init__(self, cfg: Config) -> None:
+        self.cfg = cfg
+        self.catalog = load_catalog(cfg.fixture_root)
+        self.initialized = False
+        self.serial = 0
+        self.launches = 0
+        self.run_ids = []
+        self.reports = []
+
+
+# ------------------------------------------------------------------ helpers
+
+def log(text: str) -> None:
+    write_stderr("universal-mcp: " + text + "\n")
+
+
+def jarr(items: list[str]) -> SjVal:
+    a: SjVal = sj_arr()
+    for s in items:
+        sj_push(a, sj_str(s))
+    return a
+
+
+def text_bytes(text: str) -> list[int]:
+    raw: list[u8] = text.encode_utf8z()
+    out: list[int] = []
+    for i in range(len(raw) - 1):
+        out.append(int(raw[i]))
+    return out
+
+
+def ascii_preview(data: list[int], limit: int) -> str:
+    """Printable ASCII as is; other bytes as '?' (the raw bytes are in the artifacts)."""
+    parts: list[str] = []
+    for i in range(min(len(data), limit)):
+        c: int = data[i]
+        if c == 10 or c == 9 or (c >= 32 and c < 127):
+            parts.append(chr(c))
+        else:
+            parts.append("?")
+    return "".join(parts)
+
+
+def xml_text(text: str) -> str:
+    return text.replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;").replace("\"", "&quot;")
+
+
+def report_new(tool: str, status: str, reason: str) -> SjVal:
+    r: SjVal = sj_struct()
+    sj_set(r, "tool", sj_str(tool))
+    sj_set(r, "status", sj_str(status))
+    sj_set(r, "reason", sj_str(reason))
+    sj_set(r, "run_id", sj_str(""))
+    sj_set(r, "metrics", sj_struct())
+    sj_set(r, "artifacts", sj_arr())
+    return r
+
+
+def set_status(r: SjVal, status: str, reason: str) -> None:
+    sj_set(r, "status", sj_str(status))
+    sj_set(r, "reason", sj_str(reason))
+
+
+def status_of(r: SjVal) -> str:
+    return sj_get(r, "status").s
+
+
+def new_run_id(s: Server) -> str:
+    s.serial += 1
+    return "run-" + str(unix_millis()) + "-" + str(s.serial)
+
+
+def run_dir(s: Server, id: str) -> str:
+    return full_path(join(s.cfg.artifact_root, id))
+
+
+def save_artifact(r: SjVal, dir: str, name: str, data: list[int]) -> None:
+    path: str = join(dir, name)
+    try:
+        write_all(path, data)
+        sj_push(sj_get(r, "artifacts"), sj_str(path))
+    except OSError as error:
+        log(str(error))
+
+
+def remember(s: Server, r: SjVal, dir: str, id: str, cases: list[SjVal]) -> None:
+    """Store the report (memory and disk) and a JUnit file for it."""
+    sj_set(r, "run_id", sj_str(id))
+    failures: int = 0
+    skipped: int = 0
+    body: str = ""
+    for c in cases:
+        name: str = xml_text(sj_get(c, "test_id").s)
+        reason: str = xml_text(sj_get(c, "reason").s)
+        body += "<testcase classname=\"universal\" name=\"" + name + "\">"
+        if status_of(c) == "FAIL":
+            failures += 1
+            body += "<failure message=\"" + reason + "\"/>"
+        elif status_of(c) == "SKIP":
+            skipped += 1
+            body += "<skipped message=\"" + reason + "\"/>"
+        body += "</testcase>\n"
+    xml: str = "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<testsuite name=\"universal\" tests=\"" + str(len(cases)) + "\" failures=\"" + str(failures) + "\" skipped=\"" + str(skipped) + "\">\n" + body + "</testsuite>\n"
+    save_artifact(r, dir, "junit.xml", text_bytes(xml))
+    sj_push(sj_get(r, "artifacts"), sj_str(join(dir, "report.json")))
+    text: str = sj_dumps(r)
+    try:
+        write_all(join(dir, "report.json"), text_bytes(text + "\n"))
+    except OSError as error:
+        log(str(error))
+    if len(s.run_ids) >= MAX_RUNS:
+        s.run_ids.pop(0)
+        s.reports.pop(0)
+    s.run_ids.append(id)
+    s.reports.append(text)
+
+
+def runtime_present(s: Server) -> bool:
+    return exists(s.cfg.runtime)
+
+
+# ------------------------------------------------------------------ execution
+
+def launch(s: Server, f: Fixture, inspect: bool, dir: str) -> WorkerResult:
+    """Stage private read-only copies of the runtime and the fixture, then run confined."""
+    s.launches += 1
+    tag: str = str(unix_millis()) + "-" + str(s.launches)
+    plan: SandboxPlan = sandbox_prepare("TigrUniversal.worker." + str(int(GetCurrentProcessId())) + "." + tag, join(dir, "sandbox-" + tag), s.cfg.sandbox_fault)
+    program: str = ""
+    image: str = ""
+    if plan.error == "":
+        program = sandbox_stage(plan, full_path(s.cfg.runtime), "runtime.exe")
+    if plan.error == "":
+        image = sandbox_stage(plan, join(s.catalog.root, f.file), f.file)
+    if plan.error == "":
+        # The copy is what runs, so the copy is what must match the allowlist.
+        try:
+            if sha256_hex(read_bytes(image)) != f.sha256:
+                plan.error = "sandbox unavailable: the staged fixture does not match its SHA-256"
+        except OSError as error:
+            plan.error = "sandbox unavailable: " + str(error)
+    args: list[str] = []
+    if inspect:
+        args = ["inspect", image, "--json"]
+    else:
+        args = ["run", "--engine", "interp"]
+        for x in f.runtime_args:
+            args.append(x)
+        args.append(image)
+        for y in f.args:
+            args.append(y)
+    w: WorkerResult = run_worker(plan, program, args, s.cfg.timeout_ms, s.cfg.max_output, s.cfg.memory_mb * 1048576)
+    sandbox_cleanup(plan)
+    return w
+
+def prepare(s: Server, r: SjVal, f: Fixture, host: str, dir: str) -> bool:
+    """False (with status set) when the fixture cannot be executed."""
+    if host != "windows-x64":
+        set_status(r, "SKIP", "host " + host + " is not available: this server only runs on windows-x64")
+        return False
+    if not runtime_present(s):
+        set_status(r, "SKIP", "runtime executable is not built")
+        return False
+    problem: str = fixture_problem(s.catalog, f)
+    if problem != "":
+        set_status(r, "FAIL", problem)
+        sj_set(r, "tool_error", sj_bool(True))
+        return False
+    code: int = make_dirs(dir)
+    if code != 0:
+        set_status(r, "FAIL", "cannot create the artifact directory (Win32 error " + str(code) + ")")
+        sj_set(r, "tool_error", sj_bool(True))
+        return False
+    return True
+
+
+def judge(f: Fixture, w: WorkerResult) -> list[str]:
+    """[status, reason] for one guest run against the recorded expectation."""
+    p: ProcResult = w.result
+    if w.sandbox_error != "":
+        return ["FAIL", w.sandbox_error]
+    if not p.started:
+        return ["FAIL", "worker did not start: " + p.error]
+    if p.timed_out:
+        return ["FAIL", "timeout: worker killed after the wall-time limit"]
+    if w.output_exceeded:
+        return ["FAIL", "output limit exceeded: worker killed or output truncated"]
+    if p.code != f.expected_exit:
+        return ["FAIL", "exit code " + str(p.code) + ", expected " + str(f.expected_exit)]
+    if len(p.stdout) != f.expected_len or sha256_hex(p.stdout) != f.expected_sha256:
+        return ["FAIL", "stdout differs from the expectation"]
+    return ["PASS", "exit code and stdout match " + f.source]
+
+
+def case_run(s: Server, f: Fixture, host: str, dir: str, tool: str) -> SjVal:
+    r: SjVal = report_new(tool, "SKIP", "")
+    sj_set(r, "test_id", sj_str(f.id))
+    sj_set(r, "host_profile", sj_str(host))
+    if not prepare(s, r, f, host, dir):
+        return r
+    w: WorkerResult = launch(s, f, False, dir)
+    p: ProcResult = w.result
+    verdict: list[str] = judge(f, w)
+    set_status(r, verdict[0], verdict[1])
+    if w.sandbox_error != "":
+        sj_set(r, "tool_error", sj_bool(True))
+    m: SjVal = sj_get(r, "metrics")
+    sj_set(m, "wall_ms", sj_int(p.elapsed_ms))
+    sj_set(m, "exit_code", sj_int(p.code))
+    sj_set(m, "expected_exit", sj_int(f.expected_exit))
+    sj_set(m, "stdout_len", sj_int(len(p.stdout)))
+    sj_set(m, "expected_stdout_len", sj_int(f.expected_len))
+    sj_set(m, "timed_out", sj_bool(p.timed_out))
+    sj_set(m, "output_truncated", sj_bool(w.output_exceeded))
+    sj_set(m, "memory_limit_applied", sj_bool(w.memory_limited))
+    sj_set(r, "stdout_preview", sj_str(ascii_preview(p.stdout, 512)))
+    sj_set(r, "stderr_preview", sj_str(ascii_preview(p.stderr, 1024)))
+    save_artifact(r, dir, f.id + ".stdout.bin", p.stdout)
+    save_artifact(r, dir, f.id + ".stderr.txt", p.stderr)
+    return r
+
+
+# ------------------------------------------------------------------ tools
+
+def tool_run_test(s: Server, f: Fixture, host: str) -> SjVal:
+    id: str = new_run_id(s)
+    dir: str = run_dir(s, id)
+    r: SjVal = case_run(s, f, host, dir, "universal_run_test")
+    make_dirs(dir)
+    cases: list[SjVal] = [r]
+    remember(s, r, dir, id, cases)
+    return r
+
+
+def tool_compare(s: Server, f: Fixture) -> SjVal:
+    id: str = new_run_id(s)
+    dir: str = run_dir(s, id)
+    r: SjVal = case_run(s, f, "windows-x64", dir, "universal_compare")
+    e: SjVal = sj_struct()
+    sj_set(e, "exit_code", sj_int(f.expected_exit))
+    sj_set(e, "stdout_len", sj_int(f.expected_len))
+    sj_set(e, "stdout_sha256", sj_str(f.expected_sha256))
+    sj_set(e, "source", sj_str(f.source))
+    sj_set(e, "native_linux_exit", sj_int(f.native_exit))
+    sj_set(e, "oracle", s.catalog.oracle)
+    sj_set(e, "live_oracle_run", sj_bool(False))
+    sj_set(r, "expected", e)
+    make_dirs(dir)
+    cases: list[SjVal] = [r]
+    remember(s, r, dir, id, cases)
+    return r
+
+
+def tool_inspect(s: Server, f: Fixture) -> SjVal:
+    id: str = new_run_id(s)
+    dir: str = run_dir(s, id)
+    r: SjVal = report_new("universal_inspect", "SKIP", "")
+    sj_set(r, "test_id", sj_str(f.id))
+    sj_set(r, "category", sj_str(f.category))
+    sj_set(r, "sha256", sj_str(f.sha256))
+    if prepare(s, r, f, "windows-x64", dir):
+        w: WorkerResult = launch(s, f, True, dir)
+        p: ProcResult = w.result
+        m: SjVal = sj_get(r, "metrics")
+        sj_set(m, "wall_ms", sj_int(p.elapsed_ms))
+        sj_set(m, "exit_code", sj_int(p.code))
+        sj_set(r, "stderr_preview", sj_str(ascii_preview(p.stderr, 1024)))
+        parsed: SjResult = sj_parse(ascii_preview(p.stdout, 65536))
+        if p.started and not p.timed_out and not w.output_exceeded and p.code == 0 and parsed.ok and parsed.val.kind == SJ_OBJ:
+            set_status(r, "PASS", "runtime parsed the image")
+            sj_set(r, "inspect", parsed.val)
+        elif w.sandbox_error != "":
+            set_status(r, "FAIL", w.sandbox_error)
+            sj_set(r, "tool_error", sj_bool(True))
+        else:
+            set_status(r, "FAIL", "inspect did not produce a JSON description (exit " + str(p.code) + ")")
+    make_dirs(dir)
+    cases: list[SjVal] = [r]
+    remember(s, r, dir, id, cases)
+    return r
+
+
+def in_suite(f: Fixture, suite: str) -> bool:
+    if suite == "full":
+        return True
+    if suite == "malformed":
+        return f.category == "malformed"
+    return f.category == "valid" or f.category == "fault"
+
+
+def tool_run_suite(s: Server, suite: str, host: str) -> SjVal:
+    id: str = new_run_id(s)
+    dir: str = run_dir(s, id)
+    make_dirs(dir)
+    r: SjVal = report_new("universal_run_suite", "SKIP", "")
+    sj_set(r, "suite", sj_str(suite))
+    sj_set(r, "host_profile", sj_str(host))
+    cases: list[SjVal] = []
+    results: SjVal = sj_arr()
+    start: int = mono_millis()
+    passed: int = 0
+    failed: int = 0
+    skipped: int = 0
+    for f in s.catalog.items:
+        if not in_suite(f, suite):
+            continue
+        c: SjVal = report_new("universal_run_test", "SKIP", "suite wall-time budget exhausted")
+        sj_set(c, "test_id", sj_str(f.id))
+        if mono_millis() - start < SUITE_BUDGET_MS:
+            c = case_run(s, f, host, dir, "universal_run_test")
+        cases.append(c)
+        status: str = status_of(c)
+        if status == "PASS":
+            passed += 1
+        elif status == "FAIL":
+            failed += 1
+        else:
+            skipped += 1
+        brief: SjVal = sj_struct()
+        sj_set(brief, "test_id", sj_str(f.id))
+        sj_set(brief, "status", sj_str(status))
+        sj_set(brief, "reason", sj_get(c, "reason"))
+        sj_push(results, brief)
+    summary: str = str(passed) + " passed, " + str(failed) + " failed, " + str(skipped) + " skipped"
+    if failed > 0:
+        set_status(r, "FAIL", summary)
+    elif passed > 0 and skipped == 0:
+        set_status(r, "PASS", summary)
+    else:
+        set_status(r, "SKIP", summary)
+    m: SjVal = sj_get(r, "metrics")
+    sj_set(m, "wall_ms", sj_int(mono_millis() - start))
+    sj_set(m, "total", sj_int(len(cases)))
+    sj_set(m, "pass", sj_int(passed))
+    sj_set(m, "fail", sj_int(failed))
+    sj_set(m, "skip", sj_int(skipped))
+    sj_set(r, "results", results)
+    remember(s, r, dir, id, cases)
+    return r
+
+
+def tool_benchmark(s: Server, f: Fixture, iterations: int) -> SjVal:
+    id: str = new_run_id(s)
+    dir: str = run_dir(s, id)
+    r: SjVal = report_new("universal_benchmark", "SKIP", "")
+    sj_set(r, "test_id", sj_str(f.id))
+    if prepare(s, r, f, "windows-x64", dir):
+        times: list[int] = []
+        start: int = mono_millis()
+        set_status(r, "PASS", "every iteration matched the expectation")
+        for i in range(iterations):
+            if mono_millis() - start >= SUITE_BUDGET_MS:
+                set_status(r, "FAIL", "benchmark wall-time budget exhausted")
+                break
+            t0: int = mono_millis()
+            w: WorkerResult = launch(s, f, False, dir)
+            elapsed: int = mono_millis() - t0
+            verdict: list[str] = judge(f, w)
+            if w.sandbox_error != "":
+                sj_set(r, "tool_error", sj_bool(True))
+            if verdict[0] != "PASS":
+                set_status(r, "FAIL", "iteration " + str(i) + ": " + verdict[1])
+                break
+            times.append(elapsed)
+        m: SjVal = sj_get(r, "metrics")
+        sj_set(m, "iterations_requested", sj_int(iterations))
+        sj_set(m, "iterations_passed", sj_int(len(times)))
+        if len(times) > 0:
+            ordered: list[int] = sorted(times)
+            sj_set(m, "min_ms", sj_int(ordered[0]))
+            sj_set(m, "median_ms", sj_int(ordered[len(ordered) // 2]))
+            sj_set(m, "max_ms", sj_int(ordered[len(ordered) - 1]))
+            sj_set(m, "measures", sj_str("wall time including sandbox setup and worker process startup; no native comparison"))
+    make_dirs(dir)
+    cases: list[SjVal] = [r]
+    remember(s, r, dir, id, cases)
+    return r
+
+
+def tool_capabilities(s: Server) -> SjVal:
+    r: SjVal = report_new("universal_capabilities", "PASS", "capability report")
+    hosts: SjVal = sj_struct()
+    sj_set(hosts, "windows-x64", sj_str("available"))
+    for h in ["linux-x64", "macos-x64", "macos-arm64", "android-arm64"]:
+        sj_set(hosts, h, sj_str("unavailable (SKIP)"))
+    sj_set(r, "hosts", hosts)
+    sj_set(r, "runtime_present", sj_bool(runtime_present(s)))
+    sj_set(r, "engines", jarr(["interp"]))
+    limits: SjVal = sj_struct()
+    sj_set(limits, "timeout_ms", sj_int(s.cfg.timeout_ms))
+    sj_set(limits, "memory_mb", sj_int(s.cfg.memory_mb))
+    sj_set(limits, "max_output_bytes", sj_int(s.cfg.max_output))
+    sj_set(limits, "max_iterations", sj_int(MAX_ITERATIONS))
+    sj_set(limits, "suite_budget_ms", sj_int(SUITE_BUDGET_MS))
+    sj_set(limits, "request_bytes", sj_int(FRAME_LIMIT))
+    sj_set(r, "limits", limits)
+    sj_set(r, "network", sj_str("disabled: the worker runs in an AppContainer with no capabilities"))
+    sj_set(r, "sandbox", sj_str("appcontainer and job object, established for every launch or nothing runs; gaps in tigruniversal/docs/SANDBOX.md"))
+    sj_set(r, "not_implemented", jarr(["JIT engine", "non Windows x64 hosts", "request cancellation (requests run one at a time)", "live native oracle (recorded expectations are used)"]))
+    sj_set(r, "suites", jarr(["smoke", "malformed", "full"]))
+    sj_set(r, "manifest_error", sj_str(s.catalog.error))
+    fixtures: SjVal = sj_arr()
+    for f in s.catalog.items:
+        e: SjVal = sj_struct()
+        sj_set(e, "id", sj_str(f.id))
+        sj_set(e, "category", sj_str(f.category))
+        sj_push(fixtures, e)
+    sj_set(r, "fixtures", fixtures)
+    return r
+
+
+# ------------------------------------------------------------------ schemas
+
+def tool_names() -> list[str]:
+    return ["universal_inspect", "universal_run_test", "universal_run_suite", "universal_compare", "universal_benchmark", "universal_report", "universal_capabilities"]
+
+
+def tool_params(name: str) -> list[str]:
+    if name == "universal_inspect":
+        return ["fixture_id"]
+    if name == "universal_run_test":
+        return ["test_id", "host_profile"]
+    if name == "universal_run_suite":
+        return ["suite", "host_profile"]
+    if name == "universal_compare":
+        return ["test_id"]
+    if name == "universal_benchmark":
+        return ["test_id", "iterations"]
+    if name == "universal_report":
+        return ["run_id"]
+    return []
+
+
+def param_values(name: str) -> list[str]:
+    if name == "host_profile":
+        return ["windows-x64", "linux-x64", "macos-x64", "macos-arm64", "android-arm64"]
+    if name == "suite":
+        return ["smoke", "malformed", "full"]
+    return []
+
+
+def param_schema(name: str) -> SjVal:
+    p: SjVal = sj_struct()
+    if name == "iterations":
+        sj_set(p, "type", sj_str("integer"))
+        sj_set(p, "minimum", sj_int(1))
+        sj_set(p, "maximum", sj_int(MAX_ITERATIONS))
+        return p
+    sj_set(p, "type", sj_str("string"))
+    if len(param_values(name)) > 0:
+        sj_set(p, "enum", jarr(param_values(name)))
+    elif name == "run_id":
+        sj_set(p, "pattern", sj_str("^run-[0-9-]{1,40}$"))
+    else:
+        sj_set(p, "pattern", sj_str("^[a-z0-9_]{1,64}$"))
+    return p
+
+
+def tool_list() -> SjVal:
+    tools: SjVal = sj_arr()
+    descriptions: list[str] = ["Describe an allowlisted fixture with the runtime's ELF inspector.", "Run one allowlisted fixture in an isolated worker and compare with its expectation.", "Run a fixture suite in isolated workers.", "Run one fixture and show expected versus actual results.", "Time repeated runs of one fixture.", "Return the stored report of an earlier run.", "Report hosts, limits, fixtures and what is not implemented."]
+    names: list[str] = tool_names()
+    for i in range(len(names)):
+        schema: SjVal = sj_struct()
+        sj_set(schema, "type", sj_str("object"))
+        props: SjVal = sj_struct()
+        for p in tool_params(names[i]):
+            sj_set(props, p, param_schema(p))
+        sj_set(schema, "properties", props)
+        sj_set(schema, "required", jarr(tool_params(names[i])))
+        sj_set(schema, "additionalProperties", sj_bool(False))
+        t: SjVal = sj_struct()
+        sj_set(t, "name", sj_str(names[i]))
+        sj_set(t, "description", sj_str(descriptions[i]))
+        sj_set(t, "inputSchema", schema)
+        sj_push(tools, t)
+    result: SjVal = sj_struct()
+    sj_set(result, "tools", tools)
+    return result
+
+
+def schema_error(name: str, args: SjVal) -> str:
+    wanted: list[str] = tool_params(name)
+    for key in args.keys:
+        found: bool = False
+        for w in wanted:
+            if w == key:
+                found = True
+        if not found:
+            return "unexpected argument: " + key
+    if len(args.dups) > 0:
+        return "duplicate argument: " + args.dups[0]
+    for p in wanted:
+        if not sj_has(args, p):
+            return "missing argument: " + p
+        v: SjVal = sj_get(args, p)
+        if p == "iterations":
+            if v.kind != SJ_INT or not only_chars(v.num, "0123456789", 4) or int(v.num) < 1 or int(v.num) > MAX_ITERATIONS:
+                return "iterations must be an integer from 1 to " + str(MAX_ITERATIONS)
+            continue
+        if v.kind != SJ_STR:
+            return p + " must be a string"
+        allowed: list[str] = param_values(p)
+        if len(allowed) > 0:
+            member: bool = False
+            for a in allowed:
+                if a == v.s:
+                    member = True
+            if not member:
+                return p + " is not one of the listed values"
+        elif p == "run_id":
+            if not v.s.startswith("run-") or not only_chars(v.s[4:len(v.s)], "0123456789-", 40):
+                return "run_id is not a run identifier"
+        elif not valid_id(v.s):
+            return p + " is not a fixture id"
+    return ""
+
+
+# ------------------------------------------------------------------ protocol
+
+def rpc_error(id: SjVal, code: int, message: str) -> str:
+    e: SjVal = sj_struct()
+    sj_set(e, "code", sj_int(code))
+    sj_set(e, "message", sj_str(message))
+    out: SjVal = sj_struct()
+    sj_set(out, "jsonrpc", sj_str("2.0"))
+    sj_set(out, "id", id)
+    sj_set(out, "error", e)
+    return sj_dumps(out)
+
+
+def rpc_result(id: SjVal, result: SjVal) -> str:
+    out: SjVal = sj_struct()
+    sj_set(out, "jsonrpc", sj_str("2.0"))
+    sj_set(out, "id", id)
+    sj_set(out, "result", result)
+    return sj_dumps(out)
+
+
+def tool_response(id: SjVal, report: SjVal, failed: bool) -> str:
+    item: SjVal = sj_struct()
+    sj_set(item, "type", sj_str("text"))
+    sj_set(item, "text", sj_str(sj_dumps(report)))
+    content: SjVal = sj_arr()
+    sj_push(content, item)
+    result: SjVal = sj_struct()
+    sj_set(result, "content", content)
+    sj_set(result, "structuredContent", report)
+    sj_set(result, "isError", sj_bool(failed))
+    return rpc_result(id, result)
+
+
+def tool_failure(id: SjVal, name: str, reason: str) -> str:
+    return tool_response(id, report_new(name, "FAIL", reason), True)
+
+
+def call_tool(s: Server, id: SjVal, params: SjVal) -> str:
+    name_value: SjVal = sj_get(params, "name")
+    if name_value.kind != SJ_STR:
+        return rpc_error(id, -32602, "params.name must be a string")
+    name: str = name_value.s
+    known: bool = False
+    for n in tool_names():
+        if n == name:
+            known = True
+    if not known:
+        return rpc_error(id, -32602, "unknown tool")
+    args: SjVal = SjVal(SJ_OBJ)
+    if sj_has(params, "arguments"):
+        args = sj_get(params, "arguments")
+    if args.kind != SJ_OBJ:
+        return rpc_error(id, -32602, "arguments must be an object")
+    problem: str = schema_error(name, args)
+    if problem != "":
+        return rpc_error(id, -32602, problem)
+    if name == "universal_capabilities":
+        return tool_response(id, tool_capabilities(s), False)
+    if name == "universal_report":
+        wanted: str = sj_get(args, "run_id").s
+        for i in range(len(s.run_ids)):
+            if s.run_ids[i] == wanted:
+                return tool_response(id, sj_parse(s.reports[i]).val, False)
+        # An earlier session's report: run_id is digits and '-' only, so it cannot leave the root.
+        saved: str = join(run_dir(s, wanted), "report.json")
+        if exists(saved):
+            try:
+                stored: SjResult = sj_parse_bytes(to_u8(read_bytes(saved)))
+                if stored.ok:
+                    return tool_response(id, stored.val, False)
+            except OSError as error:
+                log(str(error))
+        return tool_failure(id, name, "unknown run_id")
+    if s.catalog.error != "":
+        return tool_failure(id, name, "fixture manifest unavailable: " + s.catalog.error)
+    if name == "universal_run_suite":
+        suite_report: SjVal = tool_run_suite(s, sj_get(args, "suite").s, sj_get(args, "host_profile").s)
+        return tool_response(id, suite_report, False)
+    key: str = "test_id"
+    if name == "universal_inspect":
+        key = "fixture_id"
+    index: int = s.catalog.find(sj_get(args, key).s)
+    if index < 0:
+        return tool_failure(id, name, "no such fixture in the allowlist")
+    f: Fixture = s.catalog.items[index]
+    report: SjVal = sj_null()
+    if name == "universal_inspect":
+        report = tool_inspect(s, f)
+    elif name == "universal_run_test":
+        report = tool_run_test(s, f, sj_get(args, "host_profile").s)
+    elif name == "universal_compare":
+        report = tool_compare(s, f)
+    else:
+        report = tool_benchmark(s, f, int(sj_get(args, "iterations").num))
+    return tool_response(id, report, sj_has(report, "tool_error"))
+
+
+def initialize(s: Server, id: SjVal, params: SjVal) -> str:
+    requested: SjVal = sj_get(params, "protocolVersion")
+    if requested.kind != SJ_STR:
+        return rpc_error(id, -32602, "protocolVersion must be a string")
+    version: str = LATEST_PROTOCOL
+    if requested.s == "2025-03-26" or requested.s == "2024-11-05":
+        version = requested.s
+    s.initialized = True
+    info: SjVal = sj_struct()
+    sj_set(info, "name", sj_str("tigruniversal-test"))
+    sj_set(info, "version", sj_str("0.1.0"))
+    capabilities: SjVal = sj_struct()
+    sj_set(capabilities, "tools", sj_struct())
+    result: SjVal = sj_struct()
+    sj_set(result, "protocolVersion", sj_str(version))
+    sj_set(result, "capabilities", capabilities)
+    sj_set(result, "serverInfo", info)
+    return rpc_result(id, result)
+
+
+def handle(s: Server, frame: list[int]) -> str:
+    """The response line, or "" when none is due."""
+    parsed: SjResult = sj_parse_bytes(to_u8(frame))
+    if not parsed.ok:
+        return rpc_error(sj_null(), -32700, "parse error")
+    msg: SjVal = parsed.val
+    if msg.kind != SJ_OBJ:
+        return rpc_error(sj_null(), -32600, "request must be a single JSON object")
+    has_id: bool = sj_has(msg, "id")
+    id: SjVal = sj_get(msg, "id")
+    if has_id and id.kind != SJ_STR and id.kind != SJ_INT:
+        return rpc_error(sj_null(), -32600, "id must be a string or an integer")
+    version: SjVal = sj_get(msg, "jsonrpc")
+    method: SjVal = sj_get(msg, "method")
+    if version.kind != SJ_STR or version.s != "2.0" or method.kind != SJ_STR:
+        if has_id and (sj_has(msg, "result") or sj_has(msg, "error")):
+            return ""
+        return rpc_error(id, -32600, "invalid request")
+    if not has_id:
+        return ""
+    params: SjVal = SjVal(SJ_OBJ)
+    if sj_has(msg, "params"):
+        params = sj_get(msg, "params")
+    if params.kind != SJ_OBJ:
+        return rpc_error(id, -32602, "params must be an object")
+    if method.s == "ping":
+        return rpc_result(id, sj_struct())
+    if method.s == "initialize":
+        return initialize(s, id, params)
+    if method.s == "tools/list" or method.s == "tools/call":
+        if not s.initialized:
+            return rpc_error(id, -32002, "server not initialized")
+        if method.s == "tools/list":
+            return rpc_result(id, tool_list())
+        return call_tool(s, id, params)
+    return rpc_error(id, -32601, "method not found")
+
+
+def bounded(text: str, low: int, high: int) -> int:
+    if not only_chars(text, "0123456789", 9) or int(text) < low or int(text) > high:
+        log("option value out of range: " + text)
+        sys.exit(2)
+    return int(text)
+
+
+def parse_args(argv: list[str]) -> Config:
+    cfg: Config = Config()
+    i: int = 1
+    while i < len(argv):
+        a: str = argv[i]
+        if a == "--stdio":
+            i += 1
+            continue
+        if i + 1 >= len(argv):
+            log("unknown or incomplete option: " + a)
+            sys.exit(2)
+        v: str = argv[i + 1]
+        if a == "--fixture-root":
+            cfg.fixture_root = v
+        elif a == "--runtime":
+            cfg.runtime = v
+        elif a == "--artifact-root":
+            cfg.artifact_root = v
+        elif a == "--timeout-ms":
+            cfg.timeout_ms = bounded(v, 100, 60000)
+        elif a == "--memory-mb":
+            cfg.memory_mb = bounded(v, 16, 4096)
+        elif a == "--max-output":
+            cfg.max_output = bounded(v, 256, 4194304)
+        elif a == "--sandbox-fault":
+            # test hook: it can only make launches be refused
+            if v not in SANDBOX_STEPS:
+                log("unknown sandbox step: " + v)
+                sys.exit(2)
+            cfg.sandbox_fault = v
+        else:
+            log("unknown option: " + a)
+            sys.exit(2)
+        i += 2
+    return cfg
+
+
+def serve() -> None:
+    s: Server = Server(parse_args(sys.argv))
+    if s.catalog.error != "":
+        log(s.catalog.error)
+    prepare_input()
+    frame: list[int] = []
+    overflow: bool = False
+    while True:
+        byte: int = read_byte()
+        if byte < 0:
+            return
+        if byte == 10:
+            response: str = ""
+            if overflow:
+                response = rpc_error(sj_null(), -32700, "frame exceeds " + str(FRAME_LIMIT) + " bytes")
+            elif len(frame) > 0 and not (len(frame) == 1 and frame[0] == 13):
+                response = handle(s, frame)
+            if response != "":
+                write_stdout(response + "\n")
+            frame = []
+            overflow = False
+        elif len(frame) < FRAME_LIMIT:
+            frame.append(byte)
+        else:
+            overflow = True
+
+
+serve()

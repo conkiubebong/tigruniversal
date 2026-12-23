@@ -1,0 +1,56 @@
+"""The only part of the CPU engine that depends on the host (x86-64): executable pages and the
+calling convention of the FP stubs. `mem.map`/`mem.protect` are portable, and x86 keeps the
+instruction cache coherent.
+
+A stub is entered with the address of its scratch block as the only C argument and expects it in
+RCX. Win64 passes it there; a System V host (feature "linux-host") passes it in RDI, so
+`x_fp_entry` moves it. Everything a stub clobbers is volatile in both conventions.
+
+DaoMai 0.2.36 has no indirect calls on Linux (tigruniversal/docs/PORTING.md), so there the stub is the
+comparator of a one-element libc `bsearch`: exactly one synchronous call, stub(key, element).
+"""
+import mem
+
+
+#if feature("linux-host")
+@extern("C", dll="libc.so.6", name="bsearch")
+def x_libc_bsearch(key: int, base: int, count: int, size: int, compare: int) -> int:
+    pass
+
+
+def x_fp_invoke(code: int, scratch: int) -> int:
+    return x_libc_bsearch(scratch, scratch, 1, 1, code)
+
+
+def x_fp_entry() -> list[int]:
+    """Bytes that move the argument into RCX (mov rcx, rdi)."""
+    out: list[int] = [0x48, 0x89, 0xF9]
+    return out
+#else
+@extern("C", indirect=True)
+def x_fp_invoke(code: int, scratch: int) -> int:
+    pass
+
+
+def x_fp_entry() -> list[int]:
+    """Bytes that move the argument into RCX. Win64: nothing to do."""
+    out: list[int] = []
+    return out
+#endif
+
+
+def x_fp_code_alloc(size: int) -> int:
+    """Read+execute memory; never writable and executable at once."""
+    at: int = mem.map(size, 3)
+    mem.protect(at, size, 5)
+    return at
+
+
+def x_fp_code_write(page: int, at: int, code: list[int]) -> None:
+    """Copy `code` to `at`, inside the 4096-byte `page`."""
+    mem.protect(page, 4096, 3)
+    i: int = 0
+    while i < len(code):
+        mem.write_u8(at + i, code[i])
+        i += 1
+    mem.protect(page, 4096, 5)

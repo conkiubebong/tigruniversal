@@ -1,0 +1,22 @@
+@extern("C", dll="kernel32.dll")
+def GetCurrentProcess() -> int:
+    pass
+
+@extern("C", dll="kernel32.dll")
+def K32GetProcessMemoryInfo(process: int, counters: list[u8], size: u32) -> i32:
+    pass
+
+def peak_mb() -> int:
+    info: bytearray = bytearray(72)
+    K32GetProcessMemoryInfo(GetCurrentProcess(), info, u32(72))
+    return info.read_u64_le(8) // 1048576
+
+def run(n: int) -> None:
+    i: int = 0
+    s: u64 = u64(1)
+    while i < n:
+        s = s.wrapping_mul(u64(3)).wrapping_add(u64(i))
+        i += 1
+
+run(10000000)
+print("after 10M u64 ops peak MB", peak_mb())

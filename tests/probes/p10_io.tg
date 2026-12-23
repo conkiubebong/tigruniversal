@@ -1,0 +1,51 @@
+import fs
+import sys
+
+@extern("C", dll="kernel32.dll")
+def GetStdHandle(which: u32) -> int:
+    pass
+
+@extern("C", dll="kernel32.dll")
+def ReadFile(h: int, buf: list[u8], n: u32, got: list[u32], overlapped: int) -> i32:
+    pass
+
+@extern("C", dll="kernel32.dll")
+def WriteFile(h: int, buf: list[u8], n: u32, done: list[u32], overlapped: int) -> i32:
+    pass
+
+stdin: int = GetStdHandle(u32(4294967286))
+stdout: int = GetStdHandle(u32(4294967285))
+chunk: bytearray = bytearray(4096)
+data: list[u8] = []
+got: list[u32] = [u32(0)]
+while True:
+    if int(ReadFile(stdin, chunk, u32(4096), got, 0)) == 0 or int(got[0]) == 0:
+        break
+    i: int = 0
+    while i < int(got[0]):
+        data.append(chunk[i])
+        i += 1
+done: list[u32] = [u32(0)]
+if len(data) > 0:
+    WriteFile(stdout, data, u32(len(data)), done, 0)
+
+# file round trip through fs
+if len(sys.argv) > 1:
+    out: list[int] = []
+    j: int = 0
+    while j < len(data):
+        out.append(int(data[j]))
+        j += 1
+    fs.write_bytes(sys.argv[1], out)
+    back: list[int] = fs.read_bytes(sys.argv[1])
+    same: bool = len(back) == len(out)
+    k: int = 0
+    while same and k < len(out):
+        same = back[k] == out[k]
+        k += 1
+    eprint("fs roundtrip " + str(len(back)) + " " + str(same) + " exists " + str(fs.exists(sys.argv[1])))
+    try:
+        missing: list[int] = fs.read_bytes("Z:\\no\\such\\file")
+        eprint(str(len(missing)))
+    except OSError as e:
+        eprint("OSError " + str(e))

@@ -1,0 +1,484 @@
+"""Bounded 64-bit Mach-O parser (x86-64 and ARM64) and fat (universal) file index.
+
+Input is a host memory block of `size` bytes. Malformed input sets `error`; every offset is checked
+before it is read, so nothing traps. A fat file is indexed with `tu_fat_parse`, then one slice is
+parsed with `tu_macho_parse(data + slice.offset, slice.size)`. No Darwin behaviour is emulated.
+"""
+import mem
+
+from tigruniversal.tu_types import TU_PROT_X
+from tigruniversal.tu_gmem import TU_ADDR_MAX, TU_PAGE
+from tigruniversal.tu_elf64 import tu_file_range_ok
+
+TU_CPU_X86_64: int = 16777223
+TU_CPU_ARM64: int = 16777228
+
+TU_MH_OBJECT: int = 1
+TU_MH_EXECUTE: int = 2
+TU_MH_DYLIB: int = 6
+TU_MH_DYLINKER: int = 7
+TU_MH_BUNDLE: int = 8
+TU_MH_PIE: int = 2097152
+
+# Load commands. `TuDylib.kind` is one of the five dylib commands.
+TU_LC_UNIXTHREAD: int = 5
+TU_LC_LOAD_DYLIB: int = 12
+TU_LC_ID_DYLIB: int = 13
+TU_LC_LOAD_DYLINKER: int = 14
+TU_LC_SEGMENT_64: int = 25
+TU_LC_UUID: int = 27
+TU_LC_LAZY_LOAD_DYLIB: int = 32
+TU_LC_DYLD_INFO: int = 34
+TU_LC_ENCRYPTION_INFO_64: int = 44
+TU_LC_BUILD_VERSION: int = 50
+TU_LC_LOAD_WEAK_DYLIB: int = 2147483672
+TU_LC_RPATH: int = 2147483676
+TU_LC_REEXPORT_DYLIB: int = 2147483679
+TU_LC_DYLD_INFO_ONLY: int = 2147483682
+TU_LC_LOAD_UPWARD_DYLIB: int = 2147483683
+TU_LC_MAIN: int = 2147483688
+TU_LC_DYLD_CHAINED_FIXUPS: int = 2147483700
+
+TU_MACHO_MAX_CMDS: int = 4096
+TU_MACHO_MAX_SEGMENTS: int = 256
+TU_MACHO_MAX_SECTIONS: int = 4096
+TU_MACHO_MAX_PATH: int = 1024
+TU_FAT_MAX_ARCHS: int = 32
+
+
+class TuMachSection:
+    name: str
+    addr: int
+    size: int
+    offset: int
+    flags: int
+
+    def __init__(self, name: str, addr: int, size: int, offset: int, flags: int) -> None:
+        self.name = name
+        self.addr = addr
+        self.size = size
+        self.offset = offset
+        self.flags = flags
+
+
+class TuMachSegment:
+    """`initprot` and `maxprot` use the TU_PROT bits (VM_PROT_READ/WRITE/EXECUTE are 1/2/4)."""
+
+    name: str
+    vmaddr: int
+    vmsize: int
+    fileoff: int
+    filesize: int
+    maxprot: int
+    initprot: int
+    sections: list[TuMachSection]
+
+    def __init__(self, name: str, vmaddr: int, vmsize: int, fileoff: int, filesize: int, maxprot: int, initprot: int) -> None:
+        self.name = name
+        self.vmaddr = vmaddr
+        self.vmsize = vmsize
+        self.fileoff = fileoff
+        self.filesize = filesize
+        self.maxprot = maxprot
+        self.initprot = initprot
+        self.sections = []
+
+
+class TuDylib:
+    kind: int
+    path: str
+    current: int
+    compat: int
+
+    def __init__(self, kind: int, path: str, current: int, compat: int) -> None:
+        self.kind = kind
+        self.path = path
+        self.current = current
+        self.compat = compat
+
+
+class TuMacho:
+    """Parse result. Only meaningful when `error` is empty.
+
+    `entry` is an unslid virtual address, or -1 when the file has none (libraries).
+    `dylibs` are the dependencies in ordinal order; `id_path` is this library's own install name.
+    """
+
+    error: str
+    cputype: int
+    cpusubtype: int
+    filetype: int
+    flags: int
+    ncmds: int
+    segments: list[TuMachSegment]
+    dylibs: list[TuDylib]
+    id_path: str
+    dylinker: str
+    rpaths: list[str]
+    uuid: str
+    entry: int
+    entry_offset: int
+    stack_size: int
+    platform: int
+    min_os: int
+    has_dyld_info: bool
+    has_chained_fixups: bool
+    encrypted: bool
+    unknown_required: list[int]
+
+    def __init__(self) -> None:
+        self.error = ""
+        self.cputype = 0
+        self.cpusubtype = 0
+        self.filetype = 0
+        self.flags = 0
+        self.ncmds = 0
+        self.segments = []
+        self.dylibs = []
+        self.id_path = ""
+        self.dylinker = ""
+        self.rpaths = []
+        self.uuid = ""
+        self.entry = -1
+        self.entry_offset = -1
+        self.stack_size = 0
+        self.platform = 0
+        self.min_os = 0
+        self.has_dyld_info = False
+        self.has_chained_fixups = False
+        self.encrypted = False
+        self.unknown_required = []
+
+
+class TuFatSlice:
+    cputype: int
+    cpusubtype: int
+    offset: int
+    size: int
+
+    def __init__(self, cputype: int, cpusubtype: int, offset: int, size: int) -> None:
+        self.cputype = cputype
+        self.cpusubtype = cpusubtype
+        self.offset = offset
+        self.size = size
+
+
+class TuFat:
+    """`fat` False: a thin file, described by a single slice covering it."""
+
+    error: str
+    fat: bool
+    slices: list[TuFatSlice]
+
+    def __init__(self) -> None:
+        self.error = ""
+        self.fat = False
+        self.slices = []
+
+
+def tu_be32(at: int) -> int:
+    return (mem.read_u8(at) << 24) | (mem.read_u8(at + 1) << 16) | (mem.read_u8(at + 2) << 8) | mem.read_u8(at + 3)
+
+
+def tu_be64(at: int) -> int:
+    """-1 for values that do not fit a non-negative `int`."""
+    high: int = tu_be32(at)
+    if high >= 2147483648:
+        return -1
+    return (high << 32) | tu_be32(at + 4)
+
+
+def tu_fat_add(out: TuFat, size: int, s: TuFatSlice, align: int, table_end: int) -> None:
+    if s.offset < table_end or s.size < 1 or not tu_file_range_ok(s.offset, s.size, size):
+        out.error = "fat slice is outside the file"
+        return
+    if align > 30 or s.offset % (1 << align) != 0:
+        out.error = "fat slice is misaligned"
+        return
+    for other in out.slices:
+        if s.offset < other.offset + other.size and other.offset < s.offset + s.size:
+            out.error = "fat slices overlap"
+            return
+        if s.cputype == other.cputype and s.cpusubtype == other.cpusubtype:
+            out.error = "fat file repeats an architecture"
+            return
+    out.slices.append(s)
+
+
+def tu_fat_parse(data: int, size: int) -> TuFat:
+    out: TuFat = TuFat()
+    if size < 8:
+        out.error = "file is too short"
+        return out
+    magic: int = tu_be32(data)
+    if magic != 3405691582 and magic != 3405691583:
+        if size < 32 or mem.read_u32(data) != 4277009103:
+            out.error = "not a 64-bit little-endian Mach-O or fat file"
+            return out
+        out.slices.append(TuFatSlice(mem.read_u32(data + 4), mem.read_u32(data + 8), 0, size))
+        return out
+    out.fat = True
+    wide: bool = magic == 3405691583
+    entry: int = 20
+    if wide:
+        entry = 32
+    count: int = tu_be32(data + 4)
+    if count < 1 or count > TU_FAT_MAX_ARCHS:
+        out.error = "bad fat architecture count (a Java class file has the same magic)"
+        return out
+    table_end: int = 8 + count * entry
+    if table_end > size:
+        out.error = "fat architecture table is truncated"
+        return out
+    i: int = 0
+    while i < count:
+        at: int = data + 8 + i * entry
+        offset: int = 0
+        length: int = 0
+        align: int = 0
+        if wide:
+            offset = tu_be64(at + 8)
+            length = tu_be64(at + 16)
+            align = tu_be32(at + 24)
+        else:
+            offset = tu_be32(at + 8)
+            length = tu_be32(at + 12)
+            align = tu_be32(at + 16)
+        tu_fat_add(out, size, TuFatSlice(tu_be32(at), tu_be32(at + 4), offset, length), align, table_end)
+        if out.error != "":
+            return out
+        i += 1
+    return out
+
+
+def tu_fat_pick(fat: TuFat, cputype: int) -> int:
+    """Index of the first slice for `cputype`, or -1."""
+    i: int = 0
+    while i < len(fat.slices):
+        if fat.slices[i].cputype == cputype:
+            return i
+        i += 1
+    return -1
+
+
+def tu_macho_fixed_name(at: int) -> str:
+    """A 16 byte segment or section name; unprintable bytes become '?'."""
+    raw: list[u8] = []
+    i: int = 0
+    while i < 16:
+        b: int = mem.read_u8(at + i)
+        if b == 0:
+            break
+        if b < 32 or b > 126:
+            b = 63
+        raw.append(u8(b))
+        i += 1
+    if len(raw) == 0:
+        return ""
+    return raw.decode_utf8()
+
+
+def tu_macho_string(out: TuMacho, cmd: int, cmdsize: int, field: int, fixed: int) -> str:
+    """The string whose offset within the command is the u32 at `field`."""
+    if cmdsize < fixed:
+        out.error = "load command is too short"
+        return ""
+    off: int = mem.read_u32(cmd + field)
+    if off < fixed or off >= cmdsize:
+        out.error = "load command string offset is out of range"
+        return ""
+    raw: list[u8] = []
+    i: int = off
+    while i < cmdsize and len(raw) <= TU_MACHO_MAX_PATH:
+        b: int = mem.read_u8(cmd + i)
+        if b == 0:
+            if len(raw) == 0:
+                break
+            return raw.decode_utf8()
+        if b < 32 or b > 126:
+            break
+        raw.append(u8(b))
+        i += 1
+    out.error = "load command string is empty, unterminated or not printable ASCII"
+    return ""
+
+
+def tu_macho_segment(out: TuMacho, size: int, cmd: int, cmdsize: int) -> None:
+    if cmdsize < 72:
+        out.error = "segment command is too short"
+        return
+    count: int = mem.read_u32(cmd + 64)
+    if count > TU_MACHO_MAX_SECTIONS or cmdsize < 72 + 80 * count:
+        out.error = "segment section count does not fit the command"
+        return
+    seg: TuMachSegment = TuMachSegment(tu_macho_fixed_name(cmd + 8), mem.read_i64(cmd + 24), mem.read_i64(cmd + 32), mem.read_i64(cmd + 40), mem.read_i64(cmd + 48), mem.read_u32(cmd + 56) & 7, mem.read_u32(cmd + 60) & 7)
+    if seg.vmsize < 0 or seg.vmsize > TU_ADDR_MAX or seg.vmaddr < 0 or seg.vmaddr > TU_ADDR_MAX - seg.vmsize:
+        out.error = "segment address range is out of bounds"
+        return
+    if not tu_file_range_ok(seg.fileoff, seg.filesize, size):
+        out.error = "segment file range is outside the file"
+        return
+    if out.filetype != TU_MH_OBJECT:
+        if seg.vmaddr % TU_PAGE != 0:
+            out.error = "segment address is not page aligned"
+            return
+        if seg.filesize > seg.vmsize and seg.vmsize != 0:
+            out.error = "segment filesize exceeds vmsize"
+            return
+    for other in out.segments:
+        if seg.vmsize > 0 and other.vmsize > 0 and seg.vmaddr < other.vmaddr + other.vmsize and other.vmaddr < seg.vmaddr + seg.vmsize:
+            out.error = "segments overlap"
+            return
+    i: int = 0
+    while i < count:
+        at: int = cmd + 72 + 80 * i
+        s: TuMachSection = TuMachSection(tu_macho_fixed_name(at), mem.read_i64(at + 32), mem.read_i64(at + 40), mem.read_u32(at + 48), mem.read_u32(at + 64))
+        if s.size < 0 or s.addr < seg.vmaddr or s.size > seg.vmsize or s.addr - seg.vmaddr > seg.vmsize - s.size:
+            out.error = "section is outside its segment"
+            return
+        kind: int = s.flags & 255
+        zerofill: bool = kind == 1 or kind == 12 or kind == 18
+        if not zerofill and s.offset != 0 and seg.filesize > 0:
+            if s.offset < seg.fileoff or s.size > seg.filesize or s.offset - seg.fileoff > seg.filesize - s.size:
+                out.error = "section file data is outside its segment"
+                return
+        seg.sections.append(s)
+        i += 1
+    if len(out.segments) >= TU_MACHO_MAX_SEGMENTS:
+        out.error = "too many segments"
+        return
+    out.segments.append(seg)
+
+
+def tu_macho_thread(out: TuMacho, cmd: int, cmdsize: int) -> None:
+    """Initial program counter of LC_UNIXTHREAD (x86_THREAD_STATE64 or ARM_THREAD_STATE64)."""
+    if cmdsize < 16:
+        out.error = "thread command is too short"
+        return
+    flavor: int = mem.read_u32(cmd + 8)
+    words: int = mem.read_u32(cmd + 12)
+    at: int = -1
+    if out.cputype == TU_CPU_X86_64 and flavor == 4 and words == 42:
+        at = 16 + 16 * 8
+    elif out.cputype == TU_CPU_ARM64 and flavor == 6 and words == 68:
+        at = 16 + 32 * 8
+    if at < 0 or cmdsize < 16 + 4 * words:
+        out.error = "unsupported thread state"
+        return
+    out.entry = mem.read_i64(cmd + at)
+
+
+def tu_macho_command(out: TuMacho, size: int, cmd: int, kind: int, cmdsize: int) -> None:
+    if kind == TU_LC_SEGMENT_64:
+        tu_macho_segment(out, size, cmd, cmdsize)
+    elif kind == TU_LC_LOAD_DYLIB or kind == TU_LC_LOAD_WEAK_DYLIB or kind == TU_LC_REEXPORT_DYLIB or kind == TU_LC_LAZY_LOAD_DYLIB or kind == TU_LC_LOAD_UPWARD_DYLIB:
+        path: str = tu_macho_string(out, cmd, cmdsize, 8, 24)
+        if out.error == "":
+            out.dylibs.append(TuDylib(kind, path, mem.read_u32(cmd + 16), mem.read_u32(cmd + 20)))
+    elif kind == TU_LC_ID_DYLIB:
+        out.id_path = tu_macho_string(out, cmd, cmdsize, 8, 24)
+    elif kind == TU_LC_LOAD_DYLINKER:
+        out.dylinker = tu_macho_string(out, cmd, cmdsize, 8, 12)
+    elif kind == TU_LC_RPATH:
+        rpath: str = tu_macho_string(out, cmd, cmdsize, 8, 12)
+        if out.error == "":
+            out.rpaths.append(rpath)
+    elif kind == TU_LC_MAIN:
+        if cmdsize < 24:
+            out.error = "LC_MAIN is too short"
+            return
+        out.entry_offset = mem.read_i64(cmd + 8)
+        out.stack_size = mem.read_i64(cmd + 16)
+        if out.entry_offset < 0 or out.entry_offset >= size:
+            out.error = "LC_MAIN entry offset is outside the file"
+    elif kind == TU_LC_UNIXTHREAD:
+        tu_macho_thread(out, cmd, cmdsize)
+    elif kind == TU_LC_UUID:
+        if cmdsize < 24:
+            out.error = "LC_UUID is too short"
+            return
+        digits: str = "0123456789ABCDEF"
+        text: str = ""
+        i: int = 0
+        while i < 16:
+            b: int = mem.read_u8(cmd + 8 + i)
+            text = text + digits[b >> 4] + digits[b & 15]
+            i += 1
+        out.uuid = text
+    elif kind == TU_LC_BUILD_VERSION:
+        if cmdsize < 24:
+            out.error = "LC_BUILD_VERSION is too short"
+            return
+        out.platform = mem.read_u32(cmd + 8)
+        out.min_os = mem.read_u32(cmd + 12)
+    elif kind == TU_LC_ENCRYPTION_INFO_64:
+        if cmdsize < 20:
+            out.error = "encryption info is too short"
+            return
+        out.encrypted = mem.read_u32(cmd + 16) != 0
+    elif kind == TU_LC_DYLD_INFO or kind == TU_LC_DYLD_INFO_ONLY:
+        out.has_dyld_info = True
+    elif kind == TU_LC_DYLD_CHAINED_FIXUPS:
+        out.has_chained_fixups = True
+    elif kind >= 2147483648:
+        out.unknown_required.append(kind)
+
+
+def tu_macho_entry(out: TuMacho) -> None:
+    """Turn LC_MAIN's file offset into an address and require the entry to be executable."""
+    if out.entry_offset >= 0:
+        if out.entry != -1:
+            out.error = "both LC_MAIN and LC_UNIXTHREAD"
+            return
+        for s in out.segments:
+            if out.entry_offset >= s.fileoff and out.entry_offset - s.fileoff < s.filesize:
+                out.entry = s.vmaddr + (out.entry_offset - s.fileoff)
+                break
+        if out.entry == -1:
+            out.error = "entry offset is in no segment"
+            return
+    if out.entry == -1:
+        return
+    for s in out.segments:
+        if (s.initprot & TU_PROT_X) != 0 and out.entry >= s.vmaddr and out.entry - s.vmaddr < s.vmsize:
+            return
+    out.error = "entry point is not in an executable segment"
+
+
+def tu_macho_parse(data: int, size: int) -> TuMacho:
+    """One thin Mach-O (a whole file or a fat slice)."""
+    out: TuMacho = TuMacho()
+    if size < 32 or mem.read_u32(data) != 4277009103:
+        out.error = "not a 64-bit little-endian Mach-O"
+        return out
+    out.cputype = mem.read_u32(data + 4)
+    out.cpusubtype = mem.read_u32(data + 8)
+    out.filetype = mem.read_u32(data + 12)
+    out.ncmds = mem.read_u32(data + 16)
+    total: int = mem.read_u32(data + 20)
+    out.flags = mem.read_u32(data + 24)
+    if out.cputype != TU_CPU_X86_64 and out.cputype != TU_CPU_ARM64:
+        out.error = "CPU type is neither x86-64 nor ARM64"
+        return out
+    if out.ncmds > TU_MACHO_MAX_CMDS or total > size - 32:
+        out.error = "load commands are outside the file"
+        return out
+    at: int = 0
+    i: int = 0
+    while i < out.ncmds:
+        if total - at < 8:
+            out.error = "load command count exceeds the command area"
+            return out
+        cmd: int = data + 32 + at
+        kind: int = mem.read_u32(cmd)
+        cmdsize: int = mem.read_u32(cmd + 4)
+        if cmdsize < 8 or cmdsize % 8 != 0 or cmdsize > total - at:
+            out.error = "bad load command size"
+            return out
+        tu_macho_command(out, size, cmd, kind, cmdsize)
+        if out.error != "":
+            return out
+        at += cmdsize
+        i += 1
+    tu_macho_entry(out)
+    return out

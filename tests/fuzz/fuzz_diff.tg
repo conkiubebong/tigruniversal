@@ -1,0 +1,712 @@
+"""Differential CPU fuzzer: one static ELF of non-faulting random instructions, run natively
+(WSL) and by the runtime; the two outputs must be identical.
+
+fuzz_diff gen --out F.elf [--seed S] [--count N] [--list cases.txt]
+fuzz_diff cmp --native A --tu B --list cases.txt
+"""
+import mem
+import sys
+
+from tigruniversal.tu_host import host_read_file
+from tigruniversal.tu_host_api import TuHostFile
+import fs
+from fz_common import FzRng, fz_arg, fz_text_arg, fz_log, fz_hex_bytes
+
+CODE_BASE: int = 4194304
+OUT: int = 8388608
+SCR: int = 6291456
+REC: int = 200
+
+
+class Case:
+    code: list[int]
+    mask: int
+    regs: list[int]
+    x87: bool
+    kind: str
+
+    def __init__(self) -> None:
+        self.code = []
+        self.mask = 3285
+        self.regs = []
+        self.x87 = False
+        self.kind = ""
+
+
+def le(out: list[int], v: int, n: int) -> None:
+    i: int = 0
+    while i < n:
+        out.append((v >> (8 * i)) & 255)
+        i += 1
+
+
+def emit(out: list[int], data: list[int]) -> None:
+    for b in data:
+        out.append(b)
+
+
+def mov_imm(out: list[int], r: int, v: int) -> None:
+    out.append(0x48 | (r >> 3))
+    out.append(0xB8 + (r & 7))
+    le(out, v, 8)
+
+
+def store(out: list[int], r: int, addr: int) -> None:
+    out.append(0x48 | ((r >> 3) << 2))
+    out.append(0x89)
+    out.append(4 | ((r & 7) << 3))
+    out.append(0x25)
+    le(out, addr, 4)
+
+
+def load(out: list[int], r: int, addr: int) -> None:
+    out.append(0x48 | ((r >> 3) << 2))
+    out.append(0x8B)
+    out.append(4 | ((r & 7) << 3))
+    out.append(0x25)
+    le(out, addr, 4)
+
+
+def abs_op(out: list[int], head: list[int], addr: int) -> None:
+    emit(out, head)
+    le(out, addr, 4)
+
+
+def anyreg(g: FzRng) -> int:
+    r: int = g.below(15)
+    if r >= 4:
+        r += 1
+    return r
+
+
+def width(g: FzRng) -> int:
+    return g.pick([1, 2, 4, 8])
+
+
+def prefixed(c: Case, w: int, reg: int, rm: int, op: list[int], need_rex: bool) -> None:
+    """66 / REX / opcode. `rm` is the register in ModRM.rm (or -1 for a memory operand)."""
+    if w == 2:
+        c.code.append(0x66)
+    rex: int = 0
+    if w == 8:
+        rex = 8
+    if reg >= 8:
+        rex = rex | 4
+    if rm >= 8:
+        rex = rex | 1
+    if rex != 0 or need_rex:
+        c.code.append(0x40 | rex)
+    emit(c.code, op)
+
+
+def modrm(g: FzRng, c: Case, reg: int, rm: int, off: int) -> None:
+    if rm >= 0:
+        c.code.append(0xC0 | ((reg & 7) << 3) | (rm & 7))
+        return
+    c.code.append(4 | ((reg & 7) << 3))
+    c.code.append(0x25)
+    le(c.code, SCR + off, 4)
+
+
+def rm_or_mem(g: FzRng) -> int:
+    if g.one_in(3):
+        return -1
+    return anyreg(g)
+
+
+def pick_value(g: FzRng) -> int:
+    k: int = g.below(6)
+    if k == 0:
+        return g.edge()
+    if k == 1:
+        return g.pick([-9223372036854775807 - 1, 9223372036854775807, -1, 2147483648, 4294967295, 32768, 128, 9187201950435737471, -9187201950435737472])
+    if k == 2:
+        return g.below(70) - 4
+    return g.next()
+
+
+def float_bits(g: FzRng) -> int:
+    k: int = g.below(8)
+    if k == 0:
+        # f64: inf, -inf, qNaN, sNaN, -0, denormal, max, 1.0
+        return g.pick([9218868437227405312, -4503599627370496, 9221120237041090561, 9218868437227405313, -9223372036854775807 - 1, 1, 9218868437227405311, 4607182418800017408])
+    if k == 1:
+        # pairs of f32 specials
+        lo: int = g.pick([2139095040, 4286578688, 2143289344, 2139095041, 2147483648, 1, 2139095039, 1065353216])
+        hi: int = g.pick([2139095040, 8388608, 2143289345, 2139095041, 0, 1, 1325400064, 1056964608])
+        return lo | (hi << 32) if hi < 2147483648 else lo
+    if k == 2:
+        return g.below(200) - 100
+    if k == 3:
+        return 4607182418800017408 + g.below(2000000) - 1000000
+    return g.next()
+
+
+def shift_mask(kind: int, count: int, w: int) -> int:
+    c: int = count & (63 if w == 8 else 31)
+    if c == 0:
+        return 3285
+    if kind < 4:
+        return 3285 if c == 1 else 3285 & ~2048
+    m: int = 3285 & ~16
+    if c != 1:
+        m = m & ~2048
+    if (kind == 4 or kind == 5 or kind == 6) and c >= w * 8:
+        m = m & ~1
+    return m
+
+
+def sse_case(g: FzRng, c: Case) -> None:
+    k: int = g.below(8)
+    if k == 0:
+        ops: list[int] = [0x60, 0x61, 0x62, 0x63, 0x64, 0x65, 0x66, 0x67, 0x68, 0x69, 0x6A, 0x6B, 0x6C, 0x6D, 0x74, 0x75, 0x76, 0xD1, 0xD2, 0xD3, 0xD4, 0xD5, 0xD8, 0xD9, 0xDA, 0xDB, 0xDC, 0xDD, 0xDE, 0xDF, 0xE0, 0xE1, 0xE2, 0xE3, 0xE4, 0xE5, 0xE8, 0xE9, 0xEA, 0xEB, 0xEC, 0xED, 0xEE, 0xEF, 0xF1, 0xF2, 0xF3, 0xF4, 0xF5, 0xF6, 0xF8, 0xF9, 0xFA, 0xFB, 0xFC, 0xFD, 0xFE]
+        emit(c.code, [0x66, 0x0F, g.pick(ops), 0xC1])
+        c.kind = "sse-int"
+    elif k == 1:
+        op: int = g.pick([0x71, 0x72, 0x73])
+        ext: int = g.pick([2, 4, 6]) if op != 0x73 else g.pick([2, 3, 6, 7])
+        emit(c.code, [0x66, 0x0F, op, 0xC0 | (ext << 3) | g.below(2), g.pick([0, 1, 7, 15, 16, 31, 32, 63, 64, 255])])
+        c.kind = "sse-shift"
+    elif k == 2 or k == 3:
+        pfx: int = g.pick([0, 0x66, 0xF3, 0xF2])
+        op2: int = g.pick([0x51, 0x58, 0x59, 0x5C, 0x5D, 0x5E, 0x5F, 0xC2, 0x5A])
+        if pfx != 0:
+            c.code.append(pfx)
+        emit(c.code, [0x0F, op2, 0xC1])
+        if op2 == 0xC2:
+            c.code.append(g.below(8))
+        c.kind = "sse-float"
+    elif k == 4:
+        choice: int = g.below(4)
+        if choice == 0:
+            if g.one_in(2):
+                c.code.append(0x66)
+            emit(c.code, [0x0F, g.pick([0x14, 0x15, 0x54, 0x55, 0x56, 0x57]), 0xC1])
+        elif choice == 1:
+            pfx2: int = g.pick([0, 0x66, 0xF3])
+            if pfx2 != 0:
+                c.code.append(pfx2)
+            emit(c.code, [0x0F, 0x5B, 0xC1])
+        elif choice == 2:
+            emit(c.code, [g.pick([0x66, 0xF3, 0xF2]), 0x0F, 0xE6, 0xC1])
+        else:
+            emit(c.code, [g.pick([0x66, 0xF3, 0xF2]), 0x0F, 0x70, 0xC1, g.below(256)])
+        c.kind = "sse-misc"
+    elif k == 5:
+        if g.one_in(2):
+            c.code.append(0x66)
+        emit(c.code, [0x0F, g.pick([0x2E, 0x2F]), 0xC1])
+        c.kind = "sse-comis"
+    elif k == 6:
+        r: int = anyreg(g)
+        src: int = anyreg(g)
+        choice2: int = g.below(3)
+        if choice2 == 0:
+            prefixed_sse(c, g.pick([0xF3, 0xF2]), g.one_in(2), 0, src, [0x0F, 0x2A])
+            c.code.append(0xC0 | (src & 7))
+        elif choice2 == 1:
+            prefixed_sse(c, g.pick([0xF3, 0xF2]), g.one_in(2), r, 0, [0x0F, g.pick([0x2C, 0x2D])])
+            c.code.append(0xC0 | ((r & 7) << 3))
+        else:
+            prefixed_sse(c, 0x66, False, 0, src, [0x0F, 0xC4])
+            emit(c.code, [0xC0 | (src & 7), g.below(8)])
+        c.kind = "sse-cvt"
+    else:
+        r2: int = anyreg(g)
+        choice3: int = g.below(3)
+        if choice3 == 0:
+            prefixed_sse(c, g.pick([0, 0x66]), False, r2, 0, [0x0F, 0x50])
+            c.code.append(0xC0 | ((r2 & 7) << 3))
+        elif choice3 == 1:
+            prefixed_sse(c, 0x66, False, r2, 0, [0x0F, 0xD7])
+            c.code.append(0xC0 | ((r2 & 7) << 3))
+        else:
+            prefixed_sse(c, 0x66, False, r2, 0, [0x0F, 0xC5])
+            emit(c.code, [0xC0 | ((r2 & 7) << 3), g.below(8)])
+        c.kind = "sse-mask"
+
+
+def prefixed_sse(c: Case, pfx: int, wide: bool, reg: int, rm: int, op: list[int]) -> None:
+    if pfx != 0:
+        c.code.append(pfx)
+    rex: int = 0
+    if wide:
+        rex = 8
+    if reg >= 8:
+        rex = rex | 4
+    if rm >= 8:
+        rex = rex | 1
+    if rex != 0:
+        c.code.append(0x40 | rex)
+    emit(c.code, op)
+
+
+def x87_case(g: FzRng, c: Case) -> None:
+    c.x87 = True
+    c.kind = "x87"
+    for r in [0, 1]:
+        c.code.append(0x50 + r)
+        if g.one_in(3):
+            emit(c.code, [0xDF, 0x2C, 0x24])
+        else:
+            emit(c.code, [0xDD, 0x04, 0x24])
+        c.code.append(0x58 + r)
+    op: int = g.pick([0xD8, 0xD9, 0xDB, 0xDC, 0xDE, 0xDF])
+    b: int = 0
+    if op == 0xD8:
+        b = 0xC1 + 8 * g.below(8)
+    elif op == 0xD9:
+        b = g.pick([0xC1, 0xC9, 0xE0, 0xE1, 0xE4, 0xE5, 0xE8, 0xE9, 0xEA, 0xEB, 0xEC, 0xED, 0xEE, 0xF0, 0xF1, 0xF2, 0xF3, 0xF4, 0xF5, 0xF8, 0xF9, 0xFA, 0xFB, 0xFC, 0xFD, 0xFE, 0xFF])
+    elif op == 0xDB:
+        b = g.pick([0xE9, 0xF1, 0xC1, 0xD9])
+    elif op == 0xDC:
+        b = g.pick([0xC1, 0xC9, 0xE1, 0xE9, 0xF1, 0xF9])
+    elif op == 0xDE:
+        b = g.pick([0xC1, 0xC9, 0xD9, 0xE1, 0xE9, 0xF1, 0xF9])
+    else:
+        b = g.pick([0xE9, 0xF1])
+    emit(c.code, [op, b])
+
+
+def make_case(g: FzRng) -> Case:
+    c: Case = Case()
+    i: int = 0
+    while i < 16:
+        c.regs.append(pick_value(g))
+        i += 1
+    k: int = g.below(24)
+    w: int = width(g)
+    reg: int = anyreg(g)
+    rm: int = rm_or_mem(g)
+    off: int = g.below(9)
+    byte_rex: bool = w == 1 and g.one_in(2)
+    if k == 0 or k == 1:
+        kind: int = g.below(8)
+        form: int = g.below(4)
+        if form < 2 and w != 1:
+            form = 1
+        if form >= 2 and w != 1:
+            form = 3
+        if w == 1:
+            form = form & 2
+        prefixed(c, w, reg, rm, [kind * 8 + form], byte_rex)
+        modrm(g, c, reg, rm, off)
+        if kind == 1 or kind == 4 or kind == 6:
+            c.mask = 3285 & ~16
+        c.kind = "alu"
+    elif k == 2:
+        kind2: int = g.below(8)
+        op: int = 0x80
+        n: int = 1
+        if w != 1:
+            op = g.pick([0x81, 0x83])
+            n = 1 if op == 0x83 else (2 if w == 2 else 4)
+        prefixed(c, w, 0, rm, [op], byte_rex)
+        modrm(g, c, kind2, rm, off)
+        le(c.code, g.value(), n)
+        if kind2 == 1 or kind2 == 4 or kind2 == 6:
+            c.mask = 3285 & ~16
+        c.kind = "alu-imm"
+    elif k == 3:
+        ext: int = g.below(4)
+        base: int = 0xF6 if ext >= 2 else 0xFE
+        sub: int = ext if ext >= 2 else ext
+        prefixed(c, w, 0, rm, [base if w == 1 else base + 1], byte_rex)
+        modrm(g, c, sub, rm, off)
+        c.kind = "inc/dec/not/neg"
+    elif k == 4:
+        which: int = g.below(3)
+        if which == 0:
+            prefixed(c, w, 0, rm, [0xF6 if w == 1 else 0xF7], byte_rex)
+            modrm(g, c, g.pick([4, 5]), rm, off)
+        else:
+            if w == 1:
+                w = 8
+            if which == 1:
+                prefixed(c, w, reg, rm, [0x0F, 0xAF], False)
+                modrm(g, c, reg, rm, off)
+            else:
+                op3: int = g.pick([0x69, 0x6B])
+                prefixed(c, w, reg, rm, [op3], False)
+                modrm(g, c, reg, rm, off)
+                le(c.code, g.value(), 1 if op3 == 0x6B else (2 if w == 2 else 4))
+        c.mask = 2049
+        c.kind = "mul"
+    elif k == 5:
+        signed: bool = g.one_in(2)
+        src: int = g.pick([1, 3, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15])
+        bits: int = w * 8
+        m: int = -1 if w == 8 else (1 << bits) - 1
+        d: int = c.regs[src] & m
+        if d == 0 or d == m:
+            d = 3 + g.below(100)
+            c.regs[src] = d
+        if w == 1:
+            c.regs[0] = c.regs[0] & ~65280
+            if signed:
+                c.regs[0] = c.regs[0] & ~65408
+        elif signed:
+            top: int = (c.regs[0] >> (bits - 1)) & 1
+            c.regs[2] = -top
+        else:
+            c.regs[2] = 0
+            if g.one_in(2) and w == 8 and c.regs[src] > 1:
+                c.regs[2] = (g.next() & 9223372036854775807) % c.regs[src]
+            elif g.one_in(2) and w < 8:
+                c.regs[2] = (g.next() & 9223372036854775807) % d
+        prefixed(c, w, 0, src, [0xF6 if w == 1 else 0xF7], w == 1)
+        modrm(g, c, 7 if signed else 6, src, off)
+        c.mask = 1024
+        c.kind = "div"
+    elif k == 6 or k == 7:
+        kind3: int = g.below(8)
+        choice: int = g.below(3)
+        count: int = g.pick([0, 1, 2, 7, 8, 9, 15, 16, 17, 31, 32, 33, 63, 64, 65, 255])
+        op4: int = 0xC0
+        if choice == 1:
+            op4 = 0xD0
+            count = 1
+        elif choice == 2:
+            op4 = 0xD2
+            c.regs[1] = (c.regs[1] & ~255) | count
+        if w != 1:
+            op4 += 1
+        prefixed(c, w, 0, rm, [op4], byte_rex)
+        modrm(g, c, kind3, rm, off)
+        if choice == 0:
+            c.code.append(count)
+        if choice == 2 and rm == 1:
+            count = c.regs[1] & 255
+        c.mask = shift_mask(kind3, count, w)
+        c.kind = "shift"
+    elif k == 8:
+        if w == 1:
+            w = 4
+        op5: int = g.pick([0xA4, 0xA5, 0xAC, 0xAD])
+        count2: int = g.pick([0, 1, 2, 5, 15, 16, 31, 32, 33, 63])
+        if w == 2:
+            count2 = g.pick([0, 1, 2, 5, 15, 16])
+        if (op5 & 1) != 0:
+            c.regs[1] = (c.regs[1] & ~255) | count2
+        prefixed(c, w, reg, rm, [0x0F, op5], False)
+        modrm(g, c, reg, rm, off)
+        if (op5 & 1) == 0:
+            c.code.append(count2)
+        eff: int = count2 & (63 if w == 8 else 31)
+        if eff == 0:
+            c.mask = 3285
+        elif eff == 1:
+            c.mask = 3285 & ~16
+        else:
+            c.mask = 3285 & ~2064
+        c.kind = "shld"
+    elif k == 9:
+        if w == 1:
+            w = 8
+        if g.one_in(2):
+            op6: int = g.pick([0xA3, 0xAB, 0xB3, 0xBB])
+            if rm < 0:
+                c.regs[reg] = g.below(64)
+                off = 0
+            prefixed(c, w, reg, rm, [0x0F, op6], False)
+            modrm(g, c, reg, rm, off)
+        else:
+            prefixed(c, w, 0, rm, [0x0F, 0xBA], False)
+            modrm(g, c, 4 + g.below(4), rm, off)
+            c.code.append(g.below(256))
+        c.mask = 1089
+        c.kind = "bt"
+    elif k == 10:
+        if w == 1:
+            w = 4
+        which2: int = g.below(3)
+        src2: int = anyreg(g)
+        if c.regs[src2] & 65535 == 0:
+            c.regs[src2] = c.regs[src2] | (1 << g.below(16))
+        if which2 == 0:
+            prefixed(c, w, reg, src2, [0x0F, g.pick([0xBC, 0xBD])], False)
+            c.mask = 1088
+        else:
+            if w == 2:
+                c.code.append(0x66)
+                w = 4
+            c.code.append(0xF3)
+            if which2 == 1:
+                prefixed(c, w, reg, src2, [0x0F, g.pick([0xBC, 0xBD])], False)
+                c.mask = 1089
+            else:
+                prefixed(c, w, reg, src2, [0x0F, 0xB8], False)
+        modrm(g, c, reg, src2, off)
+        c.kind = "bitscan"
+    elif k == 11:
+        if w == 1:
+            w = 8
+        prefixed(c, w, reg, rm, [0x0F, 0x40 + g.below(16)], False)
+        modrm(g, c, reg, rm, off)
+        c.kind = "cmov"
+    elif k == 12:
+        prefixed(c, 1, 0, rm, [0x0F, 0x90 + g.below(16)], g.one_in(2))
+        modrm(g, c, 0, rm, off)
+        c.kind = "setcc"
+    elif k == 13:
+        if w == 1:
+            w = 4
+        op7: int = g.pick([0xB6, 0xB7, 0xBE, 0xBF])
+        prefixed(c, w, reg, rm, [0x0F, op7], g.one_in(3))
+        modrm(g, c, reg, rm, off)
+        c.kind = "movx"
+    elif k == 14:
+        if g.one_in(2):
+            prefixed(c, w, reg, rm, [0x0F, g.pick([0xB0, 0xC0]) + (0 if w == 1 else 1)], byte_rex)
+            modrm(g, c, reg, rm, off)
+            c.kind = "xadd/cmpxchg"
+        else:
+            if g.one_in(2) and rm >= 0:
+                c.regs[0] = c.regs[rm]
+            prefixed(c, w, reg, rm, [0x86 if w == 1 else 0x87], byte_rex)
+            modrm(g, c, reg, rm, off)
+            c.kind = "xchg"
+    elif k == 15:
+        if w == 1:
+            w = 8
+        if w == 2:
+            w = 4
+        prefixed(c, w, 0, reg, [0x0F, 0xC8 + (reg & 7)], False)
+        c.kind = "bswap"
+    elif k == 16:
+        if w == 1:
+            w = 2
+        index: int = anyreg(g)
+        base2: int = anyreg(g)
+        mod: int = g.below(3)
+        rex: int = 0x40
+        if w == 8:
+            rex = rex | 8
+        rex = rex | ((reg >> 3) << 2) | ((index >> 3) << 1) | (base2 >> 3)
+        if g.one_in(5):
+            c.code.append(0x67)
+        if w == 2:
+            c.code.append(0x66)
+        c.code.append(rex)
+        c.code.append(0x8D)
+        c.code.append((mod << 6) | ((reg & 7) << 3) | 4)
+        c.code.append((g.below(4) << 6) | ((index & 7) << 3) | (base2 & 7))
+        if mod == 1:
+            le(c.code, g.value(), 1)
+        elif mod == 2 or (mod == 0 and (base2 & 7) == 5):
+            le(c.code, g.value(), 4)
+        c.kind = "lea"
+    elif k == 17:
+        which3: int = g.below(3)
+        if which3 == 0:
+            if w == 2:
+                c.code.append(0x66)
+            elif w == 8:
+                c.code.append(0x48)
+            c.code.append(g.pick([0x98, 0x99]))
+        elif which3 == 1:
+            c.code.append(g.pick([0x9E, 0x9F, 0xF5, 0xF8, 0xF9]))
+        else:
+            if w == 1:
+                w = 8
+            prefixed(c, w, reg, rm, [0x63], False)
+            modrm(g, c, reg, rm, off)
+        c.kind = "extend/flags"
+    elif k == 18:
+        wide: bool = g.one_in(2)
+        if g.one_in(2):
+            c.regs[0] = c.regs[3]
+            c.regs[2] = c.regs[1]
+        if wide:
+            c.code.append(0x48)
+        emit(c.code, [0x0F, 0xC7])
+        modrm(g, c, 1, -1, 0)
+        c.kind = "cmpxchg8b/16b"
+    elif k == 19:
+        c.regs[6] = SCR + 4 + g.below(4)
+        c.regs[7] = SCR + 6 + g.below(4)
+        c.regs[1] = g.below(3)
+        if w == 8 and g.one_in(2):
+            w = 4
+        rep: int = g.pick([0, 0xF3, 0xF2])
+        if rep != 0:
+            c.code.append(rep)
+        if w == 2:
+            c.code.append(0x66)
+        elif w == 8:
+            c.code.append(0x48)
+        op8: int = g.pick([0xA4, 0xA6, 0xAA, 0xAC, 0xAE])
+        if rep == 0xF2 and op8 != 0xA6 and op8 != 0xAE:
+            c.code[0] = 0xF3
+        c.code.append(op8 if w == 1 else op8 + 1)
+        c.kind = "string"
+    elif k == 20 or k == 21 or k == 22:
+        sse_case(g, c)
+    else:
+        x87_case(g, c)
+    return c
+
+
+def build(seed: int, count: int, listing: list[int]) -> list[int]:
+    body: list[int] = []
+    n: int = 0
+    while n < count:
+        g: FzRng = FzRng(seed, n)
+        c: Case = make_case(g)
+        rec: int = OUT + REC * n
+        # Scratch memory, xmm0, xmm1.
+        i: int = 0
+        while i < 3:
+            mov_imm(body, 0, pick_value(g))
+            store(body, 0, SCR + 8 * i)
+            i += 1
+        for x in [0, 1]:
+            mov_imm(body, 0, float_bits(g))
+            emit(body, [0x66, 0x48, 0x0F, 0x6E, 0xC0 | (x << 3)])
+            mov_imm(body, 0, float_bits(g))
+            emit(body, [0x66, 0x48, 0x0F, 0x6E, 0xD0])
+            emit(body, [0x66, 0x0F, 0x6C, 0xC2 | (x << 3)])
+        if c.x87:
+            c.regs[0] = float_bits(g)
+            c.regs[1] = float_bits(g)
+        fl: int = 514 | (g.next() & 2261)
+        if c.kind == "string" and g.one_in(3):
+            fl = fl | 1024
+        body.append(0x68)
+        le(body, fl, 4)
+        body.append(0x9D)
+        r: int = 0
+        while r < 16:
+            if r != 4:
+                mov_imm(body, r, c.regs[r])
+            r += 1
+        emit(body, c.code)
+        r = 0
+        while r < 16:
+            if r != 4:
+                store(body, r, rec + 8 * r)
+            r += 1
+        emit(body, [0x9C, 0x58, 0xFC, 0x25])
+        le(body, c.mask, 4)
+        store(body, 0, rec + 128)
+        i = 0
+        while i < 2:
+            load(body, 0, SCR + 8 * i)
+            store(body, 0, rec + 136 + 8 * i)
+            i += 1
+        abs_op(body, [0x66, 0x0F, 0xD6, 0x04, 0x25], rec + 152)
+        abs_op(body, [0x0F, 0x17, 0x04, 0x25], rec + 160)
+        abs_op(body, [0x66, 0x0F, 0xD6, 0x0C, 0x25], rec + 168)
+        abs_op(body, [0x0F, 0x17, 0x0C, 0x25], rec + 176)
+        if c.x87:
+            abs_op(body, [0xDB, 0x3C, 0x25], rec + 184)
+            emit(body, [0xDF, 0xE0])
+            abs_op(body, [0x66, 0x89, 0x04, 0x25], rec + 194)
+            emit(body, [0xDB, 0xE3])
+        emit(listing, text_bytes(str(n) + " " + c.kind + " mask " + str(c.mask) + " : " + fz_hex_bytes(c.code) + "\n"))
+        n += 1
+    # write(1, OUT, size); exit(0)
+    body.append(0xB8)
+    le(body, 1, 4)
+    body.append(0xBF)
+    le(body, 1, 4)
+    body.append(0xBE)
+    le(body, OUT, 4)
+    body.append(0xBA)
+    le(body, REC * count, 4)
+    emit(body, [0x0F, 0x05, 0xB8])
+    le(body, 60, 4)
+    emit(body, [0x31, 0xFF, 0x0F, 0x05])
+
+    out: list[int] = [127, 69, 76, 70, 2, 1, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0]
+    le(out, 2, 2)
+    le(out, 62, 2)
+    le(out, 1, 4)
+    le(out, CODE_BASE + 176, 8)
+    le(out, 64, 8)
+    le(out, 0, 8)
+    le(out, 0, 4)
+    le(out, 64, 2)
+    le(out, 56, 2)
+    le(out, 2, 2)
+    le(out, 0, 6)
+    # text
+    le(out, 1, 4)
+    le(out, 5, 4)
+    le(out, 0, 8)
+    le(out, CODE_BASE, 8)
+    le(out, CODE_BASE, 8)
+    le(out, 176 + len(body), 8)
+    le(out, 176 + len(body), 8)
+    le(out, 4096, 8)
+    # bss: scratch at SCR, records at OUT
+    size: int = OUT - SCR + REC * count + 8192
+    le(out, 1, 4)
+    le(out, 6, 4)
+    le(out, 0, 8)
+    le(out, SCR - 4096, 8)
+    le(out, SCR - 4096, 8)
+    le(out, 0, 8)
+    le(out, size, 8)
+    le(out, 4096, 8)
+    emit(out, body)
+    return out
+
+
+def text_bytes(text: str) -> list[int]:
+    out: list[int] = []
+    for ch in text:
+        out.append(ord(ch))
+    return out
+
+
+def compare(native: str, tu: str, listing: str, count: int) -> None:
+    a: TuHostFile = host_read_file(native, 268435456)
+    b: TuHostFile = host_read_file(tu, 268435456)
+    if a.status != 0 or b.status != 0:
+        fz_log("cannot read outputs")
+        sys.exit(2)
+    fz_log("sizes native " + str(a.size) + " tu " + str(b.size))
+    names: list[str] = []
+    f: TuHostFile = host_read_file(listing, 268435456)
+    raw: list[u8] = []
+    i: int = 0
+    while i < f.size:
+        ch: int = mem.read_u8(f.data + i)
+        if ch == 10:
+            names.append(raw.decode_utf8())
+            raw = []
+        else:
+            raw.append(u8(ch))
+        i += 1
+    bad: int = 0
+    n: int = 0
+    while n * REC + REC <= min(a.size, b.size):
+        k: int = 0
+        first: int = -1
+        while k < REC:
+            if mem.read_u64(a.data + n * REC + k) != mem.read_u64(b.data + n * REC + k):
+                first = k
+                break
+            k += 8
+        if first >= 0:
+            bad += 1
+            if bad <= 40:
+                fz_log("DIFF " + names[n] + " at byte " + str(first) + " native " + str(mem.read_u64(a.data + n * REC + first)) + " tu " + str(mem.read_u64(b.data + n * REC + first)))
+        n += 1
+    fz_log("compared " + str(n) + " differing " + str(bad))
+
+
+def main() -> None:
+    mode: str = sys.argv[1]
+    if mode == "gen":
+        listing: list[int] = []
+        image: list[int] = build(fz_arg("--seed", 1), fz_arg("--count", 3000), listing)
+        fs.write_bytes(fz_text_arg("--out", "diff.elf"), image)
+        fs.write_bytes(fz_text_arg("--list", "cases.txt"), listing)
+        fz_log("wrote " + str(len(image)) + " bytes")
+    else:
+        compare(fz_text_arg("--native", ""), fz_text_arg("--tu", ""), fz_text_arg("--list", ""), fz_arg("--count", 0))
+
+
+main()

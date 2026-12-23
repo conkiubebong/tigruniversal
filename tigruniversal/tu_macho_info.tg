@@ -1,0 +1,43 @@
+"""JSON view of a parsed Mach-O, for `inspect`."""
+from tigruniversal.tu_macho import TuMacho, TuFat, TU_CPU_X86_64, TU_CPU_ARM64
+
+
+def tu_macho_quote(s: str) -> str:
+    return "\"" + s.replace("\\", "\\\\").replace("\"", "\\\"") + "\""
+
+
+def tu_macho_arch(cputype: int) -> str:
+    if cputype == TU_CPU_X86_64:
+        return "x86-64"
+    if cputype == TU_CPU_ARM64:
+        return "arm64"
+    return str(cputype)
+
+
+def tu_macho_json(mh: TuMacho) -> str:
+    """One JSON object; call only when `mh.error` is empty."""
+    segments: list[str] = []
+    for s in mh.segments:
+        flags: str = "-"
+        if (s.initprot & 1) != 0:
+            flags = "r"
+        if (s.initprot & 2) != 0:
+            flags = flags + "w"
+        else:
+            flags = flags + "-"
+        if (s.initprot & 4) != 0:
+            flags = flags + "x"
+        else:
+            flags = flags + "-"
+        segments.append("{\"name\":" + tu_macho_quote(s.name) + ",\"vmaddr\":" + str(s.vmaddr) + ",\"vmsize\":" + str(s.vmsize) + ",\"fileoff\":" + str(s.fileoff) + ",\"filesize\":" + str(s.filesize) + ",\"sections\":" + str(len(s.sections)) + ",\"flags\":\"" + flags + "\"}")
+    dylibs: list[str] = []
+    for d in mh.dylibs:
+        dylibs.append(tu_macho_quote(d.path))
+    return "{\"format\":\"Mach-O\",\"machine\":\"" + tu_macho_arch(mh.cputype) + "\",\"filetype\":" + str(mh.filetype) + ",\"entry\":" + str(mh.entry) + ",\"dylinker\":" + tu_macho_quote(mh.dylinker) + ",\"segments\":[" + ",".join(segments) + "],\"dylibs\":[" + ",".join(dylibs) + "]}"
+
+
+def tu_fat_json(fat: TuFat) -> str:
+    parts: list[str] = []
+    for s in fat.slices:
+        parts.append("{\"machine\":\"" + tu_macho_arch(s.cputype) + "\",\"offset\":" + str(s.offset) + ",\"size\":" + str(s.size) + "}")
+    return "{\"format\":\"fat\",\"slices\":[" + ",".join(parts) + "]}"

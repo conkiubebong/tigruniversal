@@ -1,0 +1,50 @@
+"""Text views of a parsed PE image, for `inspect` and for oracle comparison."""
+from tigruniversal.tu_pe import TuPe, TuPeImport, TU_PE_AMD64, TU_PE_DLL
+
+
+def tu_pe_quote(s: str) -> str:
+    return "\"" + s.replace("\\", "\\\\").replace("\"", "\\\"") + "\""
+
+
+def tu_pe_rwx(prot: int) -> str:
+    out: str = "-"
+    if (prot & 1) != 0:
+        out = "r"
+    if (prot & 2) != 0:
+        out = out + "w"
+    else:
+        out = out + "-"
+    if (prot & 4) != 0:
+        out = out + "x"
+    else:
+        out = out + "-"
+    return out
+
+
+def tu_pe_json(pe: TuPe) -> str:
+    """One JSON object; call only when `pe.error` is empty."""
+    machine: str = "arm64"
+    if pe.machine == TU_PE_AMD64:
+        machine = "x86-64"
+    kind: str = "EXE"
+    if (pe.characteristics & TU_PE_DLL) != 0:
+        kind = "DLL"
+    sections: list[str] = []
+    for s in pe.sections:
+        sections.append("{\"name\":" + tu_pe_quote(s.name) + ",\"rva\":" + str(s.rva) + ",\"vsize\":" + str(s.vsize) + ",\"filesz\":" + str(s.raw_len) + ",\"flags\":\"" + tu_pe_rwx(s.prot) + "\"}")
+    imports: list[str] = []
+    for im in pe.imports:
+        symbol: str = "\"name\":" + tu_pe_quote(im.name)
+        if im.ordinal >= 0:
+            symbol = "\"ordinal\":" + str(im.ordinal)
+        delayed: str = ""
+        if im.delayed:
+            delayed = ",\"delay\":true"
+        imports.append("{\"dll\":" + tu_pe_quote(im.dll) + "," + symbol + ",\"iat\":" + str(im.iat_rva) + delayed + "}")
+    tls: str = "null"
+    if pe.has_tls:
+        callbacks: list[str] = []
+        for c in pe.tls_callbacks:
+            callbacks.append(str(c))
+        tls = "{\"start\":" + str(pe.tls_start) + ",\"end\":" + str(pe.tls_end) + ",\"index\":" + str(pe.tls_index) + ",\"zero\":" + str(pe.tls_zero_fill) + ",\"callbacks\":[" + ",".join(callbacks) + "]}"
+    return "{\"format\":\"PE32+\",\"machine\":\"" + machine + "\",\"type\":\"" + kind + "\",\"subsystem\":" + str(pe.subsystem) + ",\"image_base\":" + str(pe.image_base) + ",\"entry\":" + str(pe.entry_rva) + ",\"size\":" + str(pe.size_of_image) + ",\"relocations\":" + str(len(pe.reloc_rvas)) + ",\"tls\":" + tls + ",\"sections\":[" + ",".join(sections) + "],\"imports\":[" + ",".join(imports) + "]}"

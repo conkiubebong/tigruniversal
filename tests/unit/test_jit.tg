@@ -1,0 +1,150 @@
+"""--engine dbt: invalidation of cached code, faults inside a block, the instruction limit and
+string runs. Each case is checked with both engines."""
+from tigruniversal.tu_types import TuCpu, TU_OK, TU_SYSCALL, TU_LIMIT, TU_FAULT_PAGE, TU_FAULT_DIVIDE
+from tigruniversal.tu_types import TU_PROT_R, TU_PROT_W, TU_PROT_X, TU_ENGINE_DBT, TU_ENGINE_INTERP
+from tigruniversal.tu_gmem import TuMem
+from tigruniversal.tu_interp import tu_run
+
+CODE: int = 4194304
+DATA: int = 8388608
+STACK: int = 12582912
+
+
+def check(name: str, ok: bool) -> None:
+    global failures, total
+    total += 1
+    if not ok:
+        print("FAIL " + name)
+        failures += 1
+
+
+class Env:
+    m: TuMem
+    cpu: TuCpu
+
+    def __init__(self, engine: int, code: list[int], prot: int) -> None:
+        self.m = TuMem()
+        self.cpu = TuCpu()
+        self.cpu.engine = engine
+        self.m.map(CODE, 4096, prot)
+        self.m.map(DATA, 8192, TU_PROT_R | TU_PROT_W)
+        self.m.map(STACK, 4096, TU_PROT_R | TU_PROT_W)
+        self.m.write_bytes(CODE, code, 0)
+        self.cpu.rip = CODE
+        self.cpu.regs[4] = STACK + 2048
+
+    def run(self, limit: int) -> int:
+        return tu_run(self.cpu, self.m, limit)
+
+    def again(self) -> int:
+        self.cpu.rip = CODE
+        return tu_run(self.cpu, self.m, 1000)
+
+
+def mov_eax(v: int) -> list[int]:
+    return [0xB8, v, 0, 0, 0, 0x0F, 0x05]
+
+
+failures: int = 0
+total: int = 0
+engines: list[int] = [TU_ENGINE_INTERP, TU_ENGINE_DBT]
+for engine in engines:
+    tag: str = " (engine " + str(engine) + ")"
+
+    # mprotect, rewrite, mprotect back
+    e: Env = Env(engine, mov_eax(1), TU_PROT_R | TU_PROT_X)
+    check("first run" + tag, e.run(1000) == TU_SYSCALL and e.cpu.regs[0] == 1)
+    e.m.protect(CODE, 4096, TU_PROT_R | TU_PROT_W)
+    e.m.store(CODE + 1, 1, 2)
+    e.m.protect(CODE, 4096, TU_PROT_R | TU_PROT_X)
+    check("after mprotect" + tag, e.again() == TU_SYSCALL and e.cpu.regs[0] == 2)
+    # munmap: nothing left to execute
+    e.m.unmap(CODE, 4096)
+    check("after munmap" + tag, e.again() == TU_FAULT_PAGE and e.cpu.fault_addr == CODE)
+    # a new mapping at the same address
+    e.m.map(CODE, 4096, TU_PROT_R | TU_PROT_X)
+    e.m.write_bytes(CODE, mov_eax(3), 0)
+    check("after remap" + tag, e.again() == TU_SYSCALL and e.cpu.regs[0] == 3)
+    # execute permission removed
+    e.m.protect(CODE, 4096, TU_PROT_R)
+    check("after NX" + tag, e.again() == TU_FAULT_PAGE and e.cpu.fault_addr == CODE)
+
+    # writable code that rewrites the instruction after the store:
+    # mov byte [rip+1], 9 ; mov eax, 1 ; syscall
+    e = Env(engine, [0xC6, 0x05, 0x01, 0, 0, 0, 9, 0xB8, 1, 0, 0, 0, 0x0F, 0x05], TU_PROT_R | TU_PROT_W | TU_PROT_X)
+    check("self-modifying" + tag, e.run(1000) == TU_SYSCALL and e.cpu.regs[0] == 9)
+
+    # loop: add eax, ecx; mov [rbx], eax; dec ecx; jnz. Every limit stops at the same place.
+    loop: list[int] = [0x01, 0xC8, 0x89, 0x03, 0xFF, 0xC9, 0x75, 0xF8, 0x0F, 0x05]
+    limit: int = 1
+    ok: bool = True
+    while limit <= 45:
+        e = Env(engine, loop, TU_PROT_R | TU_PROT_X)
+        e.cpu.regs[1] = 10
+        e.cpu.regs[3] = DATA
+        got: int = e.run(limit)
+        full: int = 41
+        want_insns: int = min(limit, full)
+        ok = ok and e.cpu.insns == want_insns and (got == (TU_LIMIT if limit < full else TU_SYSCALL))
+        at: int = 2 * (limit % 4) if limit < 40 else (8 if limit == 40 else 10)
+        ok = ok and e.cpu.rip == CODE + at
+        limit += 1
+    check("instruction limit" + tag, ok)
+
+    # an instruction that ends the budget is the last one executed: xchg eax, edi ; jrcxz
+    e = Env(engine, [0x97, 0xE3, 0xF0], TU_PROT_R | TU_PROT_X)
+    e.cpu.regs[1] = 1
+    check("limit at interpreter exit" + tag, e.run(1) == TU_LIMIT and e.cpu.insns == 1 and e.cpu.rip == CODE + 1)
+
+    # a long REP takes one instruction per chunk and resumes: rep lodsb ; syscall
+    e = Env(engine, [0xF3, 0xAC, 0x0F, 0x05], TU_PROT_R | TU_PROT_X)
+    e.cpu.regs[1] = 8192
+    e.cpu.regs[6] = DATA
+    check("rep chunk" + tag, e.run(1) == TU_LIMIT and e.cpu.rip == CODE and e.cpu.regs[1] == 4096 and e.cpu.regs[6] == DATA + 4096 and e.cpu.insns == 1)
+    check("rep resume" + tag, e.run(100) == TU_SYSCALL and e.cpu.regs[1] == CODE + 4 and e.cpu.regs[6] == DATA + 8192 and e.cpu.insns == 3)
+    # the same through the bulk path: rep stosb ; syscall
+    e = Env(engine, [0xF3, 0xAA, 0x0F, 0x05], TU_PROT_R | TU_PROT_X)
+    e.cpu.regs[0] = 7
+    e.cpu.regs[1] = 8192
+    e.cpu.regs[7] = DATA
+    check("rep bulk chunk" + tag, e.run(1) == TU_LIMIT and e.cpu.rip == CODE and e.cpu.regs[1] == 4096 and e.m.load(DATA + 4095, 1) == 7 and e.m.load(DATA + 4096, 1) == 0)
+    check("rep bulk resume" + tag, e.run(100) == TU_SYSCALL and e.cpu.regs[7] == DATA + 8192 and e.m.load(DATA + 8191, 1) == 7 and e.cpu.insns == 3)
+
+    # fault in the middle of a block: earlier instructions done, the faulting one untouched
+    # add eax, 5 ; cmp eax, 5 ; mov rdx, [rcx] ; add eax, 1
+    e = Env(engine, [0x83, 0xC0, 0x05, 0x83, 0xF8, 0x05, 0x48, 0x8B, 0x11, 0x83, 0xC0, 0x01], TU_PROT_R | TU_PROT_X)
+    e.cpu.regs[1] = 65536
+    e.cpu.regs[2] = 77
+    check("mid-block fault" + tag, e.run(100) == TU_FAULT_PAGE and e.cpu.rip == CODE + 6 and e.cpu.regs[0] == 5 and e.cpu.regs[2] == 77 and e.cpu.zf and e.cpu.insns == 2 and e.cpu.fault_addr == 65536)
+
+    # an access across two pages, and across the end of the mapping
+    e = Env(engine, [0x48, 0x89, 0x03, 0x48, 0x8B, 0x0B, 0x0F, 0x05], TU_PROT_R | TU_PROT_X)
+    e.cpu.regs[0] = 81985529216486895
+    e.cpu.regs[3] = DATA + 4093
+    check("page cross" + tag, e.run(100) == TU_SYSCALL and e.m.load(DATA + 4093, 8) == 81985529216486895)
+    e.cpu.regs[3] = DATA + 8189
+    check("cross end" + tag, e.again() == TU_FAULT_PAGE and e.cpu.fault_addr == DATA + 8192 and e.m.load(DATA + 8184, 8) == 0)
+
+    # push; pop; call; ret; then a divide error: mov rcx,0 ; div rcx
+    e = Env(engine, [0x6A, 0x07, 0x58, 0xE8, 0x01, 0, 0, 0, 0x90, 0x31, 0xC9, 0x48, 0xF7, 0xF1], TU_PROT_R | TU_PROT_X)
+    check("divide in block" + tag, e.run(100) == TU_FAULT_DIVIDE and e.cpu.rip == CODE + 11 and e.cpu.regs[0] == 7 and e.cpu.regs[4] == STACK + 2040)
+
+    # rep stosq then rep movsb, large enough for the bulk path, ending in a fault
+    e = Env(engine, [0xF3, 0x48, 0xAB, 0x0F, 0x05, 0xF3, 0xA4], TU_PROT_R | TU_PROT_X)
+    e.cpu.regs[0] = 72340172838076673
+    e.cpu.regs[1] = 100
+    e.cpu.regs[7] = DATA + 8
+    check("rep stosq" + tag, e.run(100) == TU_SYSCALL and e.cpu.regs[7] == DATA + 808 and e.m.load(DATA + 800, 8) == 72340172838076673 and e.m.load(DATA + 808, 8) == 0)
+    e.cpu.regs[1] = 800
+    e.cpu.regs[6] = DATA + 8
+    e.cpu.regs[7] = DATA + 7692
+    check("rep movsb fault" + tag, e.run(100) == TU_FAULT_PAGE and e.cpu.regs[1] == 300 and e.cpu.regs[7] == DATA + 8192 and e.cpu.fault_addr == DATA + 8192 and e.m.load(DATA + 8184, 8) == 72340172838076673)
+    # forward overlap repeats the first byte
+    e = Env(engine, [0xF3, 0xA4, 0x0F, 0x05], TU_PROT_R | TU_PROT_X)
+    e.m.store(DATA, 1, 65)
+    e.cpu.regs[1] = 40
+    e.cpu.regs[6] = DATA
+    e.cpu.regs[7] = DATA + 1
+    check("rep overlap" + tag, e.run(100) == TU_SYSCALL and e.m.load(DATA + 40, 1) == 65 and e.m.load(DATA + 41, 1) == 0)
+
+print("jit checks " + str(total) + " failures " + str(failures))

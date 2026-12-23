@@ -1,0 +1,178 @@
+"""Allowlisted fixtures: the only programs this server can ever hand to the runtime."""
+
+from tigr_json_value import SjVal, SjResult, sj_parse_bytes, sj_get, sj_has, SJ_OBJ, SJ_ARR, SJ_STR, SJ_INT
+from win32.file import exists, read_range
+from win32.path import join, full_path
+from sha256 import sha256_hex
+
+MCP_FILE_LIMIT: int = 16777216
+
+
+class Fixture:
+    id: str
+    file: str
+    category: str
+    sha256: str
+    args: list[str]
+    runtime_args: list[str]
+    expected_exit: int
+    expected_len: int
+    expected_sha256: str
+    source: str
+    native_exit: int
+
+    def __init__(self) -> None:
+        self.id = ""
+        self.file = ""
+        self.category = ""
+        self.sha256 = ""
+        self.args = []
+        self.runtime_args = []
+        self.expected_exit = 0
+        self.expected_len = 0
+        self.expected_sha256 = ""
+        self.source = ""
+        self.native_exit = -1
+
+
+class Catalog:
+    root: str
+    error: str
+    oracle: SjVal
+    items: list[Fixture]
+
+    def __init__(self, root: str) -> None:
+        self.root = full_path(root)
+        self.error = ""
+        self.oracle = SjVal(SJ_OBJ)
+        self.items = []
+
+    def find(self, id: str) -> int:
+        for i in range(len(self.items)):
+            if self.items[i].id == id:
+                return i
+        return -1
+
+
+def only_chars(text: str, allowed: str, limit: int) -> bool:
+    if len(text) == 0 or len(text) > limit:
+        return False
+    for ch in text:
+        if not (ch in allowed):
+            return False
+    return True
+
+
+def valid_id(text: str) -> bool:
+    return only_chars(text, "abcdefghijklmnopqrstuvwxyz0123456789_", 64)
+
+
+def valid_file(name: str) -> bool:
+    """A plain file name inside the fixture root: no separators, drive or `..`."""
+    if not only_chars(name, "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789_-.", 80):
+        return False
+    return not name.startswith(".") and name.find("..") < 0
+
+
+def read_bytes(path: str) -> list[int]:
+    return read_range(path, 0, MCP_FILE_LIMIT)
+
+
+def to_u8(data: list[int]) -> list[u8]:
+    out: list[u8] = []
+    for x in data:
+        out.append(u8(x))
+    return out
+
+
+def _strings(v: SjVal, out: list[str]) -> bool:
+    if v.kind != SJ_ARR:
+        return False
+    for e in v.items:
+        if e.kind != SJ_STR:
+            return False
+        out.append(e.s)
+    return True
+
+
+def _digits(text: str) -> bool:
+    return only_chars(text, "0123456789", 18)
+
+
+def _entry(v: SjVal) -> Fixture:
+    """Raise ValueError for anything outside the allowlist rules."""
+    if v.kind != SJ_OBJ:
+        raise ValueError("fixture entry is not an object")
+    for key in ["id", "file", "category", "sha256", "expected_stdout_sha256", "expectation_source"]:
+        if sj_get(v, key).kind != SJ_STR:
+            raise ValueError("fixture field missing or not a string: " + key)
+    for key2 in ["expected_exit", "expected_stdout_len"]:
+        if sj_get(v, key2).kind != SJ_INT:
+            raise ValueError("fixture field missing or not an integer: " + key2)
+    f: Fixture = Fixture()
+    f.id = sj_get(v, "id").s
+    f.file = sj_get(v, "file").s
+    f.category = sj_get(v, "category").s
+    f.sha256 = sj_get(v, "sha256").s
+    f.expected_sha256 = sj_get(v, "expected_stdout_sha256").s
+    f.source = sj_get(v, "expectation_source").s
+    f.expected_exit = int(sj_get(v, "expected_exit").num)
+    f.expected_len = int(sj_get(v, "expected_stdout_len").num)
+    native: SjVal = sj_get(v, "native")
+    if sj_has(native, "exit") and sj_get(native, "exit").kind == SJ_INT:
+        f.native_exit = int(sj_get(native, "exit").num)
+    if not valid_id(f.id) or not valid_file(f.file):
+        raise ValueError("fixture id or file name is not allowed: " + f.id)
+    args: list[str] = []
+    rargs: list[str] = []
+    if not _strings(sj_get(v, "args"), args) or not _strings(sj_get(v, "runtime_args"), rargs):
+        raise ValueError("fixture args must be string arrays: " + f.id)
+    ok: bool = len(rargs) == 0 or (len(rargs) == 2 and rargs[0] == "--max-insns" and _digits(rargs[1]))
+    if not ok:
+        raise ValueError("fixture runtime_args may only be --max-insns N: " + f.id)
+    f.args = args
+    f.runtime_args = rargs
+    return f
+
+
+def load_catalog(root: str) -> Catalog:
+    c: Catalog = Catalog(root)
+    path: str = join(c.root, "manifest.json")
+    if not exists(path):
+        c.error = "manifest.json not found in fixture root"
+        return c
+    try:
+        parsed: SjResult = sj_parse_bytes(to_u8(read_bytes(path)))
+        if not parsed.ok or parsed.val.kind != SJ_OBJ:
+            c.error = "manifest.json is not a JSON object"
+            return c
+        list_value: SjVal = sj_get(parsed.val, "fixtures")
+        if list_value.kind != SJ_ARR:
+            c.error = "manifest.json has no fixtures array"
+            return c
+        c.oracle = sj_get(parsed.val, "oracle")
+        for v in list_value.items:
+            f: Fixture = _entry(v)
+            if c.find(f.id) >= 0:
+                raise ValueError("duplicate fixture id " + f.id)
+            c.items.append(f)
+    except ValueError as error:
+        c.error = str(error)
+        c.items = []
+    except OSError as error2:
+        c.error = str(error2)
+        c.items = []
+    return c
+
+
+def fixture_problem(c: Catalog, f: Fixture) -> str:
+    """"" when the file is present and matches its recorded SHA-256."""
+    path: str = join(c.root, f.file)
+    if not exists(path):
+        return "fixture file is missing: " + f.file
+    try:
+        if sha256_hex(read_bytes(path)) != f.sha256:
+            return "fixture SHA-256 mismatch: " + f.file
+    except OSError as error:
+        return str(error)
+    return ""

@@ -1,0 +1,9 @@
+import mem
+
+print("before")
+try:
+    v: int = mem.read_u64(12345)
+    print("read", v)
+except RuntimeError as e:
+    print("caught", e)
+print("after")

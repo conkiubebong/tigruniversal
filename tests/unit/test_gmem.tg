@@ -1,0 +1,57 @@
+from tigruniversal.tu_types import TuCpu, TU_PROT_R, TU_PROT_W, TU_PROT_X
+from tigruniversal.tu_gmem import TuMem
+from tigruniversal.tu_interp import tu_run
+from tigruniversal.tu_gmem_pages import tu_block_alloc, tu_block_free
+from tigruniversal.tu_host import host_monotonic_ns
+
+def check(name: str, ok: bool) -> None:
+    global failures
+    if not ok:
+        print("FAIL " + name)
+        failures += 1
+
+failures: int = 0
+m: TuMem = TuMem()
+check("map", m.map(4194304, 8192, TU_PROT_R | TU_PROT_W))
+check("overlap rejected", not m.map(4198400, 4096, TU_PROT_R))
+check("low address rejected", not m.map(0, 4096, TU_PROT_R))
+check("overflow rejected", not m.map(140737488351232, 8192, TU_PROT_R))
+check("unaligned rejected", not m.map(8388609, 4096, TU_PROT_R))
+check("store", m.store(4198398, 4, 287454020))
+check("load across pages", m.load(4198398, 4) == 287454020)
+check("protect", m.protect(4198400, 4096, TU_PROT_R | TU_PROT_X))
+check("load across split regions", m.load(4198398, 4) == 287454020)
+check("store into read-only faults", not m.store(4198398, 4, 1))
+check("fault address", m.faulted and m.fault_addr == 4198400)
+check("no partial store", m.load(4198398, 2) == 13124)
+m.faulted = False
+m.fetch(4194304)
+check("fetch without X faults", m.faulted)
+check("unmap", m.unmap(4194304, 4096))
+m.faulted = False
+m.load(4194304, 1)
+check("load after unmap faults", m.faulted)
+check("quota accounting", m.used == 4096)
+check("remap", m.map(4194304, 4096, TU_PROT_R | TU_PROT_W))
+check("store negative", m.store(4194304, 8, -2))
+check("load negative", m.load(4194304, 8) == -2)
+check("store min", m.store(4194312, 8, -9223372036854775807 - 1))
+check("load min", m.load(4194312, 8) == -9223372036854775807 - 1)
+m.release()
+
+# An impossible allocation is reported, not trapped (fuzz finding 2).
+check("host out of memory", tu_block_alloc(4611686018427387904) == 0)
+
+# Splitting a large mapping costs a bounded amount per split (fuzz finding 6).
+big: TuMem = TuMem()
+check("big map", big.map(1073741824, 268435456, TU_PROT_R | TU_PROT_W))
+check("big store", big.store(1073741824 + 3145726, 4, 287454020))
+started: int = host_monotonic_ns()
+n: int = 0
+while n < 200:
+    check("split", big.protect(1073741824 + 8192 * n + 4096, 4096, TU_PROT_R))
+    n += 1
+check("contents survive splits", big.load(1073741824 + 3145726, 4) == 287454020)
+check("200 splits under 3 s", (host_monotonic_ns() - started) // 1000000 < 3000)
+check("big unmap", big.unmap(1073741824, 268435456) and big.used == 0 and len(big.regions) == 0)
+print("gmem failures " + str(failures))

@@ -1,0 +1,273 @@
+"""TigrUniversal command line (tigruniversal/docs/INTERFACES.md)."""
+import mem
+import sys
+
+from tigruniversal.tu_types import TU_PROT_R, TU_PROT_W, TU_PROT_X, TU_ENGINE_INTERP, TU_ENGINE_DBT
+from tigruniversal.tu_elf64 import TuElf, tu_elf_parse, TU_ET_EXEC
+from tigruniversal.tu_linux import TuProc, tu_load_into, tu_keep_image, tu_run_guest, tu_diag, tu_stderr
+from tigruniversal.tu_host import host_read_file
+from tigruniversal.tu_net import tu_net_allow
+from tigruniversal.tu_host_api import TuHostFile, TU_HOST_ENOENT, TU_HOST_ETOOBIG
+from tigruniversal.tu_pe import TuPe, tu_pe_parse
+from tigruniversal.tu_pe_info import tu_pe_json
+from tigruniversal.tu_macho import TuMacho, TuFat, tu_fat_parse, tu_macho_parse
+from tigruniversal.tu_macho_info import tu_macho_json, tu_fat_json
+#if feature("linux-host")
+#else
+from tigruniversal.tu_ffi import TuFfi, tu_ffi_load, tu_ffi_run_guest
+#endif
+
+TU_FILE_LIMIT: int = 268435456
+
+
+def tu_read_error(status: int, path: str) -> str:
+    if status == TU_HOST_ENOENT:
+        return "cannot open " + path
+    if status == TU_HOST_ETOOBIG:
+        return "not a regular file of at most 256 MiB: " + path
+    return "cannot read " + path
+
+
+def tu_usage() -> int:
+    tu_stderr("usage: tigruniversal inspect <elf|pe|macho> [--json]\n       tigruniversal check <elf>\n       tigruniversal run [--engine interp|dbt] [--net] [--max-insns N] [--env K=V]... [--mount GUEST=HOST]... [--mount-rw GUEST=HOST]... [--ffi-manifest PATH] <elf> [guest args...]\n       tigruniversal test --suite smoke --json\n")
+    return 2
+
+
+def tu_flags_text(prot: int) -> str:
+    text: str = ""
+    if (prot & TU_PROT_R) != 0:
+        text = text + "r"
+    else:
+        text = text + "-"
+    if (prot & TU_PROT_W) != 0:
+        text = text + "w"
+    else:
+        text = text + "-"
+    if (prot & TU_PROT_X) != 0:
+        text = text + "x"
+    else:
+        text = text + "-"
+    return text
+
+
+def tu_json_string(text: str) -> str:
+    """`text` is printable ASCII (checked by the parser)."""
+    return "\"" + text.replace("\\", "\\\\").replace("\"", "\\\"") + "\""
+
+
+def tu_print_elf(elf: TuElf, as_json: bool) -> None:
+    kind: str = "DYN"
+    if elf.etype == TU_ET_EXEC:
+        kind = "EXEC"
+    if as_json:
+        items: list[str] = []
+        for s in elf.segments:
+            items.append("{\"vaddr\":" + str(s.vaddr) + ",\"memsz\":" + str(s.memsz) + ",\"filesz\":" + str(s.filesz) + ",\"flags\":\"" + tu_flags_text(s.prot) + "\"}")
+        print("{\"class\":64,\"type\":\"" + kind + "\",\"machine\":\"x86-64\",\"entry\":" + str(elf.entry) + ",\"interp\":" + tu_json_string(elf.interp) + ",\"segments\":[" + ",".join(items) + "]}")
+        return
+    print("ELF64 " + kind + " x86-64 entry " + str(elf.entry))
+    if elf.interp != "":
+        print("interp " + elf.interp)
+    for seg in elf.segments:
+        print("load vaddr " + str(seg.vaddr) + " memsz " + str(seg.memsz) + " filesz " + str(seg.filesz) + " " + tu_flags_text(seg.prot))
+
+
+def tu_count(text: str) -> int:
+    """A non-negative decimal of at most 18 digits, or -1."""
+    if len(text) == 0 or len(text) > 18:
+        return -1
+    value: int = 0
+    for c in text:
+        d: int = ord(c) - 48
+        if d < 0 or d > 9:
+            return -1
+        value = value * 10 + d
+    return value
+
+
+def tu_inspect_macho(path: str, data: int, size: int) -> int:
+    fat: TuFat = tu_fat_parse(data, size)
+    if fat.error != "":
+        tu_diag(path + ": " + fat.error)
+        return 125
+    if fat.fat:
+        print(tu_fat_json(fat))
+    for s in fat.slices:
+        mh: TuMacho = tu_macho_parse(data + s.offset, s.size)
+        if mh.error != "":
+            tu_diag(path + ": " + mh.error)
+            return 125
+        print(tu_macho_json(mh))
+    return 0
+
+
+def tu_inspect_other(path: str, data: int, size: int) -> int:
+    """PE and Mach-O are reported as JSON; -1 means the file is neither."""
+    if size < 4:
+        return -1
+    if mem.read_u16(data) == 0x5A4D:
+        pe: TuPe = tu_pe_parse(data, size)
+        if pe.error != "":
+            tu_diag(path + ": " + pe.error)
+            return 125
+        print(tu_pe_json(pe))
+        return 0
+    magic: int = mem.read_u32(data)
+    # MH_MAGIC_64, and the big-endian fat magics as read little-endian.
+    if magic == 0xFEEDFACF or magic == 0xBEBAFECA or magic == 0xBFBAFECA:
+        return tu_inspect_macho(path, data, size)
+    return -1
+
+
+def tu_cmd_inspect(path: str, as_json: bool) -> int:
+    f: TuHostFile = host_read_file(path, TU_FILE_LIMIT)
+    if f.status != 0:
+        tu_diag(tu_read_error(f.status, path))
+        return 125
+    other: int = tu_inspect_other(path, f.data, f.size)
+    if other >= 0:
+        mem.free(f.data)
+        return other
+    elf: TuElf = tu_elf_parse(f.data, f.size)
+    mem.free(f.data)
+    if elf.error != "":
+        tu_diag(path + ": " + elf.error)
+        return 125
+    tu_print_elf(elf, as_json)
+    return 0
+
+
+def tu_mount_all(p: TuProc, mounts: list[str], writable: list[bool]) -> bool:
+    """`mounts` are GUEST=HOST pairs."""
+    i: int = 0
+    while i < len(mounts):
+        at: int = mounts[i].find("=")
+        error: str = p.fs.vfs.mount(mounts[i][0:at], mounts[i][at + 1:len(mounts[i])], writable[i])
+        if error != "":
+            tu_diag(error)
+            return False
+        i += 1
+    return True
+
+
+#if feature("linux-host")
+def tu_execute(p: TuProc, manifest: str, max_insns: int) -> int:
+    if manifest != "":
+        tu_diag("--ffi-manifest needs a Windows host")
+        return 125
+    return tu_run_guest(p, max_insns)
+#else
+def tu_execute(p: TuProc, manifest: str, max_insns: int) -> int:
+    if manifest == "":
+        return tu_run_guest(p, max_insns)
+    # Host calls run in this process, outside any sandbox: only the listed functions are callable.
+    ffi: TuFfi = tu_ffi_load(manifest)
+    if ffi.error != "":
+        tu_diag(ffi.error)
+        return 125
+    return tu_ffi_run_guest(p, ffi, max_insns)
+#endif
+
+
+def tu_cmd_run(path: str, guest_args: list[str], env: list[str], mounts: list[str], writable: list[bool], max_insns: int, engine: int, execute: bool, manifest: str) -> int:
+    f: TuHostFile = host_read_file(path, TU_FILE_LIMIT)
+    if f.status != 0:
+        tu_diag(tu_read_error(f.status, path))
+        return 125
+    # Mounts come first: a dynamic executable's interpreter is read from the guest tree.
+    p: TuProc = TuProc()
+    if not tu_mount_all(p, mounts, writable):
+        return 125
+    p.cpu.engine = engine
+    tu_load_into(p, f.data, f.size, guest_args, env, path)
+    if p.error != "":
+        tu_diag(path + ": " + p.error)
+        return 125
+    tu_keep_image(f.data, f.size)
+    code: int = 0
+    if execute:
+        code = tu_execute(p, manifest, max_insns)
+    p.fs.release()
+    p.m.release()
+    mem.free(f.data)
+    return code
+
+
+def tu_main(args: list[str]) -> int:
+    n: int = len(args)
+    if n < 2:
+        return tu_usage()
+    command: str = args[1]
+    if command == "inspect":
+        if n == 3:
+            return tu_cmd_inspect(args[2], False)
+        if n == 4 and args[3] == "--json":
+            return tu_cmd_inspect(args[2], True)
+        return tu_usage()
+    if command == "check":
+        if n != 3:
+            return tu_usage()
+        check_args: list[str] = [args[2]]
+        no_env: list[str] = []
+        no_mounts: list[str] = []
+        no_flags: list[bool] = []
+        return tu_cmd_run(args[2], check_args, no_env, no_mounts, no_flags, 0, TU_ENGINE_INTERP, False, "")
+    if command == "run":
+        i: int = 2
+        max_insns: int = 9223372036854775807
+        engine: int = TU_ENGINE_INTERP
+        # The guest environment is empty unless given here; the host's is never passed on.
+        env: list[str] = []
+        # No host file is visible unless mounted here.
+        mounts: list[str] = []
+        writable: list[bool] = []
+        manifest: str = ""
+        while i < n and args[i].startswith("--"):
+            if args[i] == "--engine" and i + 1 < n and (args[i + 1] == "interp" or args[i + 1] == "dbt"):
+                engine = TU_ENGINE_INTERP
+                if args[i + 1] == "dbt":
+                    engine = TU_ENGINE_DBT
+                i += 2
+            elif args[i] == "--net":
+                tu_net_allow(True)
+                i += 1
+            elif args[i] == "--max-insns" and i + 1 < n and tu_count(args[i + 1]) >= 0:
+                max_insns = tu_count(args[i + 1])
+                i += 2
+            elif args[i] == "--env" and i + 1 < n and args[i + 1].find("=") > 0:
+                env.append(args[i + 1])
+                i += 2
+            elif (args[i] == "--mount" or args[i] == "--mount-rw") and i + 1 < n and args[i + 1].find("=") > 0:
+                mounts.append(args[i + 1])
+                writable.append(args[i] == "--mount-rw")
+                i += 2
+            elif args[i] == "--ffi-manifest" and i + 1 < n:
+                manifest = args[i + 1]
+                i += 2
+            else:
+                return tu_usage()
+        if i >= n:
+            return tu_usage()
+        # argv[0] with "/" whatever the host's separator: programs take its basename.
+        guest_args: list[str] = [args[i].replace("\\", "/")]
+        k: int = i + 1
+        while k < n:
+            guest_args.append(args[k])
+            k += 1
+        return tu_cmd_run(args[i], guest_args, env, mounts, writable, max_insns, engine, True, manifest)
+    if command == "test":
+        tu_diag("the test suite is run by tests\\run_tests.ps1, not by this executable")
+        return 2
+    return tu_usage()
+
+
+#if feature("linux-host")
+# A Linux native binary's sys.argv starts at the first argument, without the program name
+# (Tigr specs/application-arguments.md).
+argv: list[str] = ["tigruniversal"]
+for argument in sys.argv:
+    argv.append(argument)
+sys.exit(tu_main(argv))
+#else
+sys.exit(tu_main(sys.argv))
+#endif

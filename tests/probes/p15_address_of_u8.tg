@@ -1,0 +1,5 @@
+import mem
+
+buf: bytearray = bytearray(16)
+addr: int = mem.address_of(buf)
+print(addr != 0)

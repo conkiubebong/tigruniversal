@@ -1,0 +1,691 @@
+"""Windows x64 backend of the host layer. All operating system calls of the runtime are here.
+
+Import `tu_host`, not this module.
+"""
+import mem
+
+from tigruniversal.tu_host_api import TU_HOST_EIO, TU_HOST_EPIPE, TU_HOST_EBADF, TU_HOST_ESPIPE, TU_HOST_EINVAL, TU_HOST_ENOENT, TU_HOST_ETOOBIG, TU_STDIN, TU_STREAM_NONE, TU_STREAM_FILE, TU_STREAM_DEVICE, TU_STREAM_PIPE, TU_STREAM_TERMINAL, TuHostFile
+from tigruniversal.tu_host_api import TU_HOST_EACCES, TU_HOST_EEXIST, TU_HOST_ENOTDIR, TU_HOST_EISDIR, TU_HOST_ENOTEMPTY, TU_HOST_ENOSPC, TU_HOST_EBUSY, TU_HOST_EXDEV, TU_HOST_ENAMETOOLONG, TU_NODE_FILE, TU_NODE_DIR, TU_NODE_LINK, TU_NODE_OTHER, TU_HOST_O_READ, TU_HOST_O_WRITE, TU_HOST_O_CREATE, TU_HOST_O_EXCL, TU_HOST_O_TRUNC, TuHostStat, TuHostDirent, TuHostRoot
+
+@extern("C", dll="kernel32.dll")
+def GetLastError() -> u32:
+    pass
+
+@extern("C", dll="kernel32.dll")
+def GetFileInformationByHandle(file: int, info: int) -> i32:
+    pass
+
+@extern("C", dll="kernel32.dll")
+def GetFileInformationByHandleEx(file: int, kind: u32, info: int, size: u32) -> i32:
+    pass
+
+@extern("C", dll="kernel32.dll")
+def SetFileInformationByHandle(file: int, kind: u32, info: int, size: u32) -> i32:
+    pass
+
+@extern("C", dll="kernel32.dll")
+def GetFinalPathNameByHandleW(file: int, path: int, count: u32, flags: u32) -> u32:
+    pass
+
+@extern("C", dll="kernel32.dll")
+def CreateDirectoryW(name: int, security: int) -> i32:
+    pass
+
+@extern("C", dll="kernel32.dll")
+def FlushFileBuffers(file: int) -> i32:
+    pass
+
+@extern("C", dll="kernel32.dll")
+def GetStdHandle(which: u32) -> int:
+    pass
+
+@extern("C", dll="kernel32.dll")
+def ReadFile(file: int, buffer: int, count: u32, done: list[u32], overlapped: int) -> i32:
+    pass
+
+@extern("C", dll="kernel32.dll")
+def WriteFile(file: int, buffer: int, count: u32, done: list[u32], overlapped: int) -> i32:
+    pass
+
+@extern("C", dll="kernel32.dll")
+def CreateFileW(name: int, access: u32, share: u32, security: int, disposition: u32, flags: u32, template: int) -> int:
+    pass
+
+@extern("C", dll="kernel32.dll")
+def GetFileSizeEx(file: int, size: int) -> i32:
+    pass
+
+@extern("C", dll="kernel32.dll")
+def GetFileType(file: int) -> u32:
+    pass
+
+@extern("C", dll="kernel32.dll")
+def SetFilePointerEx(file: int, distance: int, position: int, method: u32) -> i32:
+    pass
+
+@extern("C", dll="kernel32.dll")
+def CloseHandle(handle: int) -> i32:
+    pass
+
+@extern("C", dll="kernel32.dll")
+def GetConsoleMode(handle: int, mode: int) -> i32:
+    pass
+
+@extern("C", dll="kernel32.dll")
+def GetConsoleScreenBufferInfo(handle: int, info: int) -> i32:
+    pass
+
+@extern("C", dll="kernel32.dll")
+def GetSystemTimePreciseAsFileTime(out: int) -> None:
+    pass
+
+@extern("C", dll="kernel32.dll")
+def QueryPerformanceCounter(out: int) -> i32:
+    pass
+
+@extern("C", dll="kernel32.dll")
+def QueryPerformanceFrequency(out: int) -> i32:
+    pass
+
+@extern("C", dll="kernel32.dll")
+def GetCurrentProcess() -> int:
+    pass
+
+@extern("C", dll="kernel32.dll")
+def GetCurrentProcessId() -> u32:
+    pass
+
+@extern("C", dll="kernel32.dll")
+def GetProcessTimes(process: int, created: int, exited: int, kernel: int, user: int) -> i32:
+    pass
+
+@extern("C", dll="kernel32.dll")
+def Sleep(milliseconds: u32) -> None:
+    pass
+
+@extern("C", dll="advapi32.dll")
+def SystemFunction036(buffer: int, count: u32) -> u8:
+    pass
+
+
+def host_wide(text: str) -> int:
+    """A NUL terminated UTF-16 copy of `text` in a `mem.alloc` block."""
+    raw: list[u16] = text.encode_utf16z()
+    block: int = mem.alloc(2 * len(raw))
+    i: int = 0
+    while i < len(raw):
+        mem.write_u16(block + 2 * i, int(raw[i]))
+        i += 1
+    return block
+
+
+def host_handle(stream: int) -> int:
+    """The handle of a standard stream, or 0."""
+    if stream < 0 or stream > 2:
+        return 0
+    # STD_INPUT_HANDLE, STD_OUTPUT_HANDLE, STD_ERROR_HANDLE are -10, -11, -12.
+    h: int = GetStdHandle(u32(4294967286 - stream))
+    if h == -1:
+        return 0
+    return h
+
+
+def host_stream_kind(stream: int) -> int:
+    h: int = host_handle(stream)
+    if h == 0:
+        return TU_STREAM_NONE
+    kind: int = int(GetFileType(h))
+    if kind == 1:
+        return TU_STREAM_FILE
+    if kind == 3:
+        return TU_STREAM_PIPE
+    if kind != 2:
+        return TU_STREAM_NONE
+    mode: int = mem.alloc(8)
+    console: bool = int(GetConsoleMode(h, mode)) != 0
+    mem.free(mode)
+    if console:
+        return TU_STREAM_TERMINAL
+    return TU_STREAM_DEVICE
+
+
+def host_stream_read(stream: int, buffer: int, count: int) -> int:
+    """Bytes read into `buffer` (at most `count`), 0 at end of input."""
+    h: int = host_handle(stream)
+    if h == 0:
+        return 0
+    got: list[u32] = [u32(0)]
+    if int(ReadFile(h, buffer, u32(min(count, 1073741824)), got, 0)) == 0:
+        # A closed pipe is end of file.
+        if int(GetFileType(h)) == 3:
+            return 0
+        return TU_HOST_EIO
+    return int(got[0])
+
+
+def host_stream_write(stream: int, buffer: int, count: int) -> int:
+    """Bytes written, possibly fewer than `count`."""
+    h: int = host_handle(stream)
+    if h == 0:
+        return TU_HOST_EBADF
+    done: list[u32] = [u32(0)]
+    if int(WriteFile(h, buffer, u32(min(count, 1073741824)), done, 0)) == 0 or (count > 0 and int(done[0]) == 0):
+        if int(GetFileType(h)) == 3:
+            return TU_HOST_EPIPE
+        return TU_HOST_EIO
+    return int(done[0])
+
+
+def host_stream_seek(stream: int, offset: int, whence: int) -> int:
+    """`whence` 0 = start, 1 = current, 2 = end. Only files can seek."""
+    h: int = host_handle(stream)
+    if h == 0:
+        return TU_HOST_EBADF
+    if int(GetFileType(h)) != 1:
+        return TU_HOST_ESPIPE
+    if whence < 0 or whence > 2:
+        return TU_HOST_EINVAL
+    field: int = mem.alloc(8)
+    mem.write_u64(field, 0)
+    ok: bool = int(SetFilePointerEx(h, offset, field, u32(whence))) != 0
+    position: int = mem.read_i64(field)
+    mem.free(field)
+    if not ok:
+        return TU_HOST_EINVAL
+    return position
+
+
+def host_terminal_size(stream: int, out: list[int]) -> int:
+    """Sets out[0] = rows, out[1] = columns (0 when unknown). TU_HOST_EINVAL if not a terminal."""
+    if host_stream_kind(stream) != TU_STREAM_TERMINAL:
+        return TU_HOST_EINVAL
+    info: int = mem.alloc(32)
+    mem.fill(info, 0, 32)
+    out[0] = 0
+    out[1] = 0
+    # Only the output buffer knows the window; an input handle borrows it from stdout or stderr.
+    for s in [stream, 1, 2]:
+        if int(GetConsoleScreenBufferInfo(host_handle(s), info)) != 0:
+            out[0] = mem.read_u16(info + 16) - mem.read_u16(info + 12) + 1
+            out[1] = mem.read_u16(info + 14) - mem.read_u16(info + 10) + 1
+            break
+    mem.free(info)
+    return 0
+
+
+def host_random(buffer: int, count: int) -> int:
+    done: int = 0
+    while done < count:
+        take: int = min(count - done, 1048576)
+        if int(SystemFunction036(buffer + done, u32(take))) == 0:
+            return TU_HOST_EIO
+        done += take
+    return count
+
+
+def host_realtime_ns() -> int:
+    """Nanoseconds since 1970-01-01 UTC."""
+    field: int = mem.alloc(8)
+    GetSystemTimePreciseAsFileTime(field)
+    ticks: int = mem.read_i64(field)
+    mem.free(field)
+    return (ticks - 116444736000000000) * 100
+
+
+def host_monotonic_ns() -> int:
+    field: int = mem.alloc(16)
+    QueryPerformanceFrequency(field)
+    QueryPerformanceCounter(field + 8)
+    frequency: int = mem.read_i64(field)
+    count: int = mem.read_i64(field + 8)
+    mem.free(field)
+    return count // frequency * 1000000000 + count % frequency * 1000000000 // frequency
+
+
+def host_cpu_ns() -> int:
+    """Processor time used by this process."""
+    field: int = mem.alloc(32)
+    mem.fill(field, 0, 32)
+    GetProcessTimes(GetCurrentProcess(), field, field + 8, field + 16, field + 24)
+    total: int = mem.read_i64(field + 16) + mem.read_i64(field + 24)
+    mem.free(field)
+    return total * 100
+
+
+def host_sleep_ms(milliseconds: int) -> None:
+    Sleep(u32(max(0, min(milliseconds, 3600000))))
+
+
+def host_process_id() -> int:
+    return int(GetCurrentProcessId())
+
+
+def host_read_file(path: str, limit: int) -> TuHostFile:
+    """Read a regular file of at most `limit` bytes."""
+    out: TuHostFile = TuHostFile()
+    name: int = host_wide(path)
+    # GENERIC_READ, share all, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL.
+    h: int = CreateFileW(name, u32(2147483648), u32(7), 0, u32(3), u32(128), 0)
+    mem.free(name)
+    if h == -1:
+        out.status = TU_HOST_ENOENT
+        return out
+    field: int = mem.alloc(8)
+    mem.fill(field, 0, 8)
+    ok: bool = int(GetFileType(h)) == 1 and int(GetFileSizeEx(h, field)) != 0
+    size: int = mem.read_i64(field)
+    mem.free(field)
+    if not ok or size < 0 or size > limit:
+        CloseHandle(h)
+        out.status = TU_HOST_ETOOBIG
+        return out
+    out.data = mem.alloc(size + 1)
+    got: list[u32] = [u32(0)]
+    while out.size < size:
+        got[0] = u32(0)
+        if int(ReadFile(h, out.data + out.size, u32(min(size - out.size, 1048576)), got, 0)) == 0 or int(got[0]) == 0:
+            out.status = TU_HOST_EIO
+            mem.free(out.data)
+            out.data = 0
+            break
+        out.size += int(got[0])
+    CloseHandle(h)
+    return out
+
+
+# --------------------------------------------------------------- file system ---
+# Names are passed with the \\?\ prefix that GetFinalPathNameByHandleW returns, so Win32 does no
+# device name or dot processing. Every handle is checked against the name it was meant to open: a
+# junction, symbolic link, short name or other case anywhere on the way makes the names differ.
+
+def host_error() -> int:
+    code: int = int(GetLastError())
+    if code == 2 or code == 3 or code == 123 or code == 161:
+        return TU_HOST_ENOENT
+    if code == 5 or code == 19:
+        return TU_HOST_EACCES
+    if code == 32 or code == 33:
+        return TU_HOST_EBUSY
+    if code == 80 or code == 183:
+        return TU_HOST_EEXIST
+    if code == 145:
+        return TU_HOST_ENOTEMPTY
+    if code == 39 or code == 112:
+        return TU_HOST_ENOSPC
+    if code == 267:
+        return TU_HOST_ENOTDIR
+    if code == 17:
+        return TU_HOST_EXDEV
+    if code == 206:
+        return TU_HOST_ENAMETOOLONG
+    if code == 87:
+        return TU_HOST_EINVAL
+    return TU_HOST_EIO
+
+
+def host_join(root: str, parts: list[str]) -> str:
+    path: str = root
+    for part in parts:
+        path = path + "\\" + part
+    if len(parts) == 0 and root.endswith(":"):
+        path = path + "\\"
+    return path
+
+
+def host_text(block: int, units: int) -> str:
+    raw: list[u16] = []
+    i: int = 0
+    while i < units:
+        raw.append(u16(mem.read_u16(block + 2 * i)))
+        i += 1
+    return raw.decode_utf16()
+
+
+def host_final_path(h: int) -> str:
+    """The real name of an open handle, "" if it cannot be told."""
+    block: int = mem.alloc(65536)
+    n: int = int(GetFinalPathNameByHandleW(h, block, u32(32768), u32(0)))
+    path: str = ""
+    if n > 0 and n < 32768:
+        path = host_text(block, n)
+    mem.free(block)
+    return path
+
+
+def host_create(path: str, access: int, share: int, disposition: int) -> int:
+    """A handle that does not follow a final reparse point, or a TU_HOST_E* code."""
+    name: int = host_wide(path)
+    # FILE_FLAG_BACKUP_SEMANTICS (directories) | FILE_FLAG_OPEN_REPARSE_POINT.
+    h: int = CreateFileW(name, u32(access), u32(share), 0, u32(disposition), u32(35651584), 0)
+    status: int = 0
+    if h == -1:
+        status = host_error()
+    mem.free(name)
+    if h == -1:
+        return status
+    return h
+
+
+def host_open_exact(root: str, parts: list[str], access: int, share: int, disposition: int) -> int:
+    """host_create of `parts` below `root`, refused unless the handle really is that name."""
+    path: str = host_join(root, parts)
+    h: int = host_create(path, access, share, disposition)
+    if h < 0:
+        return h
+    final: str = host_final_path(h)
+    if final == path:
+        return h
+    CloseHandle(h)
+    # Another spelling of the case is a different (absent) name for the guest.
+    if final.lower() == path.lower():
+        return TU_HOST_ENOENT
+    return TU_HOST_EACCES
+
+
+def host_pin(root: str, parts: list[str]) -> int:
+    """Hold the parent of `parts` open without delete sharing, so it cannot be swapped meanwhile."""
+    parent: list[str] = []
+    i: int = 0
+    while i + 1 < len(parts):
+        parent.append(parts[i])
+        i += 1
+    # FILE_LIST_DIRECTORY | FILE_READ_ATTRIBUTES, share read and write.
+    return host_open_exact(root, parent, 129, 3, 3)
+
+
+def host_time_ns(field: int) -> int:
+    ticks: int = mem.read_u32(field) | (mem.read_u32(field + 4) << 32)
+    if ticks < 116444736000000000 or ticks > 200000000000000000:
+        return 0
+    return (ticks - 116444736000000000) * 100
+
+
+def host_fs_fstat(h: int, out: TuHostStat) -> int:
+    # BY_HANDLE_FILE_INFORMATION.
+    info: int = mem.alloc(56)
+    mem.fill(info, 0, 56)
+    if int(GetFileInformationByHandle(h, info)) == 0:
+        status: int = host_error()
+        mem.free(info)
+        return status
+    attributes: int = mem.read_u32(info)
+    out.kind = TU_NODE_FILE
+    if (attributes & 1024) != 0:
+        out.kind = TU_NODE_LINK
+    elif (attributes & 16) != 0:
+        out.kind = TU_NODE_DIR
+    out.ctime = host_time_ns(info + 4)
+    out.atime = host_time_ns(info + 12)
+    out.mtime = host_time_ns(info + 20)
+    out.dev = mem.read_u32(info + 28)
+    out.size = (mem.read_u32(info + 32) << 32) | mem.read_u32(info + 36)
+    out.nlink = mem.read_u32(info + 40)
+    out.ino = ((mem.read_u32(info + 44) & 2147483647) << 32) | mem.read_u32(info + 48)
+    mem.free(info)
+    return 0
+
+
+def host_fs_root(path: str) -> TuHostRoot:
+    """Canonical name of an existing directory chosen by the user (links in it are followed here)."""
+    out: TuHostRoot = TuHostRoot()
+    name: int = host_wide(path)
+    h: int = CreateFileW(name, u32(128), u32(7), 0, u32(3), u32(33554432), 0)
+    mem.free(name)
+    if h == -1:
+        out.status = TU_HOST_ENOENT
+        return out
+    info: TuHostStat = TuHostStat()
+    status: int = host_fs_fstat(h, info)
+    final: str = host_final_path(h)
+    CloseHandle(h)
+    if status < 0 or final == "":
+        out.status = TU_HOST_EIO
+    elif info.kind != TU_NODE_DIR:
+        out.status = TU_HOST_ENOTDIR
+    else:
+        if final.endswith("\\"):
+            final = final[0:len(final) - 1]
+        out.path = final
+    return out
+
+
+def host_fs_stat(root: str, parts: list[str], out: TuHostStat) -> int:
+    h: int = host_open_exact(root, parts, 128, 7, 3)
+    if h < 0:
+        return h
+    status: int = host_fs_fstat(h, out)
+    CloseHandle(h)
+    return status
+
+
+def host_fs_open(root: str, parts: list[str], flags: int) -> int:
+    """An opaque token for a regular file, or a TU_HOST_E* code."""
+    # FILE_READ_ATTRIBUTES, then GENERIC_READ and GENERIC_WRITE.
+    access: int = 128
+    if (flags & TU_HOST_O_READ) != 0:
+        access = access | 2147483648
+    if (flags & (TU_HOST_O_WRITE | TU_HOST_O_TRUNC)) != 0:
+        access = access | 1073741824
+    pin: int = -1
+    h: int = TU_HOST_ENOENT
+    if (flags & TU_HOST_O_CREATE) != 0:
+        pin = host_pin(root, parts)
+        if pin < 0:
+            return pin
+    if (flags & (TU_HOST_O_CREATE | TU_HOST_O_EXCL)) != (TU_HOST_O_CREATE | TU_HOST_O_EXCL):
+        h = host_open_exact(root, parts, access, 7, 3)
+    # CREATE_NEW never touches an existing file, whatever its case.
+    if h == TU_HOST_ENOENT and (flags & TU_HOST_O_CREATE) != 0:
+        h = host_open_exact(root, parts, access, 7, 1)
+    if pin >= 0:
+        CloseHandle(pin)
+    if h < 0:
+        return h
+    info: TuHostStat = TuHostStat()
+    status: int = host_fs_fstat(h, info)
+    if status == 0 and info.kind == TU_NODE_LINK:
+        status = TU_HOST_EACCES
+    if status == 0 and info.kind == TU_NODE_DIR:
+        status = TU_HOST_EISDIR
+    # Only after the checks, so that nothing outside the root is ever truncated.
+    if status == 0 and (flags & TU_HOST_O_TRUNC) != 0:
+        status = host_fs_truncate(h, 0)
+    if status < 0:
+        CloseHandle(h)
+        return status
+    return h
+
+
+def host_fs_close(h: int) -> None:
+    CloseHandle(h)
+
+
+def host_overlapped(offset: int) -> int:
+    block: int = mem.alloc(32)
+    mem.fill(block, 0, 32)
+    mem.write_u64(block + 16, offset)
+    return block
+
+
+def host_fs_pread(h: int, buffer: int, count: int, offset: int) -> int:
+    """Bytes read at `offset`, 0 at or past the end."""
+    at: int = host_overlapped(offset)
+    got: list[u32] = [u32(0)]
+    ok: bool = int(ReadFile(h, buffer, u32(min(count, 1073741824)), got, at)) != 0
+    status: int = 0
+    if not ok and int(GetLastError()) != 38:
+        status = TU_HOST_EIO
+    mem.free(at)
+    if status < 0:
+        return status
+    return int(got[0])
+
+
+def host_fs_pwrite(h: int, buffer: int, count: int, offset: int) -> int:
+    at: int = host_overlapped(offset)
+    done: list[u32] = [u32(0)]
+    ok: bool = int(WriteFile(h, buffer, u32(min(count, 1073741824)), done, at)) != 0
+    status: int = 0
+    if not ok:
+        status = host_error()
+    mem.free(at)
+    if status < 0:
+        return status
+    return int(done[0])
+
+
+def host_fs_truncate(h: int, size: int) -> int:
+    field: int = mem.alloc(8)
+    mem.write_u64(field, size)
+    # FileEndOfFileInfo.
+    ok: bool = int(SetFileInformationByHandle(h, u32(6), field, u32(8))) != 0
+    status: int = 0
+    if not ok:
+        status = host_error()
+    mem.free(field)
+    return status
+
+
+def host_fs_sync(h: int) -> int:
+    # A read-only handle has nothing to flush.
+    FlushFileBuffers(h)
+    return 0
+
+
+def host_fs_list(root: str, parts: list[str], out: list[TuHostDirent]) -> int:
+    """Append the entries of a directory, without "." and ".."."""
+    h: int = host_open_exact(root, parts, 129, 7, 3)
+    if h < 0:
+        return h
+    info: TuHostStat = TuHostStat()
+    status: int = host_fs_fstat(h, info)
+    if status == 0 and info.kind != TU_NODE_DIR:
+        status = TU_HOST_ENOTDIR
+    block: int = mem.alloc(65536)
+    # FileIdBothDirectoryRestartInfo, then FileIdBothDirectoryInfo.
+    kind: int = 11
+    while status == 0:
+        if int(GetFileInformationByHandleEx(h, u32(kind), block, u32(65536))) == 0:
+            # ERROR_NO_MORE_FILES.
+            if int(GetLastError()) != 18:
+                status = host_error()
+            break
+        kind = 10
+        at: int = block
+        while True:
+            attributes: int = mem.read_u32(at + 56)
+            name: str = host_text(at + 104, mem.read_u32(at + 60) // 2)
+            if name != "." and name != "..":
+                what: int = TU_NODE_FILE
+                if (attributes & 1024) != 0:
+                    what = TU_NODE_LINK
+                elif (attributes & 16) != 0:
+                    what = TU_NODE_DIR
+                out.append(TuHostDirent(name, what, mem.read_i64(at + 96) & 9223372036854775807))
+            step: int = mem.read_u32(at)
+            if step == 0:
+                break
+            at += step
+    mem.free(block)
+    CloseHandle(h)
+    return status
+
+
+def host_fs_mkdir(root: str, parts: list[str]) -> int:
+    pin: int = host_pin(root, parts)
+    if pin < 0:
+        return pin
+    name: int = host_wide(host_join(root, parts))
+    status: int = 0
+    if int(CreateDirectoryW(name, 0)) == 0:
+        status = host_error()
+    mem.free(name)
+    CloseHandle(pin)
+    return status
+
+
+def host_dispose(h: int) -> int:
+    """Delete the file behind `h`, with POSIX semantics where the file system has them."""
+    field: int = mem.alloc(4)
+    # FileDispositionInfoEx: DELETE | POSIX_SEMANTICS | IGNORE_READONLY_ATTRIBUTE.
+    mem.write_u32(field, 19)
+    status: int = 0
+    if int(SetFileInformationByHandle(h, u32(21), field, u32(4))) == 0:
+        status = host_error()
+        if status == TU_HOST_EINVAL or status == TU_HOST_EIO:
+            mem.write_u8(field, 1)
+            status = 0
+            if int(SetFileInformationByHandle(h, u32(4), field, u32(1))) == 0:
+                status = host_error()
+    mem.free(field)
+    return status
+
+
+def host_fs_remove(root: str, parts: list[str], directory: bool) -> int:
+    """unlink, or rmdir when `directory`. The root itself cannot be removed."""
+    if len(parts) == 0:
+        return TU_HOST_EBUSY
+    # DELETE | FILE_READ_ATTRIBUTES.
+    h: int = host_open_exact(root, parts, 65664, 7, 3)
+    if h < 0:
+        return h
+    info: TuHostStat = TuHostStat()
+    status: int = host_fs_fstat(h, info)
+    if status == 0:
+        if info.kind == TU_NODE_LINK:
+            status = TU_HOST_EACCES
+        elif directory and info.kind != TU_NODE_DIR:
+            status = TU_HOST_ENOTDIR
+        elif not directory and info.kind == TU_NODE_DIR:
+            status = TU_HOST_EISDIR
+        else:
+            status = host_dispose(h)
+    CloseHandle(h)
+    return status
+
+
+def host_fs_rename(root: str, parts: list[str], to_root: str, to_parts: list[str], replace: bool) -> int:
+    """Rename within one host volume; `replace` permits overwriting a file (exact name only)."""
+    if len(parts) == 0 or len(to_parts) == 0:
+        return TU_HOST_EBUSY
+    h: int = host_open_exact(root, parts, 65664, 7, 3)
+    if h < 0:
+        return h
+    info: TuHostStat = TuHostStat()
+    status: int = host_fs_fstat(h, info)
+    if status == 0 and info.kind == TU_NODE_LINK:
+        status = TU_HOST_EACCES
+    pin: int = -1
+    if status == 0:
+        pin = host_pin(to_root, to_parts)
+        if pin < 0:
+            status = pin
+    if status == 0:
+        target: int = host_wide(host_join(to_root, to_parts))
+        units: int = 0
+        while mem.read_u16(target + 2 * units) != 0:
+            units += 1
+        size: int = 24 + 2 * units
+        block: int = mem.alloc(size)
+        mem.fill(block, 0, size)
+        # FILE_RENAME_INFO: flags, RootDirectory, FileNameLength, FileName.
+        flags: int = 2
+        if replace:
+            flags = 67
+        mem.write_u32(block, flags)
+        mem.write_u32(block + 16, 2 * units)
+        mem.copy(block + 20, target, 2 * units)
+        if int(SetFileInformationByHandle(h, u32(22), block, u32(size))) == 0:
+            status = host_error()
+            if status == TU_HOST_EINVAL or status == TU_HOST_EIO:
+                # FileRenameInfo: the first byte is ReplaceIfExists.
+                mem.write_u32(block, flags & 1)
+                status = 0
+                if int(SetFileInformationByHandle(h, u32(3), block, u32(size))) == 0:
+                    status = host_error()
+        mem.free(block)
+        mem.free(target)
+    if pin >= 0:
+        CloseHandle(pin)
+    CloseHandle(h)
+    return status

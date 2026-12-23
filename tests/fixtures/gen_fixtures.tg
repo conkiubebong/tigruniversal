@@ -1,0 +1,477 @@
+"""Generate the static Linux x86-64 ELF fixtures and specs.json.
+
+Usage: gen_fixtures.exe <output-dir>
+The designed expectations in specs.json are checked against a real Linux
+kernel by record_oracle.ps1, which then writes manifest.json.
+"""
+
+import sys
+from win32.file import write_all, make_dirs
+from win32.path import join
+from tigr_json_value import SjVal, sj_struct, sj_arr, sj_push, sj_set, sj_str, sj_int, sj_dumps_pretty
+
+BASE: int = 4194304        # 0x400000
+DATA: int = 6291456        # 0x600000
+EHSIZE: int = 64
+PHSIZE: int = 56
+
+
+class Asm:
+    """Byte buffer with labels; rel8 and rel32 fixups are resolved by finish()."""
+    code: list[int]
+    names: list[str]
+    at: list[int]
+    fix_at: list[int]
+    fix_name: list[str]
+    fix_size: list[int]
+
+    def __init__(self) -> None:
+        self.code = []
+        self.names = []
+        self.at = []
+        self.fix_at = []
+        self.fix_name = []
+        self.fix_size = []
+
+    def b(self, bytes: list[int]) -> None:
+        for x in bytes:
+            self.code.append(x)
+
+    def le(self, value: int, size: int) -> None:
+        for i in range(size):
+            self.code.append((value >> (8 * i)) & 255)
+
+    def label(self, name: str) -> None:
+        self.names.append(name)
+        self.at.append(len(self.code))
+
+    def rel(self, opcode: list[int], name: str, size: int) -> None:
+        self.b(opcode)
+        self.fix_at.append(len(self.code))
+        self.fix_name.append(name)
+        self.fix_size.append(size)
+        self.le(0, size)
+
+    def text(self, s: str) -> None:
+        for ch in s:
+            self.code.append(ord(ch))
+
+    def finish(self) -> list[int]:
+        for i in range(len(self.fix_at)):
+            target: int = -1
+            for k in range(len(self.names)):
+                if self.names[k] == self.fix_name[i]:
+                    target = self.at[k]
+            if target < 0:
+                raise ValueError("unknown label " + self.fix_name[i])
+            size: int = self.fix_size[i]
+            delta: int = target - (self.fix_at[i] + size)
+            if size == 1 and (delta < -128 or delta > 127):
+                raise ValueError("rel8 out of range to " + self.fix_name[i])
+            for j in range(size):
+                self.code[self.fix_at[i] + j] = (delta >> (8 * j)) & 255
+        return self.code
+
+    # ---- common sequences
+    def mov32(self, opcode: int, value: int) -> None:
+        """B8 eax, B9 ecx, BA edx, BB ebx, BE esi, BF edi."""
+        self.b([opcode])
+        self.le(value, 4)
+
+    def syscall(self) -> None:
+        self.b([15, 5])
+
+    def write_label(self, name: str, length: int) -> None:
+        self.mov32(184, 1)
+        self.mov32(191, 1)
+        self.rel([72, 141, 53], name, 4)     # lea rsi,[rip+name]
+        self.mov32(186, length)
+        self.syscall()
+
+    def exit(self, code: int) -> None:
+        self.mov32(184, 60)
+        self.mov32(191, code)
+        self.syscall()
+
+
+class Seg:
+    offset: int
+    vaddr: int
+    filesz: int
+    memsz: int
+    flags: int
+    align: int
+
+    def __init__(self, offset: int, vaddr: int, filesz: int, memsz: int, flags: int) -> None:
+        self.offset = offset
+        self.vaddr = vaddr
+        self.filesz = filesz
+        self.memsz = memsz
+        self.flags = flags
+        self.align = 4096
+
+
+def put(out: list[int], value: int, size: int) -> None:
+    for i in range(size):
+        out.append((value >> (8 * i)) & 255)
+
+
+def header(entry: int, phnum: int) -> list[int]:
+    h: list[int] = [127, 69, 76, 70, 2, 1, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0]
+    put(h, 2, 2)          # ET_EXEC
+    put(h, 62, 2)         # EM_X86_64
+    put(h, 1, 4)
+    put(h, entry, 8)
+    put(h, EHSIZE, 8)     # phoff
+    put(h, 0, 8)          # shoff
+    put(h, 0, 4)
+    put(h, EHSIZE, 2)
+    put(h, PHSIZE, 2)
+    put(h, phnum, 2)
+    put(h, 64, 2)
+    put(h, 0, 2)
+    put(h, 0, 2)
+    return h
+
+
+def phdr(out: list[int], s: Seg) -> None:
+    put(out, 1, 4)        # PT_LOAD
+    put(out, s.flags, 4)
+    put(out, s.offset, 8)
+    put(out, s.vaddr, 8)
+    put(out, s.vaddr, 8)
+    put(out, s.filesz, 8)
+    put(out, s.memsz, 8)
+    put(out, s.align, 8)
+
+
+def simple_elf(code: list[int]) -> list[int]:
+    """One R-X PT_LOAD covering headers and code."""
+    total: int = EHSIZE + PHSIZE + len(code)
+    out: list[int] = header(BASE + EHSIZE + PHSIZE, 1)
+    phdr(out, Seg(0, BASE, total, total, 5))
+    for x in code:
+        out.append(x)
+    return out
+
+
+def data_elf(code: list[int], data: list[int], memsz: int) -> list[int]:
+    """R-X text plus RW data at DATA with memsz > filesz (bss)."""
+    total: int = EHSIZE + 2 * PHSIZE + len(code)
+    data_off: int = ((total + 4095) // 4096) * 4096
+    out: list[int] = header(BASE + EHSIZE + 2 * PHSIZE, 2)
+    phdr(out, Seg(0, BASE, total, total, 5))
+    phdr(out, Seg(data_off, DATA, len(data), memsz, 6))
+    for x in code:
+        out.append(x)
+    while len(out) < data_off:
+        out.append(0)
+    for x2 in data:
+        out.append(x2)
+    return out
+
+
+def p_hello() -> list[int]:
+    a: Asm = Asm()
+    a.write_label("msg", 6)
+    a.exit(0)
+    a.label("msg")
+    a.text("hello\n")
+    return simple_elf(a.finish())
+
+
+def p_exit42() -> list[int]:
+    a: Asm = Asm()
+    a.exit(42)
+    return simple_elf(a.finish())
+
+
+def p_argv() -> list[int]:
+    a: Asm = Asm()
+    a.b([76, 139, 36, 36])            # mov r12,[rsp]
+    a.b([76, 141, 108, 36, 16])       # lea r13,[rsp+16]
+    a.b([73, 255, 204])               # dec r12
+    a.label("loop")
+    a.b([77, 133, 228])               # test r12,r12
+    a.rel([116], "done", 1)           # jz
+    a.b([73, 139, 117, 0])            # mov rsi,[r13]
+    a.b([49, 210])                    # xor edx,edx
+    a.label("strlen")
+    a.b([128, 60, 22, 0])             # cmp byte [rsi+rdx],0
+    a.rel([116], "got", 1)
+    a.b([72, 255, 194])               # inc rdx
+    a.rel([235], "strlen", 1)
+    a.label("got")
+    a.mov32(184, 1)
+    a.mov32(191, 1)
+    a.syscall()
+    a.write_label("nl", 1)
+    a.b([73, 131, 197, 8])            # add r13,8
+    a.b([73, 255, 204])               # dec r12
+    a.rel([235], "loop", 1)
+    a.label("done")
+    a.exit(0)
+    a.label("nl")
+    a.text("\n")
+    return simple_elf(a.finish())
+
+
+def p_loop() -> list[int]:
+    a: Asm = Asm()
+    a.b([49, 192])                    # xor eax,eax
+    a.mov32(185, 100)
+    a.label("sum")
+    a.b([72, 1, 200])                 # add rax,rcx
+    a.b([72, 255, 201])               # dec rcx
+    a.rel([117], "sum", 1)            # jnz
+    a.b([72, 137, 4, 37])             # mov [DATA],rax
+    a.le(DATA, 4)
+    a.rel([232], "print", 4)          # 5050
+
+    a.mov32(184, 1)
+    a.mov32(185, 10)
+    a.label("fact")
+    a.b([72, 15, 175, 193])           # imul rax,rcx
+    a.b([131, 233, 1])                # sub ecx,1
+    a.rel([127], "fact", 1)           # jg
+    a.rel([232], "print", 4)          # 3628800
+
+    a.b([72, 199, 192, 255, 255, 255, 255])   # mov rax,-1
+    a.b([72, 131, 248, 1])            # cmp rax,1
+    a.b([15, 156, 195])               # setl bl
+    a.b([15, 151, 193])               # seta cl
+    a.b([15, 182, 195])               # movzx eax,bl
+    a.b([107, 192, 10])               # imul eax,eax,10
+    a.b([15, 182, 201])               # movzx ecx,cl
+    a.b([1, 200])                     # add eax,ecx
+    a.rel([232], "print", 4)          # 11
+
+    a.mov32(184, 2147483647)
+    a.b([131, 192, 1])                # add eax,1
+    a.b([15, 144, 195])               # seto bl
+    a.b([15, 152, 193])               # sets cl
+    a.b([15, 146, 194])               # setc dl
+    a.b([15, 182, 195])               # movzx eax,bl
+    a.b([107, 192, 10])
+    a.b([15, 182, 201])
+    a.b([1, 200])
+    a.b([107, 192, 10])
+    a.b([15, 182, 210])               # movzx edx,dl
+    a.b([1, 208])                     # add eax,edx
+    a.rel([232], "print", 4)          # 110
+
+    a.b([72, 199, 192, 192, 255, 255, 255])   # mov rax,-64
+    a.b([72, 193, 248, 3])            # sar rax,3
+    a.b([72, 247, 216])               # neg rax
+    a.b([72, 193, 224, 4])            # shl rax,4
+    a.b([72, 209, 232])               # shr rax,1
+    a.rel([232], "print", 4)          # 64
+
+    a.b([72, 139, 4, 37])             # mov rax,[DATA]
+    a.le(DATA, 4)
+    a.b([72, 3, 4, 37])               # add rax,[DATA+8]
+    a.le(DATA + 8, 4)
+    a.b([72, 3, 4, 37])               # add rax,[DATA+0x1000] (bss, zero)
+    a.le(DATA + 4096, 4)
+    a.rel([232], "print", 4)          # 6050
+
+    a.b([106, 7])                     # push 7
+    a.b([88])                         # pop rax
+    a.rel([232], "print", 4)          # 7
+    a.exit(0)
+
+    a.label("print")                  # print rax as unsigned decimal + LF
+    a.b([72, 131, 236, 32])           # sub rsp,32
+    a.b([72, 141, 116, 36, 31])       # lea rsi,[rsp+31]
+    a.b([198, 6, 10])                 # mov byte [rsi],10
+    a.mov32(185, 10)
+    a.label("digit")
+    a.b([49, 210])                    # xor edx,edx
+    a.b([72, 247, 241])               # div rcx
+    a.b([128, 194, 48])               # add dl,'0'
+    a.b([72, 255, 206])               # dec rsi
+    a.b([136, 22])                    # mov [rsi],dl
+    a.b([72, 133, 192])               # test rax,rax
+    a.rel([117], "digit", 1)
+    a.b([72, 141, 84, 36, 32])        # lea rdx,[rsp+32]
+    a.b([72, 41, 242])                # sub rdx,rsi
+    a.mov32(184, 1)
+    a.mov32(191, 1)
+    a.syscall()
+    a.b([72, 131, 196, 32])           # add rsp,32
+    a.b([195])                        # ret
+
+    data: list[int] = []
+    put(data, 0, 8)
+    put(data, 1000, 8)
+    return data_elf(a.finish(), data, 8192)
+
+
+def fault_program(instruction: list[int]) -> list[int]:
+    """write "before", execute a faulting instruction; "after" must not appear."""
+    a: Asm = Asm()
+    a.write_label("before", 7)
+    a.b(instruction)
+    a.write_label("after", 6)
+    a.exit(0)
+    a.label("before")
+    a.text("before\n")
+    a.label("after")
+    a.text("after\n")
+    return simple_elf(a.finish())
+
+
+def p_spin() -> list[int]:
+    a: Asm = Asm()
+    a.label("spin")
+    a.rel([235], "spin", 1)
+    return simple_elf(a.finish())
+
+
+def p_spam() -> list[int]:
+    """512 writes of 4096 'A' = 2 MiB of output."""
+    a: Asm = Asm()
+    a.b([65, 188])                    # mov r12d,512
+    a.le(512, 4)
+    a.label("loop")
+    a.write_label("buf", 4096)
+    a.b([73, 255, 204])               # dec r12
+    a.rel([117], "loop", 1)
+    a.exit(0)
+    a.label("buf")
+    for i in range(4096):
+        a.b([65])
+    return simple_elf(a.finish())
+
+
+def p_net() -> list[int]:
+    a: Asm = Asm()
+    a.mov32(184, 41)                  # socket
+    a.mov32(191, 2)                   # AF_INET
+    a.mov32(190, 1)                   # SOCK_STREAM
+    a.b([49, 210])                    # xor edx,edx
+    a.syscall()
+    a.b([72, 133, 192])               # test rax,rax
+    a.rel([120], "denied", 1)         # js
+    a.write_label("open", 9)
+    a.exit(1)
+    a.label("denied")
+    a.write_label("no", 11)
+    a.exit(0)
+    a.label("open")
+    a.text("net open\n")
+    a.label("no")
+    a.text("net denied\n")
+    return simple_elf(a.finish())
+
+
+def patched(image: list[int], offset: int, value: int, size: int) -> list[int]:
+    out: list[int] = image[0:len(image)]
+    for i in range(size):
+        out[offset + i] = (value >> (8 * i)) & 255
+    return out
+
+
+def spec(all: SjVal, out_dir: str, name: str, category: str, image: list[int], args: list[str], stdout: str, code: int, runtime_args: list[str], note: str) -> None:
+    write_all(join(out_dir, name + ".elf"), image)
+    s: SjVal = sj_struct()
+    sj_set(s, "id", sj_str(name))
+    sj_set(s, "file", sj_str(name + ".elf"))
+    sj_set(s, "category", sj_str(category))
+    av: SjVal = sj_arr()
+    for x in args:
+        sj_push(av, sj_str(x))
+    sj_set(s, "args", av)
+    rv: SjVal = sj_arr()
+    for y in runtime_args:
+        sj_push(rv, sj_str(y))
+    sj_set(s, "runtime_args", rv)
+    sj_set(s, "designed_stdout", sj_str(stdout))
+    sj_set(s, "designed_exit", sj_int(code))
+    sj_set(s, "note", sj_str(note))
+    sj_push(all, s)
+
+
+def main() -> None:
+    if len(sys.argv) < 2:
+        print("usage: gen_fixtures <output-dir>")
+        sys.exit(2)
+    out: str = sys.argv[1]
+    make_dirs(out)
+    all: SjVal = sj_arr()
+    none: list[str] = []
+    args: list[str] = ["one", "two words", "three"]
+
+    spec(all, out, "hello", "valid", p_hello(), none, "hello\n", 0, none, "write + exit")
+    spec(all, out, "argv", "valid", p_argv(), args, "one\ntwo words\nthree\n", 0, none, "echo argv[1..]")
+    spec(all, out, "exit42", "valid", p_exit42(), none, "", 42, none, "exit status")
+    spec(all, out, "loop", "valid", p_loop(), none, "5050\n3628800\n11\n110\n64\n6050\n7\n", 0, none, "loops, flags, branches, div, call/ret, data+bss")
+    spec(all, out, "fault_read", "fault", fault_program([72, 139, 4, 37, 0, 0, 0, 0]), none, "before\n", 139, none, "load from address 0")
+    spec(all, out, "fault_write_text", "fault", fault_program([198, 4, 37, 0, 0, 64, 0, 1]), none, "before\n", 139, none, "store into R-X segment")
+    spec(all, out, "fault_div0", "fault", fault_program([49, 210, 49, 201, 72, 247, 241]), none, "before\n", 136, none, "div by zero")
+    spec(all, out, "fault_ud2", "fault", fault_program([15, 11]), none, "before\n", 132, none, "ud2")
+    spin_limit: list[str] = ["--max-insns", "1000000"]
+    spec(all, out, "spin", "limit", p_spin(), none, "", 124, spin_limit, "infinite loop: instruction budget / wall timeout")
+    spec(all, out, "spam", "limit", p_spam(), none, "A" * 2097152, 0, none, "2 MiB of output")
+    spec(all, out, "net_socket", "policy", p_net(), none, "net denied\n", 0, none, "socket() must fail in the runtime; Linux itself allows it")
+
+    good: list[int] = p_hello()
+    seg: int = EHSIZE            # file offset of the first program header
+    bad_names: list[str] = []
+    bad_images: list[list[int]] = []
+    bad_notes: list[str] = []
+
+    empty: list[int] = []
+    bad_names.append("bad_empty")
+    bad_images.append(empty)
+    bad_notes.append("empty file")
+    bad_names.append("bad_magic")
+    bad_images.append(patched(good, 0, 0, 1))
+    bad_notes.append("wrong magic")
+    bad_names.append("bad_truncated_header")
+    bad_images.append(good[0:20])
+    bad_notes.append("20 byte file")
+    bad_names.append("bad_class32")
+    bad_images.append(patched(good, 4, 1, 1))
+    bad_notes.append("ELFCLASS32")
+    bad_names.append("bad_machine")
+    bad_images.append(patched(good, 18, 183, 2))
+    bad_notes.append("EM_AARCH64")
+    bad_names.append("bad_phoff_range")
+    bad_images.append(patched(good, 32, 1048576, 8))
+    bad_notes.append("e_phoff past end of file")
+    bad_names.append("bad_phoff_overflow")
+    bad_images.append(patched(good, 32, -16, 8))
+    bad_notes.append("e_phoff + table wraps u64")
+    bad_names.append("bad_phnum")
+    bad_images.append(patched(good, 56, 65535, 2))
+    bad_notes.append("e_phnum 0xffff")
+    bad_names.append("bad_offset_overflow")
+    bad_images.append(patched(patched(good, seg + 8, -4096, 8), seg + 32, 8192, 8))
+    bad_notes.append("p_offset + p_filesz wraps u64")
+    bad_names.append("bad_vaddr_overflow")
+    bad_images.append(patched(patched(good, seg + 16, -4096, 8), seg + 40, 8192, 8))
+    bad_notes.append("p_vaddr + p_memsz wraps u64")
+    bad_names.append("bad_filesz_gt_memsz")
+    bad_images.append(patched(good, seg + 40, 1, 8))
+    bad_notes.append("p_filesz > p_memsz")
+    bad_names.append("bad_filesz_past_eof")
+    bad_images.append(patched(patched(good, seg + 32, 65536, 8), seg + 40, 65536, 8))
+    bad_notes.append("segment data past end of file")
+    bad_names.append("bad_huge_memsz")
+    bad_images.append(patched(good, seg + 40, 1 << 40, 8))
+    bad_notes.append("p_memsz 1 TiB exceeds the guest memory quota")
+
+    for i in range(len(bad_names)):
+        spec(all, out, bad_names[i], "malformed", bad_images[i], none, "", 125, none, bad_notes[i])
+
+    text: str = sj_dumps_pretty(all) + "\n"
+    raw: list[u8] = text.encode_utf8z()
+    data: list[int] = []
+    for k in range(len(raw) - 1):
+        data.append(int(raw[k]))
+    write_all(join(out, "specs.json"), data)
+    print("generated " + str(len(all.items)) + " fixtures in " + out)
+
+
+main()

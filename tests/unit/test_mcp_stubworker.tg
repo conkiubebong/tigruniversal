@@ -1,0 +1,298 @@
+"""Stand-in runtime for the MCP isolation tests. Behaviour follows the fixture file name.
+
+The sandbox behaviours really attempt the forbidden action and print "allowed"
+or "blocked" (details on stderr); arguments after the image name are targets.
+"""
+
+import mem
+import sys
+from proc_windows import CreateFileW, CreateProcessW, CloseHandle, GetLastError, proc_getenv
+from win32.console import write_stdout, write_stderr
+from test_mcp_net import net_start, net_connect, net_send, net_resolve
+
+@extern("C", dll="kernel32.dll")
+def Sleep(milliseconds: u32) -> None:
+    pass
+
+@extern("C", dll="kernel32.dll")
+def VirtualAlloc(address: int, size: int, kind: u32, protect: u32) -> int:
+    pass
+
+@extern("C", dll="kernel32.dll")
+def GetEnvironmentVariableW(name: int, buf: int, size: u32) -> u32:
+    pass
+
+@extern("C", dll="kernel32.dll")
+def OpenProcess(access: u32, inherit: i32, id: u32) -> int:
+    pass
+
+@extern("C", dll="kernel32.dll")
+def GlobalFindAtomW(name: list[u16]) -> u16:
+    pass
+
+@extern("C", dll="kernel32.dll")
+def GetCurrentProcess() -> int:
+    pass
+
+@extern("C", dll="kernel32.dll")
+def QueryInformationJobObject(job: int, info_class: u32, info: int, length: u32, returned: int) -> i32:
+    pass
+
+@extern("C", dll="advapi32.dll")
+def OpenProcessToken(process: int, access: u32, token: list[int]) -> i32:
+    pass
+
+@extern("C", dll="advapi32.dll")
+def GetTokenInformation(token: int, info_class: u32, info: int, length: u32, needed: list[u32]) -> i32:
+    pass
+
+@extern("C", dll="advapi32.dll")
+def ConvertSidToStringSidW(sid: int, text: list[int]) -> i32:
+    pass
+
+@extern("C", dll="advapi32.dll")
+def RegCreateKeyExW(key: int, name: list[u16], reserved: u32, class_name: int, options: u32, access: u32, security: int, result: list[int], disposition: int) -> i32:
+    pass
+
+@extern("C", dll="advapi32.dll")
+def RegDeleteKeyW(key: int, name: list[u16]) -> i32:
+    pass
+
+@extern("C", dll="userenv.dll")
+def GetAppContainerFolderPath(sid: list[u16], path: list[int]) -> i32:
+    pass
+
+@extern("C", dll="userenv.dll")
+def GetAppContainerRegistryLocation(access: u32, key: list[int]) -> i32:
+    pass
+
+
+@extern("C", dll="user32.dll")
+def GetDesktopWindow() -> int:
+    pass
+
+
+def report(allowed: bool, code: int) -> int:
+    write_stderr("code " + str(code) + "\n")
+    if allowed:
+        write_stdout("allowed\n")
+    else:
+        write_stdout("blocked\n")
+    return 0
+
+
+def try_write(path: str) -> int:
+    """0 when a file could be created or overwritten."""
+    wide: list[u16] = path.encode_utf16z()
+    h: int = CreateFileW(wide, u32(1073741824), u32(7), 0, u32(2), u32(128), 0)
+    if h == -1:
+        return int(GetLastError())
+    CloseHandle(h)
+    return 0
+
+
+def try_read(path: str) -> int:
+    wide: list[u16] = path.encode_utf16z()
+    h: int = CreateFileW(wide, u32(2147483648), u32(7), 0, u32(3), u32(128), 0)
+    if h == -1:
+        return int(GetLastError())
+    CloseHandle(h)
+    return 0
+
+
+def try_child() -> int:
+    system: str = proc_getenv("SystemRoot") + "\\System32\\cmd.exe"
+    application: list[u16] = system.encode_utf16z()
+    line: list[u16] = "cmd.exe /c exit 0".encode_utf16z()
+    startup: list[int] = [104, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]
+    info: list[int] = [0, 0, 0]
+    if CreateProcessW(application, line, 0, 0, i32(0), u32(8), 0, 0, startup, info) == i32(0):
+        return int(GetLastError())
+    CloseHandle(info[0])
+    CloseHandle(info[1])
+    return 0
+
+
+def try_key(root: int, name: str) -> int:
+    """0 when a volatile key could be created (it is removed again)."""
+    wide: list[u16] = name.encode_utf16z()
+    key: list[int] = [0]
+    code: int = int(RegCreateKeyExW(root, wide, u32(0), 0, u32(1), u32(131097 | 6), 0, key, 0))
+    if code == 0:
+        RegDeleteKeyW(root, wide)
+    return code
+
+
+def token_value(info_class: int) -> int:
+    """The first 8 bytes of one token information class, 0 when unavailable."""
+    token: list[int] = [0]
+    if OpenProcessToken(GetCurrentProcess(), u32(8), token) == i32(0):
+        return 0
+    info: int = mem.alloc(256)
+    mem.fill(info, 0, 256)
+    needed: list[u32] = [u32(0)]
+    value: int = 0
+    if GetTokenInformation(token[0], u32(info_class), info, u32(256), needed) != i32(0):
+        value = mem.read_i64(info)
+        if info_class == 31:
+            # TokenAppContainerSid: the SID lives inside this buffer, so convert it here.
+            text: list[int] = [0]
+            value = 0
+            if mem.read_u64(info) != 0 and ConvertSidToStringSidW(mem.read_u64(info), text) != i32(0):
+                value = text[0]
+    mem.free(info)
+    CloseHandle(token[0])
+    return value
+
+
+def package_folder() -> str:
+    sid_text: int = token_value(31)
+    if sid_text == 0:
+        return ""
+    units: list[u16] = []
+    n: int = 0
+    while mem.read_u16(sid_text + n * 2) != 0:
+        units.append(u16(mem.read_u16(sid_text + n * 2)))
+        n += 1
+    sid: str = units.decode_utf16(n)
+    path: list[int] = [0]
+    wide: list[u16] = sid.encode_utf16z()
+    if GetAppContainerFolderPath(wide, path) != i32(0):
+        return ""
+    out: list[u16] = []
+    m: int = 0
+    while mem.read_u16(path[0] + m * 2) != 0:
+        out.append(u16(mem.read_u16(path[0] + m * 2)))
+        m += 1
+    return out.decode_utf16(m)
+
+
+def limits() -> int:
+    """Read the job and token from inside, before doing anything else."""
+    info: int = mem.alloc(144)
+    mem.fill(info, 0, 144)
+    flags: int = 0
+    active: int = 0
+    memory: int = 0
+    ui: int = 0
+    if QueryInformationJobObject(0, u32(9), info, u32(144), 0) != i32(0):
+        flags = mem.read_u32(info + 16)
+        active = mem.read_u32(info + 40)
+        memory = mem.read_i64(info + 112)
+    mem.fill(info, 0, 144)
+    if QueryInformationJobObject(0, u32(4), info, u32(4), 0) != i32(0):
+        ui = mem.read_u32(info)
+    mem.free(info)
+    container: bool = (token_value(29) & 4294967295) != 0
+    write_stderr("flags " + str(flags) + " active " + str(active) + " memory " + str(memory) + " ui " + str(ui) + "\n")
+    if flags == 9480 and active == 1 and memory == 134217728 and ui == 255 and container:
+        write_stdout("limited\n")
+    else:
+        write_stdout("unlimited\n")
+    return 0
+
+
+def main() -> int:
+    name: str = ""
+    targets: list[str] = []
+    for a in sys.argv:
+        if name != "":
+            targets.append(a)
+        elif a.endswith(".elf"):
+            name = a
+    kind: str = name[name.rfind("\\") + 1:]
+    if kind == "limits.elf":
+        return limits()
+    if kind == "sleep.elf":
+        Sleep(u32(60000))
+        return 0
+    if kind == "flood.elf":
+        block: str = "A" * 4096
+        while write_stdout(block):
+            pass
+        return 1
+    if kind == "chatter.elf":
+        # endless slow output that stays under any output limit for a long time
+        while write_stdout("."):
+            Sleep(u32(1))
+        return 1
+    if kind == "hog.elf":
+        # commit 1 GiB: must fail under a smaller job memory limit
+        if VirtualAlloc(0, 1073741824, u32(12288), u32(4)) == 0:
+            return 77
+        return 0
+    if kind == "env.elf":
+        key: list[u16] = "PATH".encode_utf16z()
+        size: int = mem.alloc(len(key) * 2)
+        for i in range(len(key)):
+            mem.write_u16(size + i * 2, int(key[i]))
+        if int(GetEnvironmentVariableW(size, 0, u32(0))) == 0:
+            write_stdout("clean\n")
+        else:
+            write_stdout("inherited\n")
+        return 0
+    if kind == "write.elf":
+        code: int = try_write(targets[0])
+        return report(code == 0, code)
+    if kind == "read.elf":
+        got: int = try_read(targets[0])
+        return report(got == 0, got)
+    if kind == "child.elf":
+        spawned: int = try_child()
+        return report(spawned == 0, spawned)
+    if kind == "process.elf":
+        # PROCESS_TERMINATE | PROCESS_VM_OPERATION | PROCESS_VM_READ | PROCESS_VM_WRITE
+        h: int = OpenProcess(u32(57), i32(0), u32(int(targets[0])))
+        return report(h != 0, int(GetLastError()))
+    if kind == "registry.elf":
+        status: int = try_key(2147483649, targets[0])
+        return report(status == 0, status)
+    if kind == "atom.elf":
+        # global atoms need a window station connection, which loading and calling user32 makes
+        GetDesktopWindow()
+        atom: list[u16] = targets[0].encode_utf16z()
+        found: int = int(GlobalFindAtomW(atom))
+        return report(found != 0, int(GetLastError()))
+    if kind == "tcp.elf":
+        net_start()
+        tcp: int = net_connect(targets[0], int(targets[1]))
+        return report(tcp == 0, tcp)
+    if kind == "remote.elf":
+        # only WSAEACCES counts: a timeout would also happen without a sandbox
+        net_start()
+        far: int = net_connect(targets[0], int(targets[1]))
+        return report(far != 10013, far)
+    if kind == "udp.elf":
+        # the receiver in the test decides; this only reports what the stack said
+        net_start()
+        udp: int = net_send(targets[0], int(targets[1]))
+        write_stderr("code " + str(udp) + "\n")
+        write_stdout("sent\n")
+        return 0
+    if kind == "dns.elf":
+        net_start()
+        looked: int = net_resolve(targets[0])
+        return report(looked == 0, looked)
+    if kind == "profile.elf":
+        folder: str = package_folder()
+        if folder == "":
+            write_stdout("no package\n")
+            return 0
+        in_folder: int = try_write(folder + "\\probe.txt")
+        in_temp: int = try_write(folder + "\\Temp\\probe.txt")
+        hive: list[int] = [0]
+        in_key: int = int(GetAppContainerRegistryLocation(u32(131097 | 6), hive))
+        if in_key == 0:
+            in_key = try_key(hive[0], "probe")
+        write_stderr(folder + " " + str(in_folder) + " " + str(in_temp) + " ")
+        return report(in_folder == 0 or in_temp == 0 or in_key == 0, in_key)
+    if kind == "mark.elf":
+        try_write("ran.txt")
+    if kind == "inside.elf":
+        inside: int = try_write("inside.txt")
+        return report(inside == 0, inside)
+    write_stdout("ok\n")
+    return 0
+
+
+sys.exit(main())

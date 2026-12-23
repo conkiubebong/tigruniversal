@@ -1,0 +1,25 @@
+import mem
+
+p: int = mem.alloc(64)
+mem.write_u64(p, 0x1122334455667788)
+print("u8", mem.read_u8(p), "u16", mem.read_u16(p), "u32", mem.read_u32(p))
+mem.write_u32(p + 3, 0xAABBCCDD)
+print("unaligned", mem.read_u32(p + 3), "i8", mem.read_i8(p + 3))
+mem.copy(p + 1, p, 16)
+print("memmove", mem.read_u64(p + 1) == mem.read_u64(p + 1), mem.read_u8(p + 1))
+mem.fill(p, 0x41, 8)
+print("fill", mem.read_u64(p))
+mem.free(p)
+
+buf: bytearray = bytearray(16)
+buf.write_u32_le(0, 0xDEADBEEF)
+buf.write_u64_le(8, -1)
+print("bytes", int(buf[0]), buf.read_u32_le(0), buf.read_u64_le(8), buf.read_i32_le(0))
+words: list[u64] = [u64(0), u64(0)]
+addr: int = mem.address_of(words)
+mem.write_u64(addr + 8, 77)
+print("alias list[u64]", int(words[1]))
+try:
+    print(int(buf[100]))
+except IndexError as e:
+    print("caught IndexError", e)

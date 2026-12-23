@@ -1,0 +1,46 @@
+"""Test driver until cli/main.tg has --ffi-manifest: ffi_harness [--dbt] <manifest> <elf> [guest args...]."""
+import mem
+import sys
+
+from tigruniversal.tu_types import TU_ENGINE_INTERP, TU_ENGINE_DBT
+from tigruniversal.tu_linux import TuProc, tu_load, tu_diag
+from tigruniversal.tu_host import host_read_file
+from tigruniversal.tu_host_api import TuHostFile
+from tigruniversal.tu_ffi import TuFfi, tu_ffi_load, tu_ffi_run_guest
+
+def main(args: list[str]) -> int:
+    engine: int = TU_ENGINE_INTERP
+    if len(args) > 1 and args[1] == "--dbt":
+        engine = TU_ENGINE_DBT
+        args.pop(1)
+    if len(args) < 3:
+        tu_diag("usage: ffi_harness <manifest> <elf> [guest args...]")
+        return 2
+    ffi: TuFfi = tu_ffi_load(args[1])
+    if ffi.error != "":
+        tu_diag(ffi.error)
+        return 125
+    f: TuHostFile = host_read_file(args[2], 268435456)
+    if f.status != 0:
+        tu_diag("cannot read " + args[2])
+        return 125
+    guest_args: list[str] = []
+    env: list[str] = []
+    i: int = 2
+    while i < len(args):
+        guest_args.append(args[i])
+        i += 1
+    p: TuProc = tu_load(f.data, f.size, guest_args, env)
+    mem.free(f.data)
+    if p.error != "":
+        tu_diag(p.error)
+        return 125
+    p.cpu.engine = engine
+    code: int = tu_ffi_run_guest(p, ffi, 2000000000)
+    p.fs.release()
+    p.m.release()
+    return code
+
+sys.exit(main(sys.argv))
+
+

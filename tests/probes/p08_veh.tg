@@ -1,0 +1,77 @@
+import mem
+
+@extern("C", dll="kernel32.dll")
+def AddVectoredExceptionHandler(first: u32, handler: int) -> int:
+    pass
+
+@extern("C", dll="kernel32.dll")
+def RemoveVectoredExceptionHandler(handle: int) -> u32:
+    pass
+
+@extern("C", indirect=True)
+def call1(code: int, a: int) -> int:
+    pass
+
+# state: 0 recovery rip, 8 exception code, 16 fault address, 24 access kind, 32 fault rip, 40 count
+state: int = 0
+
+@callback("C")
+def on_fault(pointers: int) -> i32:
+    record: int = mem.read_u64(pointers)
+    context: int = mem.read_u64(pointers + 8)
+    code: int = mem.read_u32(record)
+    if code != 0xC0000005 and code != 0xC0000094 and code != 0xC000001D:
+        return i32(0)
+    mem.write_u64(state + 8, code)
+    if code == 0xC0000005:
+        mem.write_u64(state + 24, mem.read_u64(record + 32))
+        mem.write_u64(state + 16, mem.read_u64(record + 40))
+    mem.write_u64(state + 32, mem.read_u64(context + 248))
+    mem.write_u64(state + 40, mem.read_u64(state + 40) + 1)
+    mem.write_u64(context + 248, mem.read_u64(state))
+    return i32(-1)
+
+def emit(at: int, code: list[u8]) -> None:
+    i: int = 0
+    while i < len(code):
+        mem.write_u8(at + i, int(code[i]))
+        i += 1
+
+state = mem.alloc(64)
+page: int = mem.map(4096, 3)
+# 0: load: mov rax,[rcx]; ret
+load: list[u8] = [0x48, 0x8B, 0x01, 0xC3]
+emit(page, load)
+# 16: recovery: mov rax,-2; ret
+recover: list[u8] = [0x48, 0xC7, 0xC0, 0xFE, 0xFF, 0xFF, 0xFF, 0xC3]
+emit(page + 16, recover)
+# 32: store: mov [rcx],rcx; ret
+store: list[u8] = [0x48, 0x89, 0x09, 0xC3]
+emit(page + 32, store)
+# 48: div by zero: xor edx,edx; xor r8d,r8d; mov rax,rcx; div r8; ret
+div0: list[u8] = [0x31, 0xD2, 0x45, 0x31, 0xC0, 0x48, 0x89, 0xC8, 0x49, 0xF7, 0xF0, 0xC3]
+emit(page + 48, div0)
+# 64: ud2
+ud2: list[u8] = [0x0F, 0x0B, 0xC3]
+emit(page + 64, ud2)
+mem.protect(page, 4096, 5)
+mem.write_u64(state, page + 16)
+handle: int = AddVectoredExceptionHandler(u32(1), callback_address(on_fault))
+
+guard: int = mem.map(4096, 0)
+r: int = call1(page, guard + 8)
+print("load fault: ret", r, "code", mem.read_u64(state + 8), "kind", mem.read_u64(state + 24), "addr_ok", mem.read_u64(state + 16) == guard + 8, "rip_ok", mem.read_u64(state + 32) == page)
+r = call1(page + 32, page)
+print("write to RX: ret", r, "kind", mem.read_u64(state + 24), "addr_ok", mem.read_u64(state + 16) == page)
+r = call1(page + 48, 5)
+print("div0: ret", r, "code", mem.read_u64(state + 8))
+r = call1(page + 64, 0)
+print("ud2: ret", r, "code", mem.read_u64(state + 8))
+i: int = 0
+while i < 10000:
+    call1(page, guard)
+    i += 1
+print("faults handled", mem.read_u64(state + 40))
+RemoveVectoredExceptionHandler(handle)
+mem.unmap(guard, 4096)
+mem.unmap(page, 4096)

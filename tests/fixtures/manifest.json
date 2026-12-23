@@ -1,0 +1,565 @@
+{
+    "schema":  1,
+    "oracle":  {
+                   "host":  "WSL2 Debian",
+                   "kernel":  "Linux 6.18.58.1-microsoft-standard-WSL2 x86_64",
+                   "recorded":  "2026-12-23"
+               },
+    "fixtures":  [
+                     {
+                         "id":  "hello",
+                         "file":  "hello.elf",
+                         "category":  "valid",
+                         "sha256":  "e51486912f8825e98f39a7c0b9c2fc24704a3a6ea6cd96c5b30054f021337814",
+                         "args":  [
+
+                                  ],
+                         "runtime_args":  [
+
+                                          ],
+                         "expected_exit":  0,
+                         "expected_stdout":  "hello\n",
+                         "expected_stdout_len":  6,
+                         "expected_stdout_sha256":  "5891b5b522d5df086d0ff0b110fbd9d21bb4fc7163af34d08286a2e846f6be03",
+                         "expectation_source":  "native-linux",
+                         "native":  {
+                                        "exit":  0,
+                                        "stdout_len":  6,
+                                        "stdout_sha256":  "5891b5b522d5df086d0ff0b110fbd9d21bb4fc7163af34d08286a2e846f6be03"
+                                    },
+                         "note":  "write + exit"
+                     },
+                     {
+                         "id":  "argv",
+                         "file":  "argv.elf",
+                         "category":  "valid",
+                         "sha256":  "2d8ce123612ccec047068f54bc5cd79748079f2fd613bb863b77e20d3c0efae1",
+                         "args":  [
+                                      "one",
+                                      "two words",
+                                      "three"
+                                  ],
+                         "runtime_args":  [
+
+                                          ],
+                         "expected_exit":  0,
+                         "expected_stdout":  "one\ntwo words\nthree\n",
+                         "expected_stdout_len":  20,
+                         "expected_stdout_sha256":  "0060c4c95f0fd56598516b5361cdad00bf421ea08acc577682cb85b1eb831af7",
+                         "expectation_source":  "native-linux",
+                         "native":  {
+                                        "exit":  0,
+                                        "stdout_len":  20,
+                                        "stdout_sha256":  "0060c4c95f0fd56598516b5361cdad00bf421ea08acc577682cb85b1eb831af7"
+                                    },
+                         "note":  "echo argv[1..]"
+                     },
+                     {
+                         "id":  "exit42",
+                         "file":  "exit42.elf",
+                         "category":  "valid",
+                         "sha256":  "0c0f366a585affd3768781740144380946e0d946433c48e9fe3b41dfef17117e",
+                         "args":  [
+
+                                  ],
+                         "runtime_args":  [
+
+                                          ],
+                         "expected_exit":  42,
+                         "expected_stdout":  "",
+                         "expected_stdout_len":  0,
+                         "expected_stdout_sha256":  "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+                         "expectation_source":  "native-linux",
+                         "native":  {
+                                        "exit":  42,
+                                        "stdout_len":  0,
+                                        "stdout_sha256":  "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+                                    },
+                         "note":  "exit status"
+                     },
+                     {
+                         "id":  "loop",
+                         "file":  "loop.elf",
+                         "category":  "valid",
+                         "sha256":  "7f7bc6df35c0ccfd9576585c801a01b5f9eba58011a2e14599708e67f4c9a20d",
+                         "args":  [
+
+                                  ],
+                         "runtime_args":  [
+
+                                          ],
+                         "expected_exit":  0,
+                         "expected_stdout":  "5050\n3628800\n11\n110\n64\n6050\n7\n",
+                         "expected_stdout_len":  30,
+                         "expected_stdout_sha256":  "c7a7b80f0f8e0a57ed551e64d54d329a902d1fdcf7c3591f7a8b7c59e285ee26",
+                         "expectation_source":  "native-linux",
+                         "native":  {
+                                        "exit":  0,
+                                        "stdout_len":  30,
+                                        "stdout_sha256":  "c7a7b80f0f8e0a57ed551e64d54d329a902d1fdcf7c3591f7a8b7c59e285ee26"
+                                    },
+                         "note":  "loops, flags, branches, div, call/ret, data+bss"
+                     },
+                     {
+                         "id":  "fault_read",
+                         "file":  "fault_read.elf",
+                         "category":  "fault",
+                         "sha256":  "2b54262866227c19b7dc6bbd89bf9c090877ad4c49cd4fc02be3151fdd3ca36a",
+                         "args":  [
+
+                                  ],
+                         "runtime_args":  [
+
+                                          ],
+                         "expected_exit":  139,
+                         "expected_stdout":  "before\n",
+                         "expected_stdout_len":  7,
+                         "expected_stdout_sha256":  "9160d4be34c8695bd172a76c7c7966587ea5a4d991ad22c87b2b91af54aa9ebb",
+                         "expectation_source":  "native-linux",
+                         "native":  {
+                                        "exit":  139,
+                                        "stdout_len":  7,
+                                        "stdout_sha256":  "9160d4be34c8695bd172a76c7c7966587ea5a4d991ad22c87b2b91af54aa9ebb"
+                                    },
+                         "note":  "load from address 0"
+                     },
+                     {
+                         "id":  "fault_write_text",
+                         "file":  "fault_write_text.elf",
+                         "category":  "fault",
+                         "sha256":  "79342d8f5d7bf2fcbb3ba3bc036da1229f04dde9d51a859618194bedf391e93f",
+                         "args":  [
+
+                                  ],
+                         "runtime_args":  [
+
+                                          ],
+                         "expected_exit":  139,
+                         "expected_stdout":  "before\n",
+                         "expected_stdout_len":  7,
+                         "expected_stdout_sha256":  "9160d4be34c8695bd172a76c7c7966587ea5a4d991ad22c87b2b91af54aa9ebb",
+                         "expectation_source":  "native-linux",
+                         "native":  {
+                                        "exit":  139,
+                                        "stdout_len":  7,
+                                        "stdout_sha256":  "9160d4be34c8695bd172a76c7c7966587ea5a4d991ad22c87b2b91af54aa9ebb"
+                                    },
+                         "note":  "store into R-X segment"
+                     },
+                     {
+                         "id":  "fault_div0",
+                         "file":  "fault_div0.elf",
+                         "category":  "fault",
+                         "sha256":  "48cdffb059c0280ed3d4a862c46e04dc52ed6d98400a6bfb0302a551e65152d7",
+                         "args":  [
+
+                                  ],
+                         "runtime_args":  [
+
+                                          ],
+                         "expected_exit":  136,
+                         "expected_stdout":  "before\n",
+                         "expected_stdout_len":  7,
+                         "expected_stdout_sha256":  "9160d4be34c8695bd172a76c7c7966587ea5a4d991ad22c87b2b91af54aa9ebb",
+                         "expectation_source":  "native-linux",
+                         "native":  {
+                                        "exit":  136,
+                                        "stdout_len":  7,
+                                        "stdout_sha256":  "9160d4be34c8695bd172a76c7c7966587ea5a4d991ad22c87b2b91af54aa9ebb"
+                                    },
+                         "note":  "div by zero"
+                     },
+                     {
+                         "id":  "fault_ud2",
+                         "file":  "fault_ud2.elf",
+                         "category":  "fault",
+                         "sha256":  "ab6e24d149462f0438621d5efd0d48f135614414eae8c6fd78f6571421ef9185",
+                         "args":  [
+
+                                  ],
+                         "runtime_args":  [
+
+                                          ],
+                         "expected_exit":  132,
+                         "expected_stdout":  "before\n",
+                         "expected_stdout_len":  7,
+                         "expected_stdout_sha256":  "9160d4be34c8695bd172a76c7c7966587ea5a4d991ad22c87b2b91af54aa9ebb",
+                         "expectation_source":  "native-linux",
+                         "native":  {
+                                        "exit":  132,
+                                        "stdout_len":  7,
+                                        "stdout_sha256":  "9160d4be34c8695bd172a76c7c7966587ea5a4d991ad22c87b2b91af54aa9ebb"
+                                    },
+                         "note":  "ud2"
+                     },
+                     {
+                         "id":  "spin",
+                         "file":  "spin.elf",
+                         "category":  "limit",
+                         "sha256":  "6579fdb214c5d4772c2df156fa37791fee6728e3b06f6a98af6a3982fa24293c",
+                         "args":  [
+
+                                  ],
+                         "runtime_args":  [
+                                              "--max-insns",
+                                              "1000000"
+                                          ],
+                         "expected_exit":  124,
+                         "expected_stdout":  "",
+                         "expected_stdout_len":  0,
+                         "expected_stdout_sha256":  "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+                         "expectation_source":  "native-linux",
+                         "native":  {
+                                        "exit":  124,
+                                        "stdout_len":  0,
+                                        "stdout_sha256":  "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+                                    },
+                         "note":  "infinite loop: instruction budget / wall timeout"
+                     },
+                     {
+                         "id":  "spam",
+                         "file":  "spam.elf",
+                         "category":  "limit",
+                         "sha256":  "0a5faf3a5e12f6b2fa6cbc6fc6ca9c6ace70aaf508f747ae32d95372eb41fb41",
+                         "args":  [
+
+                                  ],
+                         "runtime_args":  [
+
+                                          ],
+                         "expected_exit":  0,
+                         "expected_stdout":  null,
+                         "expected_stdout_len":  2097152,
+                         "expected_stdout_sha256":  "5b766f6d76a999636fd93b4e039d5a32187f84a19c0950449f0c721da0223914",
+                         "expectation_source":  "native-linux",
+                         "native":  {
+                                        "exit":  0,
+                                        "stdout_len":  2097152,
+                                        "stdout_sha256":  "5b766f6d76a999636fd93b4e039d5a32187f84a19c0950449f0c721da0223914"
+                                    },
+                         "note":  "2 MiB of output"
+                     },
+                     {
+                         "id":  "net_socket",
+                         "file":  "net_socket.elf",
+                         "category":  "policy",
+                         "sha256":  "c03bf650ea9f0e42e377afa7c240e4a36a00139ff278a86e24ea93817e7e30f5",
+                         "args":  [
+
+                                  ],
+                         "runtime_args":  [
+
+                                          ],
+                         "expected_exit":  0,
+                         "expected_stdout":  "net denied\n",
+                         "expected_stdout_len":  11,
+                         "expected_stdout_sha256":  "b8562ce6221b09197b2d5a37d62a4bb59b1f3aab28aa139cfc05b879f65d0c85",
+                         "expectation_source":  "policy:mcp/SPEC.md",
+                         "native":  {
+                                        "exit":  1,
+                                        "stdout_len":  9,
+                                        "stdout_sha256":  "3fae3fc914a392afdc8b7dcd713f0f5e6c9f1b9fe7aaa6dcdca2b7a418428d13"
+                                    },
+                         "note":  "socket() must fail in the runtime; Linux itself allows it"
+                     },
+                     {
+                         "id":  "bad_empty",
+                         "file":  "bad_empty.elf",
+                         "category":  "malformed",
+                         "sha256":  "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+                         "args":  [
+
+                                  ],
+                         "runtime_args":  [
+
+                                          ],
+                         "expected_exit":  125,
+                         "expected_stdout":  "",
+                         "expected_stdout_len":  0,
+                         "expected_stdout_sha256":  "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+                         "expectation_source":  "contract:tigruniversal/docs/INTERFACES.md",
+                         "native":  {
+                                        "exit":  0,
+                                        "stdout_len":  0,
+                                        "stdout_sha256":  "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+                                    },
+                         "note":  "empty file"
+                     },
+                     {
+                         "id":  "bad_magic",
+                         "file":  "bad_magic.elf",
+                         "category":  "malformed",
+                         "sha256":  "afa5b69b99b39ba70636e457f0adab15161cc15c5190d2cc66ad66ad2b45f5ce",
+                         "args":  [
+
+                                  ],
+                         "runtime_args":  [
+
+                                          ],
+                         "expected_exit":  125,
+                         "expected_stdout":  "",
+                         "expected_stdout_len":  0,
+                         "expected_stdout_sha256":  "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+                         "expectation_source":  "contract:tigruniversal/docs/INTERFACES.md",
+                         "native":  {
+                                        "exit":  2,
+                                        "stdout_len":  0,
+                                        "stdout_sha256":  "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+                                    },
+                         "note":  "wrong magic"
+                     },
+                     {
+                         "id":  "bad_truncated_header",
+                         "file":  "bad_truncated_header.elf",
+                         "category":  "malformed",
+                         "sha256":  "be545f141006f3df3092d8edd3f569aae2c5cdd5a9989fcbbd534e0dda061830",
+                         "args":  [
+
+                                  ],
+                         "runtime_args":  [
+
+                                          ],
+                         "expected_exit":  125,
+                         "expected_stdout":  "",
+                         "expected_stdout_len":  0,
+                         "expected_stdout_sha256":  "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+                         "expectation_source":  "contract:tigruniversal/docs/INTERFACES.md",
+                         "native":  {
+                                        "exit":  2,
+                                        "stdout_len":  0,
+                                        "stdout_sha256":  "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+                                    },
+                         "note":  "20 byte file"
+                     },
+                     {
+                         "id":  "bad_class32",
+                         "file":  "bad_class32.elf",
+                         "category":  "malformed",
+                         "sha256":  "73bc162662d223eb028fd06ced25183e0d14ea0cd35c731e8e569076b4177236",
+                         "args":  [
+
+                                  ],
+                         "runtime_args":  [
+
+                                          ],
+                         "expected_exit":  125,
+                         "expected_stdout":  "",
+                         "expected_stdout_len":  0,
+                         "expected_stdout_sha256":  "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+                         "expectation_source":  "contract:tigruniversal/docs/INTERFACES.md",
+                         "native":  {
+                                        "exit":  0,
+                                        "stdout_len":  6,
+                                        "stdout_sha256":  "5891b5b522d5df086d0ff0b110fbd9d21bb4fc7163af34d08286a2e846f6be03"
+                                    },
+                         "note":  "ELFCLASS32"
+                     },
+                     {
+                         "id":  "bad_machine",
+                         "file":  "bad_machine.elf",
+                         "category":  "malformed",
+                         "sha256":  "5e787a5798c9983fcaf79f23fa67084a7d908c51af52801bfc44a8bfab22d1b4",
+                         "args":  [
+
+                                  ],
+                         "runtime_args":  [
+
+                                          ],
+                         "expected_exit":  125,
+                         "expected_stdout":  "",
+                         "expected_stdout_len":  0,
+                         "expected_stdout_sha256":  "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+                         "expectation_source":  "contract:tigruniversal/docs/INTERFACES.md",
+                         "native":  {
+                                        "exit":  2,
+                                        "stdout_len":  0,
+                                        "stdout_sha256":  "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+                                    },
+                         "note":  "EM_AARCH64"
+                     },
+                     {
+                         "id":  "bad_phoff_range",
+                         "file":  "bad_phoff_range.elf",
+                         "category":  "malformed",
+                         "sha256":  "1f15d0bccd40d2104ba67602918415ee8310ba0ba93d0248519fc207b738605a",
+                         "args":  [
+
+                                  ],
+                         "runtime_args":  [
+
+                                          ],
+                         "expected_exit":  125,
+                         "expected_stdout":  "",
+                         "expected_stdout_len":  0,
+                         "expected_stdout_sha256":  "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+                         "expectation_source":  "contract:tigruniversal/docs/INTERFACES.md",
+                         "native":  {
+                                        "exit":  2,
+                                        "stdout_len":  0,
+                                        "stdout_sha256":  "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+                                    },
+                         "note":  "e_phoff past end of file"
+                     },
+                     {
+                         "id":  "bad_phoff_overflow",
+                         "file":  "bad_phoff_overflow.elf",
+                         "category":  "malformed",
+                         "sha256":  "da29c70f5a2132edf90b734498e495ec403abdf9f5b4baeb992c320842390b92",
+                         "args":  [
+
+                                  ],
+                         "runtime_args":  [
+
+                                          ],
+                         "expected_exit":  125,
+                         "expected_stdout":  "",
+                         "expected_stdout_len":  0,
+                         "expected_stdout_sha256":  "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+                         "expectation_source":  "contract:tigruniversal/docs/INTERFACES.md",
+                         "native":  {
+                                        "exit":  2,
+                                        "stdout_len":  0,
+                                        "stdout_sha256":  "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+                                    },
+                         "note":  "e_phoff + table wraps u64"
+                     },
+                     {
+                         "id":  "bad_phnum",
+                         "file":  "bad_phnum.elf",
+                         "category":  "malformed",
+                         "sha256":  "b175b7c1bb07076e6e5a3b7936c16fc00160665cb0f29d960f0960e9851c4ad2",
+                         "args":  [
+
+                                  ],
+                         "runtime_args":  [
+
+                                          ],
+                         "expected_exit":  125,
+                         "expected_stdout":  "",
+                         "expected_stdout_len":  0,
+                         "expected_stdout_sha256":  "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+                         "expectation_source":  "contract:tigruniversal/docs/INTERFACES.md",
+                         "native":  {
+                                        "exit":  2,
+                                        "stdout_len":  0,
+                                        "stdout_sha256":  "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+                                    },
+                         "note":  "e_phnum 0xffff"
+                     },
+                     {
+                         "id":  "bad_offset_overflow",
+                         "file":  "bad_offset_overflow.elf",
+                         "category":  "malformed",
+                         "sha256":  "5b1d873b5835ef29018259e028f5dfd22d7de1d2a22b3c98771bc30faa17d4e5",
+                         "args":  [
+
+                                  ],
+                         "runtime_args":  [
+
+                                          ],
+                         "expected_exit":  125,
+                         "expected_stdout":  "",
+                         "expected_stdout_len":  0,
+                         "expected_stdout_sha256":  "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+                         "expectation_source":  "contract:tigruniversal/docs/INTERFACES.md",
+                         "native":  {
+                                        "exit":  139,
+                                        "stdout_len":  0,
+                                        "stdout_sha256":  "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+                                    },
+                         "note":  "p_offset + p_filesz wraps u64"
+                     },
+                     {
+                         "id":  "bad_vaddr_overflow",
+                         "file":  "bad_vaddr_overflow.elf",
+                         "category":  "malformed",
+                         "sha256":  "fe48d264d6f76edf501b59999a9c12eda43a92d342eb3d7632b632cd7063761e",
+                         "args":  [
+
+                                  ],
+                         "runtime_args":  [
+
+                                          ],
+                         "expected_exit":  125,
+                         "expected_stdout":  "",
+                         "expected_stdout_len":  0,
+                         "expected_stdout_sha256":  "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+                         "expectation_source":  "contract:tigruniversal/docs/INTERFACES.md",
+                         "native":  {
+                                        "exit":  139,
+                                        "stdout_len":  0,
+                                        "stdout_sha256":  "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+                                    },
+                         "note":  "p_vaddr + p_memsz wraps u64"
+                     },
+                     {
+                         "id":  "bad_filesz_gt_memsz",
+                         "file":  "bad_filesz_gt_memsz.elf",
+                         "category":  "malformed",
+                         "sha256":  "3c09a49ff045929d4c7d6d857e15fa9227934f36790ac7e33a9a7f8c5fab49c1",
+                         "args":  [
+
+                                  ],
+                         "runtime_args":  [
+
+                                          ],
+                         "expected_exit":  125,
+                         "expected_stdout":  "",
+                         "expected_stdout_len":  0,
+                         "expected_stdout_sha256":  "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+                         "expectation_source":  "contract:tigruniversal/docs/INTERFACES.md",
+                         "native":  {
+                                        "exit":  139,
+                                        "stdout_len":  0,
+                                        "stdout_sha256":  "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+                                    },
+                         "note":  "p_filesz \u003e p_memsz"
+                     },
+                     {
+                         "id":  "bad_filesz_past_eof",
+                         "file":  "bad_filesz_past_eof.elf",
+                         "category":  "malformed",
+                         "sha256":  "1ebc041d5745f8c82a6589d864ed136d67b6640390519d19a91de3ea89d62be1",
+                         "args":  [
+
+                                  ],
+                         "runtime_args":  [
+
+                                          ],
+                         "expected_exit":  125,
+                         "expected_stdout":  "",
+                         "expected_stdout_len":  0,
+                         "expected_stdout_sha256":  "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+                         "expectation_source":  "contract:tigruniversal/docs/INTERFACES.md",
+                         "native":  {
+                                        "exit":  0,
+                                        "stdout_len":  6,
+                                        "stdout_sha256":  "5891b5b522d5df086d0ff0b110fbd9d21bb4fc7163af34d08286a2e846f6be03"
+                                    },
+                         "note":  "segment data past end of file"
+                     },
+                     {
+                         "id":  "bad_huge_memsz",
+                         "file":  "bad_huge_memsz.elf",
+                         "category":  "malformed",
+                         "sha256":  "56a8343331ef49581c5051ced33af3076218fa27596dad580b29d674576711ce",
+                         "args":  [
+
+                                  ],
+                         "runtime_args":  [
+
+                                          ],
+                         "expected_exit":  125,
+                         "expected_stdout":  "",
+                         "expected_stdout_len":  0,
+                         "expected_stdout_sha256":  "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+                         "expectation_source":  "contract:tigruniversal/docs/INTERFACES.md",
+                         "native":  {
+                                        "exit":  139,
+                                        "stdout_len":  0,
+                                        "stdout_sha256":  "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+                                    },
+                         "note":  "p_memsz 1 TiB exceeds the guest memory quota"
+                     }
+                 ]
+}

@@ -1,0 +1,95 @@
+"""Windows-only checks of the socket backend: handles are not inherited, a port cannot be taken
+over, waiting does not burn processor time."""
+import mem
+import sys
+
+from tigruniversal.tu_host_api import TuSockAddr
+from tigruniversal.tu_host import host_cpu_ns
+from tigruniversal.windows.tu_sock_windows import tu_sw_fd, host_sock_open, host_sock_close, host_sock_bind, host_sock_listen, host_sock_accept, host_sock_connect, host_sock_name, host_sock_shutdown, host_sock_wait
+
+@extern("C", dll="kernel32.dll", name="GetHandleInformation")
+def t_handle_information(handle: int, flags: int) -> i32:
+    pass
+
+@extern("C", dll="ws2_32.dll", name="socket")
+def t_socket(af: i32, kind: i32, proto: i32) -> int:
+    pass
+
+@extern("C", dll="ws2_32.dll", name="setsockopt")
+def t_setsockopt(s: int, level: i32, name: i32, value: int, size: i32) -> i32:
+    pass
+
+@extern("C", dll="ws2_32.dll", name="bind")
+def t_bind(s: int, address: int, size: i32) -> i32:
+    pass
+
+fails: list[int] = [0]
+
+
+def check(what: str, ok: bool) -> None:
+    if not ok:
+        fails[0] += 1
+        print("FAIL", what)
+
+
+def inherited(h: int) -> bool:
+    flags: int = mem.alloc(4)
+    mem.write_u32(flags, 255)
+    ok: bool = int(t_handle_information(tu_sw_fd[h], flags)) != 0
+    value: int = mem.read_u32(flags)
+    mem.free(flags)
+    return not ok or (value & 1) != 0
+
+
+def main() -> None:
+    local: TuSockAddr = TuSockAddr()
+    local.ip = [127, 0, 0, 1]
+    server: int = host_sock_open(4, 1)
+    check("bind", host_sock_bind(server, local) == 0)
+    check("listen", host_sock_listen(server, 4) == 0)
+    host_sock_name(server, False, local)
+    client: int = host_sock_open(4, 1)
+    host_sock_connect(client, local)
+    handles: list[int] = [server]
+    wanted: list[int] = [1]
+    check("connection", host_sock_wait(handles, wanted, 2000) == 1)
+    peer: TuSockAddr = TuSockAddr()
+    conn: int = host_sock_accept(server, peer)
+    check("open not inherited", not inherited(server))
+    check("accept not inherited", not inherited(conn))
+
+    # Another socket of the system, with the Windows SO_REUSEADDR, must not get the port.
+    raw: int = t_socket(i32(2), i32(1), i32(6))
+    block: int = mem.alloc(32)
+    mem.fill(block, 0, 32)
+    mem.write_i32(block + 16, 1)
+    t_setsockopt(raw, i32(65535), i32(4), block + 16, i32(4))
+    mem.write_u16(block, 2)
+    mem.write_u8(block + 2, local.port >> 8)
+    mem.write_u8(block + 3, local.port & 255)
+    mem.write_u8(block + 4, 127)
+    mem.write_u8(block + 7, 1)
+    check("port not stolen", int(t_bind(raw, block, i32(16))) != 0)
+
+    # One second of waiting on a half-closed connection that has nothing to report.
+    host_sock_shutdown(client, 1)
+    idle: list[int] = [conn]
+    none: list[int] = [0]
+    before: int = host_cpu_ns()
+    check("idle wait", host_sock_wait(idle, none, 1000) == 0)
+    used: int = (host_cpu_ns() - before) // 1000000
+    print("cpu ms in 1 s wait", used)
+    check("wait sleeps", used < 250)
+
+    for i in range(1000):
+        h: int = host_sock_open(4, 2)
+        check("churn", h >= 0 and host_sock_close(h) == 0)
+    host_sock_close(conn)
+    host_sock_close(client)
+    host_sock_close(server)
+    print("failed", fails[0])
+    if fails[0] != 0:
+        sys.exit(1)
+
+
+main()

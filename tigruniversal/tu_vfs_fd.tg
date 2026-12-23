@@ -1,0 +1,719 @@
+"""File descriptors: open file descriptions (shared by dup), in-process pipes, sockets and their I/O.
+
+Buffers are host blocks; every function returns a count or a negative errno.
+"""
+import mem
+
+from tigruniversal.tu_vfs_errno import TU_EBADF, TU_EAGAIN, TU_EISDIR, TU_EINVAL, TU_EFBIG, TU_ESPIPE, TU_EPIPE, TU_EMFILE, TU_EMSGSIZE, TU_EDESTADDRREQ, TU_ENOTCONN, TU_ECONNREFUSED
+from tigruniversal.tu_vfs import tu_errno
+from tigruniversal.tu_host import host_stream_read, host_stream_write, host_stream_seek, host_fs_close, host_fs_pread, host_fs_pwrite, host_fs_fstat
+from tigruniversal.tu_host_api import TuHostStat, TuHostDirent, TuSockAddr, TU_SOCK_STREAM, TU_SOCK_DGRAM
+from tigruniversal.tu_sock import host_sock_close, host_sock_send, host_sock_recv, host_sock_sendto, host_sock_recvfrom, host_sock_poll, host_sock_error, host_sock_available
+
+TU_F_NONE: int = 0
+TU_F_STREAM: int = 1
+TU_F_FILE: int = 2
+TU_F_DIR: int = 3
+TU_F_PIPE_R: int = 4
+TU_F_PIPE_W: int = 5
+# A built-in character device; `handle` is its minor number (null 3, zero 5).
+TU_F_DEV: int = 6
+# A socket: `handle` is the host socket, or -1 for an AF_UNIX one.
+TU_F_SOCK: int = 7
+TU_F_EPOLL: int = 8
+TU_F_EVENT: int = 9
+
+# Open flags.
+TU_O_ACCMODE: int = 3
+TU_O_RDONLY: int = 0
+TU_O_WRONLY: int = 1
+TU_O_RDWR: int = 2
+TU_O_APPEND: int = 1024
+TU_O_NONBLOCK: int = 2048
+TU_O_PATH: int = 2097152
+
+TU_FD_MAX: int = 1024
+TU_PIPE_SIZE: int = 65536
+TU_PIPE_ATOMIC: int = 4096
+# Largest file the guest may produce, so that one seek cannot fill the host disk.
+TU_FILE_MAX: int = 1073741824
+# A blocking pipe operation that only this single thread could complete.
+TU_DEADLOCK: int = -1000000
+
+
+# Message flags of the socket calls.
+TU_MSG_PEEK: int = 2
+TU_MSG_DONTWAIT: int = 64
+# Largest datagram a receive can see.
+TU_DGRAM_MAX: int = 65536
+# Largest payload of one UDP datagram.
+TU_DGRAM_SEND_MAX: int = 65507
+
+
+class TuPipe:
+    block: int
+    start: int
+    count: int
+    readers: int
+    writers: int
+    # Bumped on every put and take: what edge-triggered epoll calls an edge.
+    wgen: int
+    rgen: int
+
+    def __init__(self) -> None:
+        self.block = 0
+        self.start = 0
+        self.count = 0
+        self.readers = 0
+        self.writers = 0
+        self.wgen = 0
+        self.rgen = 0
+
+    def take(self, buffer: int, count: int) -> int:
+        n: int = min(count, self.count)
+        first: int = min(n, TU_PIPE_SIZE - self.start)
+        mem.copy(buffer, self.block + self.start, first)
+        mem.copy(buffer + first, self.block, n - first)
+        self.start = (self.start + n) % TU_PIPE_SIZE
+        self.count -= n
+        if n > 0:
+            self.rgen += 1
+        return n
+
+    def peek(self, buffer: int, count: int) -> int:
+        start: int = self.start
+        have: int = self.count
+        gen: int = self.rgen
+        n: int = self.take(buffer, count)
+        self.start = start
+        self.count = have
+        self.rgen = gen
+        return n
+
+    def put(self, buffer: int, count: int) -> int:
+        n: int = min(count, TU_PIPE_SIZE - self.count)
+        end: int = (self.start + self.count) % TU_PIPE_SIZE
+        first: int = min(n, TU_PIPE_SIZE - end)
+        mem.copy(self.block + end, buffer, first)
+        mem.copy(self.block, buffer + first, n - first)
+        self.count += n
+        if n > 0:
+            self.wgen += 1
+        return n
+
+
+class TuNetState:
+    """State of a socket, epoll or eventfd description (unused by the other kinds)."""
+
+    # AF_UNIX 1, AF_INET 2, AF_INET6 10.
+    domain: int
+    # SOCK_STREAM 1, SOCK_DGRAM 2.
+    kind: int
+    protocol: int
+    listening: bool
+    connected: bool
+    connecting: bool
+    # connect() has not yet told the guest how an asynchronous connect ended.
+    unreported: bool
+    failed: bool
+    # The host socket has a local address (bind, connect or send).
+    bound: bool
+    # Pending SO_ERROR (positive errno).
+    err: int
+    shut_rd: bool
+    shut_wr: bool
+    # The peer's end of stream has been received.
+    eof: bool
+    # Poll bits somebody is waiting for; `tu_net_idle` sleeps on them.
+    want: int
+    # AF_UNIX: the outgoing buffer (`TuFile.pipe` is the incoming one).
+    tx: TuPipe
+    # SO_RCVTIMEO and SO_SNDTIMEO in ns, 0 = none.
+    rcv_timeout: int
+    snd_timeout: int
+    opt_keys: list[int]
+    opt_values: list[int]
+    # eventfd counter and EFD_SEMAPHORE.
+    count: int
+    semaphore: bool
+    gen_in: int
+    gen_out: int
+    # Readable bytes last seen on the host socket.
+    avail: int
+    # epoll: the interest list and where the next wait starts scanning.
+    watches: list[TuWatch]
+    cursor: int
+
+    def __init__(self) -> None:
+        self.domain = 0
+        self.kind = 0
+        self.protocol = 0
+        self.listening = False
+        self.connected = False
+        self.connecting = False
+        self.unreported = False
+        self.failed = False
+        self.bound = False
+        self.err = 0
+        self.shut_rd = False
+        self.shut_wr = False
+        self.eof = False
+        self.want = 0
+        self.tx = TuPipe()
+        self.rcv_timeout = 0
+        self.snd_timeout = 0
+        self.opt_keys = []
+        self.opt_values = []
+        self.count = 0
+        self.semaphore = False
+        self.gen_in = 0
+        self.gen_out = 0
+        self.avail = 0
+        self.watches = []
+        self.cursor = 0
+
+
+class TuWatch:
+    """One entry of an epoll interest list."""
+
+    fd: int
+    file: TuFile
+    events: int
+    data: int
+    # Edge triggering: the bits and generations at the last look.
+    seen: int
+    gen_in: int
+    gen_out: int
+    # EPOLLONESHOT fired.
+    off: bool
+
+    def __init__(self, fd: int, file: TuFile, events: int, data: int) -> None:
+        self.fd = fd
+        self.file = file
+        self.events = events
+        self.data = data
+        self.seen = 0
+        self.gen_in = 0
+        self.gen_out = 0
+        self.off = False
+
+
+class TuFile:
+    """One open file description."""
+
+    kind: int
+    # Stream number (STREAM) or host token (FILE).
+    handle: int
+    flags: int
+    pos: int
+    refs: int
+    # Guest path of a FILE or DIR.
+    parts: list[str]
+    pipe: TuPipe
+    entries: list[TuHostDirent]
+    listed: bool
+    ino: int
+    net: TuNetState
+
+    def __init__(self, kind: int, handle: int, flags: int) -> None:
+        self.kind = kind
+        self.handle = handle
+        self.flags = flags
+        self.pos = 0
+        self.refs = 0
+        self.parts = []
+        self.pipe = TuPipe()
+        self.entries = []
+        self.listed = False
+        self.ino = 0
+        self.net = TuNetState()
+
+
+class TuFds:
+    files: list[TuFile]
+    cloexec: list[bool]
+    next_ino: int
+
+    def __init__(self) -> None:
+        self.files = []
+        self.cloexec = []
+        self.next_ino = 1
+        stream: int = 0
+        while stream < 3:
+            f: TuFile = TuFile(TU_F_STREAM, stream, min(stream, 1))
+            f.refs = 1
+            self.files.append(f)
+            self.cloexec.append(False)
+            stream += 1
+
+    def open(self, fd: int) -> bool:
+        return fd >= 0 and fd < len(self.files) and self.files[fd].kind != TU_F_NONE
+
+    def get(self, fd: int) -> TuFile:
+        """`fd` must be open."""
+        return self.files[fd]
+
+    def free_slot(self, lowest: int) -> int:
+        """The lowest closed descriptor from `lowest` on, or -EMFILE."""
+        fd: int = lowest
+        while fd < len(self.files) and self.files[fd].kind != TU_F_NONE:
+            fd += 1
+        if fd >= TU_FD_MAX:
+            return -TU_EMFILE
+        return fd
+
+    def place(self, fd: int, f: TuFile, cloexec: bool) -> None:
+        """Put a description into a closed slot."""
+        while len(self.files) <= fd:
+            self.files.append(TuFile(TU_F_NONE, 0, 0))
+            self.cloexec.append(False)
+        self.files[fd] = f
+        self.cloexec[fd] = cloexec
+        f.refs += 1
+
+    def add(self, f: TuFile, lowest: int, cloexec: bool) -> int:
+        fd: int = self.free_slot(lowest)
+        if fd >= 0:
+            self.place(fd, f, cloexec)
+        return fd
+
+    def close(self, fd: int) -> int:
+        if not self.open(fd):
+            return -TU_EBADF
+        f: TuFile = self.files[fd]
+        self.files[fd] = TuFile(TU_F_NONE, 0, 0)
+        self.cloexec[fd] = False
+        f.refs -= 1
+        if f.refs == 0:
+            tu_file_drop(f)
+        return 0
+
+    def duplicate(self) -> TuFds:
+        """The descriptor table of a forked process: the same open file descriptions."""
+        out: TuFds = TuFds()
+        out.files = []
+        out.cloexec = []
+        out.next_ino = self.next_ino
+        fd: int = 0
+        while fd < len(self.files):
+            f: TuFile = self.files[fd]
+            out.files.append(f)
+            out.cloexec.append(self.cloexec[fd])
+            if f.kind != TU_F_NONE:
+                f.refs += 1
+            fd += 1
+        return out
+
+    def release(self) -> None:
+        fd: int = 0
+        while fd < len(self.files):
+            if self.open(fd):
+                self.close(fd)
+            fd += 1
+
+
+def tu_file_drop(f: TuFile) -> None:
+    """The last descriptor of a description was closed."""
+    if f.kind == TU_F_FILE:
+        host_fs_close(f.handle)
+    elif f.kind == TU_F_PIPE_R or f.kind == TU_F_PIPE_W:
+        if f.kind == TU_F_PIPE_R:
+            f.pipe.readers -= 1
+        else:
+            f.pipe.writers -= 1
+        if f.pipe.readers == 0 and f.pipe.writers == 0:
+            mem.free(f.pipe.block)
+            f.pipe.block = 0
+    elif f.kind == TU_F_SOCK:
+        if f.net.domain != 1:
+            host_sock_close(f.handle)
+        elif f.net.connected:
+            tu_unix_shutdown(f, True, True)
+            tu_pipe_release(f.pipe)
+            tu_pipe_release(f.net.tx)
+    elif f.kind == TU_F_EPOLL:
+        while len(f.net.watches) > 0:
+            f.net.watches.pop()
+
+
+def tu_pipe_release(p: TuPipe) -> None:
+    if p.readers == 0 and p.writers == 0 and p.block != 0:
+        mem.free(p.block)
+        p.block = 0
+
+
+def tu_unix_shutdown(f: TuFile, rd: bool, wr: bool) -> None:
+    """Give up one or both directions of a connected AF_UNIX socket, once each."""
+    if rd and not f.net.shut_rd:
+        f.net.shut_rd = True
+        f.pipe.readers -= 1
+    if wr and not f.net.shut_wr:
+        f.net.shut_wr = True
+        f.net.tx.writers -= 1
+
+
+# --------------------------------------------------------------------- sockets ---
+
+def tu_block(f: TuFile, flags: int) -> int:
+    """The result of an operation that would have to wait."""
+    if (flags & TU_MSG_DONTWAIT) != 0 or (f.flags & TU_O_NONBLOCK) != 0:
+        return -TU_EAGAIN
+    return TU_DEADLOCK
+
+
+def tu_sock_settle(f: TuFile) -> None:
+    """Finish a pending connect if the host has an answer."""
+    if not f.net.connecting:
+        return
+    ready: int = host_sock_poll(f.handle, 4)
+    if (ready & 28) == 0:
+        return
+    error: int = abs(host_sock_error(f.handle))
+    f.net.connecting = False
+    f.net.gen_out += 1
+    if error == 0 and (ready & 8) == 0:
+        f.net.connected = True
+    else:
+        if error == 0:
+            error = TU_ECONNREFUSED
+        f.net.err = error
+        f.net.failed = True
+
+
+def tu_sock_take_error(f: TuFile) -> int:
+    error: int = f.net.err
+    f.net.err = 0
+    return error
+
+
+def tu_unix_datagram(p: TuPipe, buffer: int, count: int, peek: bool) -> int:
+    """Take the next message of a non-empty datagram buffer; returns its full length."""
+    start: int = p.start
+    queued: int = p.count
+    head: int = mem.alloc(4)
+    p.take(head, 4)
+    length: int = mem.read_u32(head)
+    mem.free(head)
+    p.take(buffer, min(length, count))
+    if peek:
+        p.start = start
+        p.count = queued
+    else:
+        # What did not fit is discarded.
+        rest: int = length - min(length, count)
+        p.start = (p.start + rest) % TU_PIPE_SIZE
+        p.count -= rest
+    return length
+
+
+def tu_sock_recv(f: TuFile, buffer: int, count: int, flags: int, peer: TuSockAddr) -> int:
+    """Bytes received, or for a datagram its full length (at most `count` bytes are stored),
+    or a negative errno or TU_DEADLOCK. `peer` is filled for datagrams only."""
+    tu_sock_settle(f)
+    if f.net.err != 0:
+        return -tu_sock_take_error(f)
+    peek: bool = (flags & TU_MSG_PEEK) != 0
+    if f.net.domain == 1:
+        if not f.net.connected:
+            return -TU_ENOTCONN
+        if f.pipe.count == 0:
+            if f.pipe.writers == 0 or f.net.shut_rd:
+                return 0
+            f.net.want = f.net.want | 1
+            return tu_block(f, flags)
+        if f.net.kind == TU_SOCK_DGRAM:
+            return tu_unix_datagram(f.pipe, buffer, count, peek)
+        if peek:
+            return f.pipe.peek(buffer, count)
+        return f.pipe.take(buffer, count)
+    stream: bool = f.net.kind == TU_SOCK_STREAM
+    if f.net.listening or (stream and not f.net.connected and not f.net.connecting):
+        return -TU_ENOTCONN
+    if f.net.shut_rd:
+        return 0
+    if f.net.connecting or not f.net.bound:
+        f.net.want = f.net.want | 1
+        return tu_block(f, flags)
+    got: int = 0
+    if stream:
+        got = host_sock_recv(f.handle, buffer, count, peek)
+    else:
+        # A whole datagram is read so that truncation behaves the same on every host.
+        target: int = buffer
+        if count < TU_DGRAM_MAX:
+            target = mem.alloc(TU_DGRAM_MAX)
+        got = host_sock_recvfrom(f.handle, target, max(count, TU_DGRAM_MAX), peek, peer)
+        if count < TU_DGRAM_MAX:
+            if got > 0:
+                mem.copy(buffer, target, min(got, count))
+            mem.free(target)
+    if got == -TU_EAGAIN:
+        f.net.want = f.net.want | 1
+        f.net.gen_in += 1
+        f.net.avail = 0
+        return tu_block(f, flags)
+    if stream and got == 0 and count > 0:
+        f.net.eof = True
+    if got >= 0 and not peek:
+        if stream and got < count:
+            f.net.gen_in += 1
+        if f.net.avail > 0:
+            f.net.avail = max(0, host_sock_available(f.handle))
+    return got
+
+
+def tu_sock_send(f: TuFile, buffer: int, count: int, flags: int, has_to: bool, to: TuSockAddr) -> int:
+    """Bytes sent (possibly short), or a negative errno or TU_DEADLOCK."""
+    tu_sock_settle(f)
+    if f.net.err != 0:
+        return -tu_sock_take_error(f)
+    if f.net.domain == 1:
+        if not f.net.connected:
+            return -TU_ENOTCONN
+        if f.net.shut_wr or f.net.tx.readers == 0:
+            return -TU_EPIPE
+        if f.net.kind == TU_SOCK_DGRAM:
+            if count > TU_PIPE_SIZE - 4:
+                return -TU_EMSGSIZE
+            if TU_PIPE_SIZE - f.net.tx.count < count + 4:
+                f.net.want = f.net.want | 4
+                return tu_block(f, flags)
+            head: int = mem.alloc(4)
+            mem.write_u32(head, count)
+            f.net.tx.put(head, 4)
+            mem.free(head)
+            f.net.tx.put(buffer, count)
+            return count
+        if count == 0:
+            return 0
+        if f.net.tx.count >= TU_PIPE_SIZE:
+            f.net.want = f.net.want | 4
+            return tu_block(f, flags)
+        return f.net.tx.put(buffer, count)
+    n: int = 0
+    if f.net.kind == TU_SOCK_DGRAM:
+        if count > TU_DGRAM_SEND_MAX:
+            return -TU_EMSGSIZE
+        if not has_to and not f.net.connected:
+            return -TU_EDESTADDRREQ
+        if f.net.shut_wr:
+            return -TU_EPIPE
+        if has_to:
+            n = host_sock_sendto(f.handle, buffer, count, to)
+        else:
+            n = host_sock_send(f.handle, buffer, count)
+        if n >= 0:
+            f.net.bound = True
+    else:
+        if f.net.shut_wr or f.net.listening:
+            return -TU_EPIPE
+        if f.net.connecting:
+            f.net.want = f.net.want | 4
+            return tu_block(f, flags)
+        if not f.net.connected:
+            return -TU_EPIPE
+        if count == 0:
+            return 0
+        n = host_sock_send(f.handle, buffer, count)
+        # ECONNRESET
+        if n == -104 and f.net.eof:
+            return -TU_EPIPE
+    if n == -TU_EAGAIN:
+        f.net.want = f.net.want | 4
+        f.net.gen_out += 1
+        return tu_block(f, flags)
+    if n >= 0 and n < count:
+        f.net.want = f.net.want | 4
+        f.net.gen_out += 1
+    return n
+
+
+def tu_event_read(f: TuFile, buffer: int, count: int) -> int:
+    if count < 8:
+        return -TU_EINVAL
+    if f.net.count == 0:
+        return tu_block(f, 0)
+    value: int = f.net.count
+    if f.net.semaphore:
+        value = 1
+    f.net.count = int(i64(f.net.count).wrapping_sub(i64(value)))
+    f.net.gen_out += 1
+    mem.write_u64(buffer, value)
+    return 8
+
+
+def tu_event_write(f: TuFile, buffer: int, count: int) -> int:
+    if count < 8:
+        return -TU_EINVAL
+    value: int = mem.read_u64(buffer)
+    if value == -1:
+        return -TU_EINVAL
+    # Unsigned 64-bit counter, at most 2^64-2; a write that would pass it waits.
+    sign: int = -9223372036854775807 - 1
+    room: int = int(i64(-2).wrapping_sub(i64(f.net.count)))
+    if (value ^ sign) > (room ^ sign):
+        return tu_block(f, 0)
+    f.net.count = int(i64(f.net.count).wrapping_add(i64(value)))
+    f.net.gen_in += 1
+    return 8
+
+
+def tu_readable(f: TuFile) -> bool:
+    if (f.flags & TU_O_PATH) != 0:
+        return False
+    if f.kind == TU_F_STREAM:
+        return f.handle == 0
+    if f.kind == TU_F_PIPE_W:
+        return False
+    return (f.flags & TU_O_ACCMODE) != TU_O_WRONLY
+
+
+def tu_writable(f: TuFile) -> bool:
+    if (f.flags & TU_O_PATH) != 0:
+        return False
+    if f.kind == TU_F_STREAM:
+        return f.handle != 0
+    if f.kind == TU_F_PIPE_R or f.kind == TU_F_DIR:
+        return False
+    return (f.flags & TU_O_ACCMODE) != TU_O_RDONLY
+
+
+def tu_file_read_at(f: TuFile, buffer: int, count: int, offset: int) -> int:
+    n: int = host_fs_pread(f.handle, buffer, count, offset)
+    if n < 0:
+        return tu_errno(n)
+    return n
+
+
+def tu_file_write_at(f: TuFile, buffer: int, count: int, offset: int) -> int:
+    if count == 0:
+        return 0
+    if offset >= TU_FILE_MAX:
+        return -TU_EFBIG
+    n: int = host_fs_pwrite(f.handle, buffer, min(count, TU_FILE_MAX - offset), offset)
+    if n < 0:
+        return tu_errno(n)
+    return n
+
+
+def tu_file_size(f: TuFile) -> int:
+    info: TuHostStat = TuHostStat()
+    status: int = host_fs_fstat(f.handle, info)
+    if status < 0:
+        return tu_errno(status)
+    return info.size
+
+
+def tu_read(f: TuFile, buffer: int, count: int) -> int:
+    """`count` > 0 and `f` is readable."""
+    if f.kind == TU_F_DEV:
+        if f.handle == 3:
+            return 0
+        mem.fill(buffer, 0, count)
+        return count
+    if f.kind == TU_F_DIR:
+        return -TU_EISDIR
+    if f.kind == TU_F_SOCK:
+        got_bytes: int = tu_sock_recv(f, buffer, count, 0, TuSockAddr())
+        if got_bytes > count:
+            return count
+        return got_bytes
+    if f.kind == TU_F_EVENT:
+        return tu_event_read(f, buffer, count)
+    if f.kind == TU_F_EPOLL:
+        return -TU_EINVAL
+    if f.kind == TU_F_STREAM:
+        got: int = host_stream_read(f.handle, buffer, count)
+        if got < 0:
+            return tu_errno(got)
+        return got
+    if f.kind == TU_F_FILE:
+        n: int = tu_file_read_at(f, buffer, count, f.pos)
+        if n > 0:
+            f.pos += n
+        return n
+    if f.pipe.count == 0:
+        if f.pipe.writers == 0:
+            return 0
+        if (f.flags & TU_O_NONBLOCK) != 0:
+            return -TU_EAGAIN
+        return TU_DEADLOCK
+    return f.pipe.take(buffer, count)
+
+
+def tu_write(f: TuFile, buffer: int, count: int) -> int:
+    """`f` is writable; the result may be short."""
+    if f.kind == TU_F_DEV:
+        return count
+    if f.kind == TU_F_SOCK:
+        return tu_sock_send(f, buffer, count, 0, False, TuSockAddr())
+    if f.kind == TU_F_EVENT:
+        return tu_event_write(f, buffer, count)
+    if f.kind == TU_F_EPOLL:
+        return -TU_EINVAL
+    if f.kind == TU_F_STREAM:
+        written: int = host_stream_write(f.handle, buffer, count)
+        if written < 0:
+            return tu_errno(written)
+        return written
+    if f.kind == TU_F_FILE:
+        if (f.flags & TU_O_APPEND) != 0:
+            end: int = tu_file_size(f)
+            if end < 0:
+                return end
+            f.pos = end
+        n: int = tu_file_write_at(f, buffer, count, f.pos)
+        if n > 0:
+            f.pos += n
+        return n
+    if count == 0:
+        return 0
+    if f.pipe.readers == 0:
+        return -TU_EPIPE
+    room: int = TU_PIPE_SIZE - f.pipe.count
+    if (f.flags & TU_O_NONBLOCK) != 0:
+        if room == 0 or (count <= TU_PIPE_ATOMIC and room < count):
+            return -TU_EAGAIN
+    elif room == 0 or (count <= TU_PIPE_ATOMIC and room < count):
+        # The writer has to sleep until a reader drains the pipe.
+        return TU_DEADLOCK
+    return f.pipe.put(buffer, count)
+
+
+def tu_seek(f: TuFile, offset: int, whence: int) -> int:
+    if (f.flags & TU_O_PATH) != 0:
+        return -TU_EBADF
+    if f.kind == TU_F_STREAM:
+        position: int = host_stream_seek(f.handle, offset, whence)
+        if position < 0:
+            return tu_errno(position)
+        return position
+    if f.kind == TU_F_PIPE_R or f.kind == TU_F_PIPE_W or f.kind == TU_F_SOCK:
+        return -TU_ESPIPE
+    if f.kind == TU_F_EPOLL or f.kind == TU_F_EVENT:
+        return 0
+    if f.kind == TU_F_DEV:
+        return 0
+    if whence < 0 or whence > 2:
+        return -TU_EINVAL
+    base: int = 0
+    if whence == 1:
+        base = f.pos
+    elif whence == 2 and f.kind == TU_F_FILE:
+        base = tu_file_size(f)
+        if base < 0:
+            return base
+    elif whence == 2:
+        return -TU_EINVAL
+    # Both terms are bounded first, so the sum cannot overflow.
+    if offset > 4611686018427387904 or offset < -4611686018427387904 or base > 4611686018427387904:
+        return -TU_EINVAL
+    if offset > 0 and base > 9223372036854775807 - offset:
+        return -TU_EINVAL
+    if base + offset < 0:
+        return -TU_EINVAL
+    f.pos = base + offset
+    # rewinddir: list again.
+    if f.kind == TU_F_DIR and f.pos == 0:
+        f.listed = False
+    return f.pos

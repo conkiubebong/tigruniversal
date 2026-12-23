@@ -1,0 +1,64 @@
+import mem
+
+@extern("C", dll="kernel32.dll")
+def AddVectoredExceptionHandler(first: u32, handler: int) -> int:
+    pass
+
+@extern("C", dll="kernel32.dll")
+def RemoveVectoredExceptionHandler(handle: int) -> u32:
+    pass
+
+@extern("C", indirect=True)
+def call1(code: int, a: int) -> int:
+    pass
+
+# state: 0 recovery rip, 8 exception code, 16 fault address, 24 access kind, 32 fault rip, 40 count
+state: int = 0
+
+@callback("C")
+def on_fault(pointers: int) -> i32:
+    record: int = mem.read_u64(pointers)
+    context: int = mem.read_u64(pointers + 8)
+    code: int = mem.read_u32(record)
+    if code != 0xC0000005 and code != 0xC0000094 and code != 0xC000001D:
+        return i32(0)
+    mem.write_u64(state + 8, code)
+    if code == 0xC0000005:
+        mem.write_u64(state + 24, mem.read_u64(record + 32))
+        mem.write_u64(state + 16, mem.read_u64(record + 40))
+    mem.write_u64(state + 32, mem.read_u64(context + 248))
+    mem.write_u64(state + 40, mem.read_u64(state + 40) + 1)
+    mem.write_u64(context + 248, mem.read_u64(state))
+    return i32(-1)
+
+def emit(at: int, code: list[u8]) -> None:
+    i: int = 0
+    while i < len(code):
+        mem.write_u8(at + i, int(code[i]))
+        i += 1
+
+@callback("C")
+def worker(code: int) -> int:
+    i: int = 0
+    bad: int = 0
+    while i < 10000:
+        if call1(code, 8) != -2:
+            bad += 1
+        i += 1
+    return bad
+
+state = mem.alloc(64)
+page: int = mem.map(4096, 3)
+load: list[u8] = [0x48, 0x8B, 0x01, 0xC3]
+emit(page, load)
+recover: list[u8] = [0x48, 0xC7, 0xC0, 0xFE, 0xFF, 0xFF, 0xFF, 0xC3]
+emit(page + 16, recover)
+mem.protect(page, 4096, 5)
+mem.write_u64(state, page + 16)
+handle: int = AddVectoredExceptionHandler(u32(1), callback_address(on_fault))
+a: int = mem.thread_create(callback_address(worker), page)
+b: int = mem.thread_create(callback_address(worker), page)
+mem.thread_join(a)
+mem.thread_join(b)
+print("faults seen (non-atomic counter)", mem.read_u64(state + 40), "of 20000; process survived")
+RemoveVectoredExceptionHandler(handle)

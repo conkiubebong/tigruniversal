@@ -1,0 +1,42 @@
+import mem
+
+@extern("C", dll="msvcrt.dll")
+def qsort(base: list[i32], count: int, size: int, cmp: int) -> None:
+    pass
+
+@extern("C", indirect=True)
+def call1(code: int, a: int) -> int:
+    pass
+
+hits: int = 0
+
+@callback("C")
+def cmp_i32(a: int, b: int) -> i32:
+    global hits
+    hits += 1
+    return i32(mem.read_i32(a) - mem.read_i32(b))
+
+@callback("C")
+def helper(x: int) -> int:
+    return x * 3 + 1
+
+xs: list[i32] = [i32(5), i32(-1), i32(9), i32(2)]
+qsort(xs, 4, 4, callback_address(cmp_i32))
+print("sorted", int(xs[0]), int(xs[1]), int(xs[2]), int(xs[3]), "calls>0", hits > 0)
+
+# generated code calling back into Tigr:  sub rsp,40; mov rax,imm64; call rax; add rsp,40; ret
+page: int = mem.map(4096, 3)
+head: list[u8] = [0x48, 0x83, 0xEC, 0x28, 0x48, 0xB8]
+tail: list[u8] = [0xFF, 0xD0, 0x48, 0x83, 0xC4, 0x28, 0xC3]
+i: int = 0
+while i < len(head):
+    mem.write_u8(page + i, int(head[i]))
+    i += 1
+mem.write_u64(page + 6, callback_address(helper))
+i = 0
+while i < len(tail):
+    mem.write_u8(page + 14 + i, int(tail[i]))
+    i += 1
+mem.protect(page, 4096, 5)
+print("jit->tigr", call1(page, 13))
+mem.unmap(page, 4096)

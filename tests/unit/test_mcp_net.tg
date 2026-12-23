@@ -1,0 +1,143 @@
+"""Loopback sockets (ws2_32) for the MCP sandbox tests and their stub worker."""
+
+import mem
+
+@extern("C", dll="ws2_32.dll")
+def WSAStartup(version: u16, data: int) -> i32:
+    pass
+
+@extern("C", dll="ws2_32.dll")
+def WSAGetLastError() -> i32:
+    pass
+
+@extern("C", dll="ws2_32.dll")
+def socket(family: i32, kind: i32, protocol: i32) -> int:
+    pass
+
+@extern("C", dll="ws2_32.dll")
+def bind(s: int, address: int, length: i32) -> i32:
+    pass
+
+@extern("C", dll="ws2_32.dll")
+def listen(s: int, backlog: i32) -> i32:
+    pass
+
+@extern("C", dll="ws2_32.dll")
+def getsockname(s: int, address: int, length: int) -> i32:
+    pass
+
+@extern("C", dll="ws2_32.dll")
+def connect(s: int, address: int, length: i32) -> i32:
+    pass
+
+@extern("C", dll="ws2_32.dll")
+def sendto(s: int, data: int, length: i32, flags: i32, address: int, address_length: i32) -> i32:
+    pass
+
+@extern("C", dll="ws2_32.dll")
+def select(ignored: i32, readable: int, writable: int, failed: int, timeout: int) -> i32:
+    pass
+
+@extern("C", dll="ws2_32.dll")
+def closesocket(s: int) -> i32:
+    pass
+
+@extern("C", dll="ws2_32.dll")
+def GetAddrInfoW(node: list[u16], service: int, hints: int, result: list[int]) -> i32:
+    pass
+
+
+def net_start() -> bool:
+    data: int = mem.alloc(512)
+    ok: bool = WSAStartup(u16(514), data) == i32(0)
+    mem.free(data)
+    return ok
+
+
+def _address(ip: str, port: int) -> int:
+    block: int = mem.alloc(16)
+    mem.fill(block, 0, 16)
+    mem.write_u16(block, 2)
+    mem.write_u8(block + 2, port // 256)
+    mem.write_u8(block + 3, port % 256)
+    parts: list[str] = ip.split(".")
+    for i in range(4):
+        mem.write_u8(block + 4 + i, int(parts[i]))
+    return block
+
+
+def net_bound(udp: bool) -> list[int]:
+    """[socket, port] bound to a free loopback port (listening when TCP); [] on failure."""
+    kind: int = 1
+    if udp:
+        kind = 2
+    s: int = socket(i32(2), i32(kind), i32(0))
+    if s == -1:
+        return []
+    address: int = _address("127.0.0.1", 0)
+    length: int = mem.alloc(8)
+    mem.write_u32(length, 16)
+    ok: bool = bind(s, address, i32(16)) == i32(0)
+    ok = ok and getsockname(s, address, length) == i32(0)
+    if ok and not udp:
+        ok = listen(s, i32(8)) == i32(0)
+    port: int = mem.read_u8(address + 2) * 256 + mem.read_u8(address + 3)
+    mem.free(address)
+    mem.free(length)
+    if not ok:
+        closesocket(s)
+        return []
+    return [s, port]
+
+
+def net_pending(s: int) -> bool:
+    """A connection (TCP) or datagram (UDP) arrives within 500 ms."""
+    readable: int = mem.alloc(16)
+    mem.fill(readable, 0, 16)
+    mem.write_u32(readable, 1)
+    mem.write_u64(readable + 8, s)
+    timeout: int = mem.alloc(8)
+    mem.write_u32(timeout, 0)
+    mem.write_u32(timeout + 4, 500000)
+    ready: bool = int(select(i32(0), readable, 0, 0, timeout)) > 0
+    mem.free(readable)
+    mem.free(timeout)
+    return ready
+
+
+def net_connect(ip: str, port: int) -> int:
+    """0 when the TCP connection is established, else the Winsock error."""
+    s: int = socket(i32(2), i32(1), i32(0))
+    if s == -1:
+        return int(WSAGetLastError())
+    address: int = _address(ip, port)
+    code: int = 0
+    if connect(s, address, i32(16)) != i32(0):
+        code = int(WSAGetLastError())
+    mem.free(address)
+    closesocket(s)
+    return code
+
+
+def net_send(ip: str, port: int) -> int:
+    """0 when the stack accepted one datagram, else the Winsock error."""
+    s: int = socket(i32(2), i32(2), i32(0))
+    if s == -1:
+        return int(WSAGetLastError())
+    address: int = _address(ip, port)
+    data: int = mem.alloc(4)
+    mem.write_u32(data, 1)
+    code: int = 0
+    if int(sendto(s, data, i32(4), i32(0), address, i32(16))) != 4:
+        code = int(WSAGetLastError())
+    mem.free(address)
+    mem.free(data)
+    closesocket(s)
+    return code
+
+
+def net_resolve(name: str) -> int:
+    """0 when the name resolves, else the Winsock error."""
+    wide: list[u16] = name.encode_utf16z()
+    result: list[int] = [0]
+    return int(GetAddrInfoW(wide, 0, 0, result))

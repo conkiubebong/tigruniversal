@@ -1,0 +1,165 @@
+"""Fixture host DLL for the FFI tests (`daomai build --lib`), the Win64 twin of hostlib.c.
+
+Library exports take integers only, so floating values arrive as their bit patterns (the FFI
+thunk loads each of the first four slots into both register files) and structs are spelled as
+Win64 passes them: 8 bytes by value, larger ones by pointer, a large result through a hidden
+first pointer.
+"""
+import mem
+
+@extern("C", indirect=True)
+def x_call1(code: int, a: i32) -> i32:
+    pass
+
+@extern("C", indirect=True)
+def x_call2(code: int, a: i32, b: i32) -> i32:
+    pass
+
+@extern("C", indirect=True)
+def x_call6(code: int, a: int, b: int, c: int, d: int, e: int, f: int) -> int:
+    pass
+
+@extern("C", indirect=True)
+def x_cmp(code: int, a: int, b: int) -> i32:
+    pass
+
+@callback("C")
+def fx_add(a: i32, b: i32) -> i32:
+    return a.wrapping_add(b)
+
+@callback("C")
+def fx_sum10(a: int, b: int, c: int, d: int, e: int, f: int, g: int, h: int, i: int, j: int) -> int:
+    return a + 2 * b + 3 * c + 4 * d + 5 * e + 6 * f + 7 * g + 8 * h + 9 * i + 10 * j
+
+@callback("C")
+def fx_narrow(a: i8, b: u8, c: i16, d: u32) -> i64:
+    return i64(int(a) * 1000000 + int(b) * 10000 + int(c) * 7 + int(d))
+
+@callback("C")
+def fx_fbits(a: int, n: i32, b: int, c: int, d: int, e: int) -> int:
+    return a ^ int(n) ^ (b // 3) ^ (c // 5) ^ (d // 7) ^ (e // 11)
+
+@callback("C")
+def fx_fill(out: int, n: i32, seed: i32) -> None:
+    i: int = 0
+    while i < int(n):
+        mem.write_u8(out + i, (int(seed) + 3 * i) & 255)
+        i += 1
+
+@callback("C")
+def fx_checksum(data: int, n: int) -> int:
+    total: int = 0
+    i: int = 0
+    while i < n:
+        total = total * 31 % 1000000007 + mem.read_u8(data + i)
+        i += 1
+    return total
+
+@callback("C")
+def fx_upper(text: int, n: i32) -> None:
+    i: int = 0
+    while i < int(n):
+        c: int = mem.read_u8(text + i)
+        if c >= 97 and c <= 122:
+            mem.write_u8(text + i, c - 32)
+        i += 1
+
+@callback("C")
+def fx_strlen(text: int) -> i32:
+    n: int = 0
+    while mem.read_u8(text + n) != 0:
+        n += 1
+    return i32(n)
+
+@callback("C")
+def fx_counter_new(start: int) -> int:
+    block: int = mem.alloc(8)
+    mem.write_u64(block, start)
+    return block
+
+@callback("C")
+def fx_counter_next(block: int) -> int:
+    value: int = mem.read_u64(block) + 1
+    mem.write_u64(block, value)
+    return value
+
+@callback("C")
+def fx_counter_free(block: int) -> None:
+    mem.free(block)
+
+# {i32,i32} by value
+@callback("C")
+def fx_point_dot(a: int, b: int) -> int:
+    return int(i32(mem_low(a))) * int(i32(mem_low(b))) + int(i32(mem_high(a))) * int(i32(mem_high(b)))
+
+def mem_low(v: int) -> int:
+    low: int = v & 4294967295
+    if low >= 2147483648:
+        return low - 4294967296
+    return low
+
+def mem_high(v: int) -> int:
+    return mem_low(v >> 32)
+
+@callback("C")
+def fx_point_make(x: i32, y: i32) -> int:
+    block: int = mem.alloc(8)
+    mem.write_u32(block, (int(x) + 1) & 4294967295)
+    mem.write_u32(block + 4, (int(y) - 1) & 4294967295)
+    value: int = mem.read_u64(block)
+    mem.free(block)
+    return value
+
+# {f32,f32} by value: swapped
+@callback("C")
+def fx_pair_swap(v: int) -> int:
+    block: int = mem.alloc(16)
+    mem.write_u64(block, v)
+    mem.write_u32(block + 8, int(mem.read_u32(block + 4)))
+    mem.write_u32(block + 12, int(mem.read_u32(block)))
+    value: int = mem.read_u64(block + 8)
+    mem.free(block)
+    return value
+
+# {f64,f64} argument and result: swapped
+@callback("C")
+def fx_vec_swap(ret: int, v: int) -> int:
+    mem.write_u64(ret, mem.read_u64(v + 8))
+    mem.write_u64(ret + 8, mem.read_u64(v))
+    return ret
+
+# struct { i64 id; f64 weight; i32 flags; }
+@callback("C")
+def fx_record_next(ret: int, v: int, step: i32) -> int:
+    mem.write_u64(ret, mem.read_u64(v) + int(step))
+    mem.write_u64(ret + 8, mem.read_u64(v + 8))
+    mem.write_u32(ret + 16, int(mem.read_u32(v + 16)) ^ 255)
+    return ret
+
+@callback("C")
+def fx_apply(fn: int, a: i32, b: i32) -> i64:
+    return i64(int(x_call2(fn, a, b)) * 1000 + int(x_call2(fn, b, a)))
+
+@callback("C")
+def fx_spread(fn: int, base: int) -> int:
+    return x_call6(fn, base, base + 1, base + 2, base + 3, base + 4, base + 5)
+
+@callback("C")
+def fx_visit(data: int, n: i32, fn: int) -> i32:
+    total: int = 0
+    i: int = 0
+    while i < int(n):
+        total += int(x_call1(fn, i32(mem_low(mem.read_u64(data + 4 * i)))))
+        i += 1
+    return i32(total)
+
+# Calls a function pointer with element addresses (the guest sees copies).
+@callback("C")
+def fx_max_index(data: int, n: int, size: int, cmp: int) -> int:
+    best: int = 0
+    i: int = 1
+    while i < n:
+        if int(x_cmp(cmp, data + i * size, data + best * size)) > 0:
+            best = i
+        i += 1
+    return best

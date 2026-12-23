@@ -1,0 +1,182 @@
+"""Faults, precise state, syscall, segments and addressing. Data-path results are covered by
+test_interp_oracle.tg."""
+from tigruniversal.tu_types import TuCpu, TU_OK, TU_SYSCALL, TU_FAULT_PAGE, TU_FAULT_UNDEF, TU_FAULT_DIVIDE
+from tigruniversal.tu_types import TU_FAULT_GP, TU_LIMIT, TU_PROT_R, TU_PROT_W, TU_PROT_X
+from tigruniversal.tu_gmem import TuMem
+from tigruniversal.tu_interp import tu_step, tu_run
+
+CODE: int = 4194304
+DATA: int = 8388608
+STACK: int = 12582912
+
+
+def check(name: str, ok: bool) -> None:
+    global failures, total
+    total += 1
+    if not ok:
+        print("FAIL " + name)
+        failures += 1
+
+
+class Env:
+    m: TuMem
+    cpu: TuCpu
+
+    def __init__(self, code: list[int]) -> None:
+        self.m = TuMem()
+        self.cpu = TuCpu()
+        self.m.map(CODE, 4096, TU_PROT_R | TU_PROT_X)
+        self.m.map(DATA, 4096, TU_PROT_R | TU_PROT_W)
+        self.m.map(STACK, 4096, TU_PROT_R | TU_PROT_W)
+        self.m.write_bytes(CODE, code, 0)
+        self.cpu.rip = CODE
+        self.cpu.regs[4] = STACK + 2048
+
+    def step(self) -> int:
+        return tu_step(self.cpu, self.m)
+
+
+def undef(name: str, code: list[int], info: str) -> None:
+    e: Env = Env(code)
+    check(name, e.step() == TU_FAULT_UNDEF and e.cpu.rip == CODE and e.cpu.insns == 0 and e.cpu.fault_info == info)
+    e.m.release()
+
+
+def stops(name: str, code: list[int], want: int, rax: int) -> None:
+    """One instruction that must stop with `want` and leave rip, rax, rsp unchanged."""
+    e: Env = Env(code)
+    e.cpu.regs[0] = rax
+    got: int = e.step()
+    check(name, got == want and e.cpu.rip == CODE and e.cpu.regs[0] == rax and e.cpu.regs[4] == STACK + 2048 and e.cpu.insns == 0)
+    e.m.release()
+
+
+failures: int = 0
+total: int = 0
+
+# syscall: rip past it, rcx = next rip, r11 = rflags
+e: Env = Env([0x0F, 0x05])
+e.cpu.cf = True
+e.cpu.zf = True
+check("syscall", e.step() == TU_SYSCALL and e.cpu.rip == CODE + 2 and e.cpu.regs[1] == CODE + 2)
+check("syscall r11", e.cpu.regs[11] == 579 and e.cpu.insns == 1)
+
+# page fault on load: registers unchanged, fault_addr set (mov rax,[rax])
+e = Env([0x48, 0x8B, 0x00])
+e.cpu.regs[0] = 74565
+check("load fault", e.step() == TU_FAULT_PAGE and e.cpu.fault_addr == 74565 and e.cpu.regs[0] == 74565 and e.cpu.rip == CODE)
+check("fault flag cleared", not e.m.faulted)
+
+# read-modify-write on a read-only page: flags unchanged (add [rax],rax)
+e = Env([0x48, 0x01, 0x00])
+e.cpu.regs[0] = CODE
+e.cpu.zf = True
+e.cpu.sf = True
+check("rmw fault", e.step() == TU_FAULT_PAGE and e.cpu.fault_addr == CODE and e.cpu.zf and e.cpu.sf and not e.cpu.cf)
+
+# store crossing into an unmapped page writes nothing (mov [rax],rcx)
+e = Env([0x48, 0x89, 0x08])
+e.cpu.regs[0] = DATA + 4092
+e.cpu.regs[1] = -1
+check("partial store", e.step() == TU_FAULT_PAGE and e.cpu.fault_addr == DATA + 4096 and e.m.load(DATA + 4092, 4) == 0)
+
+e = Env([0x50])
+e.cpu.regs[4] = 65536
+check("push fault", e.step() == TU_FAULT_PAGE and e.cpu.regs[4] == 65536 and e.cpu.fault_addr == 65528)
+e = Env([0xC3])
+e.cpu.regs[4] = 131072
+check("ret fault", e.step() == TU_FAULT_PAGE and e.cpu.regs[4] == 131072 and e.cpu.rip == CODE)
+# pop to an unmapped destination keeps rsp (pop qword [rax])
+e = Env([0x8F, 0x00])
+e.cpu.regs[0] = 65536
+check("pop mem fault", e.step() == TU_FAULT_PAGE and e.cpu.regs[4] == STACK + 2048)
+# pop qword [rsp]: the address uses rsp after the pop
+e = Env([0x8F, 0x04, 0x24])
+e.m.store(STACK + 2048, 8, 77)
+check("pop [rsp]", e.step() == TU_OK and e.m.load(STACK + 2056, 8) == 77)
+
+# divide errors
+stops("div by zero", [0x48, 0xF7, 0xF1], TU_FAULT_DIVIDE, 5)
+e = Env([0x48, 0xF7, 0xF9])
+e.cpu.regs[0] = -9223372036854775807 - 1
+e.cpu.regs[2] = -1
+e.cpu.regs[1] = -1
+check("idiv overflow", e.step() == TU_FAULT_DIVIDE and e.cpu.regs[0] == -9223372036854775807 - 1 and e.cpu.regs[2] == -1)
+
+# non-canonical accesses and branch targets are #GP
+stops("noncanonical load", [0x8A, 0x00], TU_FAULT_GP, 1311768467463790320)
+stops("noncanonical jmp", [0xFF, 0xE0], TU_FAULT_GP, 1311768467463790320)
+stops("noncanonical call", [0xFF, 0xD0], TU_FAULT_GP, 140737488355328)
+stops("hlt", [0xF4], TU_FAULT_GP, 1)
+
+# execute permission
+e = Env([0x90])
+e.cpu.rip = DATA
+check("fetch NX", e.step() == TU_FAULT_PAGE and e.cpu.fault_addr == DATA)
+# instruction running off the end of the code region
+e = Env([0x90])
+e.m.write_bytes(CODE + 4095, [0xB8], 0)
+e.cpu.rip = CODE + 4095
+check("fetch across end", e.step() == TU_FAULT_PAGE and e.cpu.fault_addr == CODE + 4096 and e.cpu.rip == CODE + 4095)
+# 16 bytes of prefixes exceed the instruction length limit
+stops("too long", [0x66, 0x66, 0x66, 0x66, 0x66, 0x66, 0x66, 0x66, 0x66, 0x66, 0x66, 0x66, 0x66, 0x66, 0x66, 0x90], TU_FAULT_GP, 0)
+
+# unsupported instructions report their bytes
+undef("ud2", [0x0F, 0x0B], "0f 0b")
+undef("sse3", [0xF2, 0x0F, 0x7C, 0xC1], "f2 0f 7c")
+undef("vex", [0xC5, 0xF8, 0x77], "c5")
+undef("int3", [0xCC], "cc")
+undef("lock on register", [0xF0, 0x01, 0xC0], "f0 01 c0")
+undef("lock on mov", [0xF0, 0x89, 0x00], "f0 89 00")
+undef("lea register", [0x8D, 0xC0], "8d c0")
+undef("xsave", [0x0F, 0xAE, 0x20], "0f ae 20")
+
+# FS / GS and address-size override (mov rax, fs:[0]; mov rcx, gs:[8]; mov edx, [eax])
+e = Env([0x64, 0x48, 0x8B, 0x04, 0x25, 0, 0, 0, 0, 0x65, 0x48, 0x8B, 0x0C, 0x25, 8, 0, 0, 0, 0x67, 0x8B, 0x10])
+e.cpu.fs_base = DATA
+e.cpu.gs_base = DATA
+e.m.store(DATA, 8, 111)
+e.m.store(DATA + 8, 8, 222)
+check("fs", e.step() == TU_OK and e.cpu.regs[0] == 111)
+check("gs", e.step() == TU_OK and e.cpu.regs[1] == 222)
+e.cpu.regs[0] = DATA + 4294967296
+check("addr32", e.step() == TU_OK and e.cpu.regs[2] == 111)
+# lea ignores the segment base (lea rax, fs:[rcx+4])
+e = Env([0x64, 0x48, 0x8D, 0x41, 0x04])
+e.cpu.fs_base = DATA
+e.cpu.regs[1] = 10
+check("lea seg", e.step() == TU_OK and e.cpu.regs[0] == 14)
+
+# RIP-relative is relative to the next instruction, also with a trailing immediate
+# mov dword [rip+X], 0x11223344  (10 bytes) then mov eax, [rip+Y]
+e = Env([0xC7, 0x05, 0xF6, 0xFF, 0x3F, 0x00, 0x44, 0x33, 0x22, 0x11, 0x8B, 0x05, 0xF0, 0xFF, 0x3F, 0x00])
+check("rip store", e.step() == TU_OK and e.m.load(DATA, 4) == 287454020)
+check("rip load", e.step() == TU_OK and e.cpu.regs[0] == 287454020 and e.cpu.insns == 2)
+
+# rep stosb that faults keeps the completed iterations
+e = Env([0xF3, 0xAA])
+e.cpu.regs[7] = DATA + 4094
+e.cpu.regs[1] = 5
+e.cpu.regs[0] = 65
+check("rep fault", e.step() == TU_FAULT_PAGE and e.cpu.regs[1] == 3 and e.cpu.regs[7] == DATA + 4096 and e.cpu.rip == CODE)
+check("rep progress", e.m.load(DATA + 4094, 2) == 16705 and e.cpu.fault_addr == DATA + 4096)
+
+# loop: add eax, ecx; loop -4; then tu_run stops on the syscall
+e = Env([0x01, 0xC8, 0xE2, 0xFC, 0x0F, 0x05])
+e.cpu.regs[1] = 100
+check("tu_run syscall", tu_run(e.cpu, e.m, 1000) == TU_SYSCALL and e.cpu.regs[0] == 5050 and e.cpu.insns == 201)
+e = Env([0xEB, 0xFE])
+check("tu_run limit", tu_run(e.cpu, e.m, 10) == TU_LIMIT and e.cpu.insns == 10 and e.cpu.rip == CODE)
+
+# mul/idiv with 64-bit sign-bit operands
+e = Env([0x48, 0xF7, 0xE1])
+e.cpu.regs[0] = -1
+e.cpu.regs[1] = -1
+check("mul max", e.step() == TU_OK and e.cpu.regs[0] == 1 and e.cpu.regs[2] == -2 and e.cpu.cf and e.cpu.of)
+# (2^64 * 1 + 0) / 3 needs the full 128-bit dividend
+e = Env([0x48, 0xF7, 0xF1])
+e.cpu.regs[2] = 1
+e.cpu.regs[1] = 3
+check("div 128", e.step() == TU_OK and e.cpu.regs[0] == 6148914691236517205 and e.cpu.regs[2] == 1)
+
+print("interp checks " + str(total) + " failures " + str(failures))

@@ -1,0 +1,816 @@
+"""Socket host layer, windows backend (Winsock 2). Contract: tigruniversal/docs/THREADS_NET.md.
+
+Import `tu_sock`, not this module. A handle is an index into the table below, never a SOCKET. All
+sockets are non-blocking and not inheritable. Errors are negative Linux errno values. Behaviour
+follows Linux where Winsock differs:
+  - SO_REUSEADDR is never passed to Winsock (there it allows taking over a port in use). A socket
+    without the guest's SO_REUSEADDR is bound with SO_EXCLUSIVEADDRUSE.
+  - IPv6 sockets start with IPV6_V6ONLY off.
+  - SHUT_RD is kept here: Winsock would reset the connection when more data arrives.
+  - a peer's close reads as POLL_IN, not POLL_HUP.
+
+FFI declarations follow tigr_net (tigr_net/windows/sys.tg, MIT or Apache-2.0); the code is new.
+"""
+import mem
+
+from tigruniversal.tu_host_api import TuSockAddr, TU_SOCK_IP4, TU_SOCK_IP6, TU_SOCK_STREAM, TU_SOCK_DGRAM, TU_POLL_IN, TU_POLL_OUT, TU_POLL_ERR, TU_POLL_HUP
+
+
+@extern("C", dll="ws2_32.dll", name="WSAStartup")
+def tu_ws_startup(version: u16, data: int) -> i32:
+    pass
+
+@extern("C", dll="ws2_32.dll", name="WSAGetLastError")
+def tu_ws_last_error() -> i32:
+    pass
+
+@extern("C", dll="ws2_32.dll", name="WSASocketW")
+def tu_ws_socket(af: i32, kind: i32, proto: i32, info: int, group: u32, flags: u32) -> int:
+    pass
+
+@extern("C", dll="ws2_32.dll", name="closesocket")
+def tu_ws_close(s: int) -> i32:
+    pass
+
+@extern("C", dll="ws2_32.dll", name="ioctlsocket")
+def tu_ws_ioctl(s: int, command: u32, argument: int) -> i32:
+    pass
+
+@extern("C", dll="ws2_32.dll", name="WSAIoctl")
+def tu_ws_wsaioctl(s: int, code: u32, input: int, input_size: u32, output: int, output_size: u32, returned: int, overlapped: int, routine: int) -> i32:
+    pass
+
+@extern("C", dll="ws2_32.dll", name="connect")
+def tu_ws_connect(s: int, address: int, size: i32) -> i32:
+    pass
+
+@extern("C", dll="ws2_32.dll", name="bind")
+def tu_ws_bind(s: int, address: int, size: i32) -> i32:
+    pass
+
+@extern("C", dll="ws2_32.dll", name="listen")
+def tu_ws_listen(s: int, backlog: i32) -> i32:
+    pass
+
+@extern("C", dll="ws2_32.dll", name="accept")
+def tu_ws_accept(s: int, address: int, size: int) -> int:
+    pass
+
+@extern("C", dll="ws2_32.dll", name="send")
+def tu_ws_send(s: int, buffer: int, count: i32, flags: i32) -> i32:
+    pass
+
+@extern("C", dll="ws2_32.dll", name="recv")
+def tu_ws_recv(s: int, buffer: int, count: i32, flags: i32) -> i32:
+    pass
+
+@extern("C", dll="ws2_32.dll", name="sendto")
+def tu_ws_sendto(s: int, buffer: int, count: i32, flags: i32, address: int, size: i32) -> i32:
+    pass
+
+@extern("C", dll="ws2_32.dll", name="recvfrom")
+def tu_ws_recvfrom(s: int, buffer: int, count: i32, flags: i32, address: int, size: int) -> i32:
+    pass
+
+@extern("C", dll="ws2_32.dll", name="getsockname")
+def tu_ws_getsockname(s: int, address: int, size: int) -> i32:
+    pass
+
+@extern("C", dll="ws2_32.dll", name="getpeername")
+def tu_ws_getpeername(s: int, address: int, size: int) -> i32:
+    pass
+
+@extern("C", dll="ws2_32.dll", name="setsockopt")
+def tu_ws_setsockopt(s: int, level: i32, name: i32, value: int, size: i32) -> i32:
+    pass
+
+@extern("C", dll="ws2_32.dll", name="getsockopt")
+def tu_ws_getsockopt(s: int, level: i32, name: i32, value: int, size: int) -> i32:
+    pass
+
+@extern("C", dll="ws2_32.dll", name="shutdown")
+def tu_ws_shutdown(s: int, how: i32) -> i32:
+    pass
+
+@extern("C", dll="ws2_32.dll", name="WSAPoll")
+def tu_ws_poll(fds: int, count: u32, timeout: i32) -> i32:
+    pass
+
+@extern("C", dll="ws2_32.dll", name="select")
+def tu_ws_select(count: i32, read: int, write: int, error: int, timeout: int) -> i32:
+    pass
+
+@extern("C", dll="kernel32.dll", name="SetHandleInformation")
+def tu_ws_handle_information(handle: int, mask: u32, flags: u32) -> i32:
+    pass
+
+@extern("C", dll="kernel32.dll", name="Sleep")
+def tu_ws_sleep(milliseconds: u32) -> None:
+    pass
+
+@extern("C", dll="kernel32.dll", name="GetTickCount64")
+def tu_ws_ticks() -> int:
+    pass
+
+
+# Socket states.
+tu_sw_new: int = 0
+tu_sw_connecting: int = 1
+tu_sw_connected: int = 2
+tu_sw_listening: int = 3
+tu_sw_failed: int = 4
+
+# One entry per handle in each list; tu_sw_fd is -1 for a free entry.
+tu_sw_fd: list[int] = []
+tu_sw_family: list[int] = []
+tu_sw_kind: list[int] = []
+tu_sw_state: list[int] = []
+tu_sw_pending: list[int] = []      # Linux errno not yet reported
+tu_sw_bound: list[bool] = []
+tu_sw_reuse: list[bool] = []
+tu_sw_rd_shut: list[bool] = []
+tu_sw_wr_shut: list[bool] = []
+tu_sw_unconfirmed: list[bool] = []  # a finished connect that connect() has not yet answered with 0
+
+# Scratch block: sockaddr 0 (128), length 128, int value 136, returned 144, fd_set write 152 (16),
+# fd_set error 168 (16), timeval 184 (8), WSAPOLLFD 192 (16), WSADATA 256 (512), peek 1024 (65536).
+tu_sw_state_block: list[int] = [0, 0, 0]      # block, poll array, its capacity
+
+
+def tu_sw_scratch() -> int:
+    """The scratch block; the first call also starts Winsock. 0 when that failed."""
+    if tu_sw_state_block[0] == 0:
+        block: int = mem.alloc(66560)
+        if int(tu_ws_startup(u16(514), block + 256)) != 0:
+            mem.free(block)
+            return 0
+        tu_sw_state_block[0] = block
+    return tu_sw_state_block[0]
+
+
+def tu_sw_map(code: int) -> int:
+    """The Linux errno (positive) of a Winsock error."""
+    if code >= 10036 and code <= 10061:
+        # 10036..10061: EINPROGRESS .. ECONNREFUSED
+        table: list[int] = [115, 114, 88, 89, 90, 91, 92, 93, 94, 95, 96, 97, 98, 99, 100, 101, 102, 103, 104, 105, 106, 107, 32, 109, 110, 111]
+        return table[code - 10036]
+    if code == 10035:
+        return 11
+    if code == 10004:
+        return 4
+    if code == 10009:
+        return 9
+    if code == 10013:
+        return 13
+    if code == 10014:
+        return 14
+    if code == 10022:
+        return 22
+    if code == 10024:
+        return 24
+    if code == 10064:
+        return 112
+    if code == 10065:
+        return 113
+    return 5
+
+
+def tu_sw_error() -> int:
+    return -tu_sw_map(int(tu_ws_last_error()))
+
+
+def tu_sw_valid(h: int) -> bool:
+    return h >= 0 and h < len(tu_sw_fd) and tu_sw_fd[h] != -1
+
+
+def tu_sw_add(fd: int, family: int, kind: int, state: int) -> int:
+    h: int = 0
+    while h < len(tu_sw_fd) and tu_sw_fd[h] != -1:
+        h += 1
+    if h == len(tu_sw_fd):
+        tu_sw_fd.append(-1)
+        tu_sw_family.append(0)
+        tu_sw_kind.append(0)
+        tu_sw_state.append(0)
+        tu_sw_pending.append(0)
+        tu_sw_bound.append(False)
+        tu_sw_reuse.append(False)
+        tu_sw_rd_shut.append(False)
+        tu_sw_wr_shut.append(False)
+        tu_sw_unconfirmed.append(False)
+    tu_sw_fd[h] = fd
+    tu_sw_family[h] = family
+    tu_sw_kind[h] = kind
+    tu_sw_state[h] = state
+    tu_sw_pending[h] = 0
+    tu_sw_bound[h] = False
+    tu_sw_reuse[h] = False
+    tu_sw_rd_shut[h] = False
+    tu_sw_wr_shut[h] = False
+    tu_sw_unconfirmed[h] = False
+    return h
+
+
+def tu_sw_set_int(fd: int, level: int, name: int, value: int) -> int:
+    s: int = tu_sw_scratch()
+    mem.write_i32(s + 136, value)
+    if int(tu_ws_setsockopt(fd, i32(level), i32(name), s + 136, i32(4))) != 0:
+        return tu_sw_error()
+    return 0
+
+
+def tu_sw_prepare(fd: int) -> int:
+    """Non-blocking and not inheritable."""
+    s: int = tu_sw_scratch()
+    tu_ws_handle_information(fd, u32(1), u32(0))
+    mem.write_u32(s + 136, 1)
+    if int(tu_ws_ioctl(fd, u32(2147772030), s + 136)) != 0:      # FIONBIO
+        return tu_sw_error()
+    return 0
+
+
+def tu_sw_udp_reports(fd: int, on: bool) -> None:
+    """SIO_UDP_CONNRESET: whether an ICMP "port unreachable" becomes a receive error."""
+    s: int = tu_sw_scratch()
+    mem.write_u32(s + 136, 1 if on else 0)
+    tu_ws_wsaioctl(fd, u32(2550136844), s + 136, u32(4), 0, u32(0), s + 144, 0, 0)
+
+
+def host_sock_open(family: int, kind: int) -> int:
+    if family != TU_SOCK_IP4 and family != TU_SOCK_IP6:
+        return -97
+    if kind != TU_SOCK_STREAM and kind != TU_SOCK_DGRAM:
+        return -22
+    if tu_sw_scratch() == 0:
+        return -100
+    af: int = 2 if family == TU_SOCK_IP4 else 23
+    proto: int = 6 if kind == TU_SOCK_STREAM else 17
+    # WSA_FLAG_OVERLAPPED | WSA_FLAG_NO_HANDLE_INHERIT
+    fd: int = tu_ws_socket(i32(af), i32(kind), i32(proto), 0, u32(0), u32(129))
+    if fd == -1:
+        return tu_sw_error()
+    status: int = tu_sw_prepare(fd)
+    if status < 0:
+        tu_ws_close(fd)
+        return status
+    if family == TU_SOCK_IP6:
+        tu_sw_set_int(fd, 41, 27, 0)
+    if kind == TU_SOCK_DGRAM:
+        tu_sw_udp_reports(fd, False)
+    return tu_sw_add(fd, family, kind, tu_sw_new)
+
+
+def host_sock_close(h: int) -> int:
+    if not tu_sw_valid(h):
+        return -9
+    fd: int = tu_sw_fd[h]
+    tu_sw_fd[h] = -1
+    if int(tu_ws_close(fd)) != 0:
+        return tu_sw_error()
+    return 0
+
+
+def tu_sw_put_address(addr: TuSockAddr) -> int:
+    """Write the sockaddr at the start of the scratch block; returns its size."""
+    s: int = tu_sw_scratch()
+    mem.fill(s, 0, 28)
+    v4: bool = addr.family == TU_SOCK_IP4
+    mem.write_u16(s, 2 if v4 else 23)
+    mem.write_u8(s + 2, (addr.port >> 8) & 255)
+    mem.write_u8(s + 3, addr.port & 255)
+    at: int = s + 4 if v4 else s + 8
+    size: int = 4 if v4 else 16
+    i: int = 0
+    while i < size and i < len(addr.ip):
+        mem.write_u8(at + i, addr.ip[i] & 255)
+        i += 1
+    return 16 if v4 else 28
+
+
+def tu_sw_get_address(out: TuSockAddr) -> None:
+    """Read the sockaddr at the start of the scratch block."""
+    s: int = tu_sw_scratch()
+    v4: bool = mem.read_u16(s) == 2
+    out.family = TU_SOCK_IP4 if v4 else TU_SOCK_IP6
+    out.port = (mem.read_u8(s + 2) << 8) | mem.read_u8(s + 3)
+    at: int = s + 4 if v4 else s + 8
+    size: int = 4 if v4 else 16
+    ip: list[int] = []
+    i: int = 0
+    while i < size:
+        ip.append(mem.read_u8(at + i))
+        i += 1
+    out.ip = ip
+
+
+def tu_sw_socket_error(fd: int) -> int:
+    """SO_ERROR as a Linux errno (positive), 0 when there is none."""
+    s: int = tu_sw_scratch()
+    mem.write_i32(s + 128, 4)
+    mem.write_i32(s + 136, 0)
+    if int(tu_ws_getsockopt(fd, i32(65535), i32(4103), s + 136, s + 128)) != 0:
+        return 0
+    code: int = mem.read_i32(s + 136)
+    if code == 0:
+        return 0
+    return tu_sw_map(code)
+
+
+def tu_sw_progress(h: int) -> None:
+    """Find out whether a pending connect has ended. Winsock reports a failure in the error set of
+    select; WSAPoll does not report it before Windows 10 2004."""
+    if tu_sw_state[h] != tu_sw_connecting:
+        return
+    s: int = tu_sw_scratch()
+    mem.write_u32(s + 152, 1)
+    mem.write_u64(s + 160, tu_sw_fd[h])
+    mem.write_u32(s + 168, 1)
+    mem.write_u64(s + 176, tu_sw_fd[h])
+    mem.write_u64(s + 184, 0)
+    if int(tu_ws_select(i32(0), 0, s + 152, s + 168, s + 184)) <= 0:
+        return
+    if mem.read_u32(s + 168) != 0:
+        code: int = tu_sw_socket_error(tu_sw_fd[h])
+        tu_sw_pending[h] = code if code != 0 else 111
+        tu_sw_state[h] = tu_sw_failed
+    elif mem.read_u32(s + 152) != 0:
+        tu_sw_state[h] = tu_sw_connected
+        tu_sw_unconfirmed[h] = True
+
+
+def tu_sw_take_pending(h: int) -> int:
+    code: int = tu_sw_pending[h]
+    tu_sw_pending[h] = 0
+    return -code
+
+
+def host_sock_connect(h: int, addr: TuSockAddr) -> int:
+    if not tu_sw_valid(h):
+        return -9
+    if addr.family != tu_sw_family[h]:
+        return -97
+    stream: bool = tu_sw_kind[h] == TU_SOCK_STREAM
+    if stream:
+        tu_sw_progress(h)
+        if tu_sw_state[h] == tu_sw_connecting:
+            return -114
+        if tu_sw_unconfirmed[h]:
+            # As on Linux: the first connect() after the handshake succeeds.
+            tu_sw_unconfirmed[h] = False
+            return 0
+        if tu_sw_state[h] == tu_sw_failed and tu_sw_pending[h] != 0:
+            return tu_sw_take_pending(h)
+        if tu_sw_state[h] == tu_sw_connected or tu_sw_state[h] == tu_sw_listening:
+            return -106
+    size: int = tu_sw_put_address(addr)
+    if int(tu_ws_connect(tu_sw_fd[h], tu_sw_scratch(), i32(size))) == 0:
+        tu_sw_state[h] = tu_sw_connected
+    else:
+        code: int = int(tu_ws_last_error())
+        if code != 10035:
+            return -tu_sw_map(code)
+        tu_sw_state[h] = tu_sw_connecting
+    tu_sw_bound[h] = True
+    if not stream:
+        tu_sw_udp_reports(tu_sw_fd[h], True)
+    return 0 if tu_sw_state[h] == tu_sw_connected else -115
+
+
+def host_sock_bind(h: int, addr: TuSockAddr) -> int:
+    if not tu_sw_valid(h):
+        return -9
+    if addr.family != tu_sw_family[h]:
+        return -97
+    if tu_sw_bound[h]:
+        return -22
+    if not tu_sw_reuse[h]:
+        tu_sw_set_int(tu_sw_fd[h], 65535, -5, 1)          # SO_EXCLUSIVEADDRUSE
+    size: int = tu_sw_put_address(addr)
+    if int(tu_ws_bind(tu_sw_fd[h], tu_sw_scratch(), i32(size))) != 0:
+        code: int = int(tu_ws_last_error())
+        # WSAEACCES above the reserved ports: another socket holds the port exclusively.
+        if code == 10013 and addr.port >= 1024:
+            return -98
+        return -tu_sw_map(code)
+    tu_sw_bound[h] = True
+    return 0
+
+
+def host_sock_listen(h: int, backlog: int) -> int:
+    if not tu_sw_valid(h):
+        return -9
+    if tu_sw_kind[h] != TU_SOCK_STREAM:
+        return -95
+    if tu_sw_state[h] == tu_sw_listening:
+        return 0
+    if tu_sw_state[h] != tu_sw_new:
+        return -22
+    if not tu_sw_bound[h]:
+        # Linux binds an unbound socket to a free port; Winsock refuses.
+        any: TuSockAddr = TuSockAddr()
+        any.family = tu_sw_family[h]
+        status: int = host_sock_bind(h, any)
+        if status < 0:
+            return status
+    depth: int = 2147483647 if backlog < 0 else max(1, min(backlog, 2147483647))
+    if int(tu_ws_listen(tu_sw_fd[h], i32(depth))) != 0:
+        return tu_sw_error()
+    tu_sw_state[h] = tu_sw_listening
+    return 0
+
+
+def host_sock_accept(h: int, peer: TuSockAddr) -> int:
+    """A new handle; `peer` receives the remote address."""
+    if not tu_sw_valid(h):
+        return -9
+    if tu_sw_kind[h] != TU_SOCK_STREAM:
+        return -95
+    if tu_sw_state[h] != tu_sw_listening:
+        return -22
+    s: int = tu_sw_scratch()
+    mem.write_i32(s + 128, 128)
+    fd: int = tu_ws_accept(tu_sw_fd[h], s, s + 128)
+    if fd == -1:
+        return tu_sw_error()
+    tu_sw_get_address(peer)
+    status: int = tu_sw_prepare(fd)
+    if status < 0:
+        tu_ws_close(fd)
+        return status
+    out: int = tu_sw_add(fd, tu_sw_family[h], TU_SOCK_STREAM, tu_sw_connected)
+    tu_sw_bound[out] = True
+    return out
+
+
+def tu_sw_before_io(h: int, count: int) -> int:
+    """0 when the transfer may be tried, else the negative errno."""
+    if not tu_sw_valid(h):
+        return -9
+    if count < 0:
+        return -22
+    tu_sw_progress(h)
+    if tu_sw_pending[h] != 0:
+        return tu_sw_take_pending(h)
+    if tu_sw_kind[h] == TU_SOCK_STREAM and tu_sw_state[h] == tu_sw_connecting:
+        return -11
+    return 0
+
+
+def tu_sw_send_error(h: int) -> int:
+    code: int = int(tu_ws_last_error())
+    if tu_sw_kind[h] == TU_SOCK_STREAM:
+        if code == 10057 and (tu_sw_state[h] == tu_sw_failed or tu_sw_wr_shut[h]):
+            return -32
+        if code == 10053:
+            return -104
+    else:
+        if code == 10057:
+            return -89          # EDESTADDRREQ
+        if code == 10054:
+            return -111
+    return -tu_sw_map(code)
+
+
+def host_sock_send(h: int, buf: int, count: int) -> int:
+    status: int = tu_sw_before_io(h, count)
+    if status < 0:
+        return status
+    if tu_sw_wr_shut[h]:
+        return -32
+    sent: int = int(tu_ws_send(tu_sw_fd[h], buf, i32(min(count, 1073741824)), i32(0)))
+    if sent < 0:
+        return tu_sw_send_error(h)
+    return sent
+
+
+def host_sock_sendto(h: int, buf: int, count: int, addr: TuSockAddr) -> int:
+    status: int = tu_sw_before_io(h, count)
+    if status < 0:
+        return status
+    if tu_sw_wr_shut[h]:
+        return -32
+    # A stream socket ignores the address.
+    if tu_sw_kind[h] == TU_SOCK_STREAM:
+        return host_sock_send(h, buf, count)
+    if addr.family != tu_sw_family[h]:
+        return -97
+    size: int = tu_sw_put_address(addr)
+    sent: int = int(tu_ws_sendto(tu_sw_fd[h], buf, i32(min(count, 1073741824)), i32(0), tu_sw_scratch(), i32(size)))
+    if sent < 0:
+        return tu_sw_send_error(h)
+    tu_sw_bound[h] = True
+    return sent
+
+
+def tu_sw_receive(h: int, buf: int, count: int, peek: bool, from_size: int) -> int:
+    """recvfrom into `buf`; the sender goes to the scratch block when `from_size` is not 0."""
+    stream: bool = tu_sw_kind[h] == TU_SOCK_STREAM
+    if stream and count == 0:
+        return 0
+    s: int = tu_sw_scratch()
+    address: int = s if from_size != 0 else 0
+    flags: int = 2 if peek else 0
+    got: int = int(tu_ws_recvfrom(tu_sw_fd[h], buf, i32(min(count, 1073741824)), i32(flags), address, from_size))
+    if got >= 0:
+        return got
+    code: int = int(tu_ws_last_error())
+    if code == 10040:           # a longer datagram was cut to `count`
+        return count
+    if code == 10058:
+        return 0
+    if code == 10035 and tu_sw_rd_shut[h]:
+        return 0
+    if stream and code == 10053:
+        return -104
+    if not stream and code == 10054:
+        return -111
+    return -tu_sw_map(code)
+
+
+def host_sock_recv(h: int, buf: int, count: int, peek: bool) -> int:
+    """Bytes received, 0 at the end of the stream."""
+    status: int = tu_sw_before_io(h, count)
+    if status < 0:
+        return status
+    if tu_sw_kind[h] == TU_SOCK_STREAM and tu_sw_state[h] != tu_sw_connected:
+        return -107
+    return tu_sw_receive(h, buf, count, peek, 0)
+
+
+def host_sock_recvfrom(h: int, buf: int, count: int, peek: bool, peer: TuSockAddr) -> int:
+    """As host_sock_recv; `peer` receives a datagram's sender and is left alone for a stream."""
+    status: int = tu_sw_before_io(h, count)
+    if status < 0:
+        return status
+    if tu_sw_kind[h] == TU_SOCK_STREAM:
+        return host_sock_recv(h, buf, count, peek)
+    s: int = tu_sw_scratch()
+    mem.fill(s, 0, 28)
+    mem.write_i32(s + 128, 128)
+    got: int = tu_sw_receive(h, buf, count, peek, s + 128)
+    if got >= 0 and mem.read_u16(s) != 0:
+        tu_sw_get_address(peer)
+    return got
+
+
+def host_sock_shutdown(h: int, how: int) -> int:
+    """`how` 0 = read, 1 = write, 2 = both."""
+    if not tu_sw_valid(h):
+        return -9
+    if how < 0 or how > 2:
+        return -22
+    tu_sw_progress(h)
+    if tu_sw_state[h] != tu_sw_connected:
+        return -107
+    if how != 0:
+        if int(tu_ws_shutdown(tu_sw_fd[h], i32(1))) != 0:
+            return tu_sw_error()
+        tu_sw_wr_shut[h] = True
+    if how != 1:
+        tu_sw_rd_shut[h] = True
+    return 0
+
+
+def host_sock_name(h: int, peer: bool, out: TuSockAddr) -> int:
+    if not tu_sw_valid(h):
+        return -9
+    tu_sw_progress(h)
+    s: int = tu_sw_scratch()
+    mem.write_i32(s + 128, 128)
+    if peer:
+        if tu_sw_state[h] != tu_sw_connected:
+            return -107
+        if int(tu_ws_getpeername(tu_sw_fd[h], s, s + 128)) != 0:
+            return tu_sw_error()
+    elif int(tu_ws_getsockname(tu_sw_fd[h], s, s + 128)) != 0:
+        code: int = int(tu_ws_last_error())
+        if code != 10022:
+            return -tu_sw_map(code)
+        # Not bound yet: Linux answers with the zero address.
+        mem.fill(s, 0, 28)
+        mem.write_u16(s, 2 if tu_sw_family[h] == TU_SOCK_IP4 else 23)
+    tu_sw_get_address(out)
+    return 0
+
+
+def host_sock_setopt(h: int, level: int, name: int, value: int) -> int:
+    """`level` and `name` are Linux numbers, `value` an int option.
+
+    Applied: SOL_SOCKET(1) SO_REUSEADDR(2), SO_BROADCAST(6), SO_SNDBUF(7), SO_RCVBUF(8),
+    SO_KEEPALIVE(9); IPPROTO_IP(0) IP_TTL(2); IPPROTO_TCP(6) TCP_NODELAY(1), TCP_KEEPIDLE(4),
+    TCP_KEEPINTVL(5), TCP_KEEPCNT(6); IPPROTO_IPV6(41) IPV6_V6ONLY(26).
+    Accepted without effect: SO_PRIORITY(12), SO_REUSEPORT(15), IP_TOS(1), TCP_CORK(3),
+    TCP_QUICKACK(12). Everything else is -ENOPROTOOPT."""
+    if not tu_sw_valid(h):
+        return -9
+    fd: int = tu_sw_fd[h]
+    number: int = max(-2147483648, min(value, 2147483647))
+    flag: int = 1 if value != 0 else 0
+    if level == 1:
+        if name == 2:
+            tu_sw_reuse[h] = value != 0
+            return 0
+        if name == 6:
+            # Linux accepts it on a stream socket, Winsock does not.
+            if tu_sw_kind[h] == TU_SOCK_STREAM:
+                return 0
+            return tu_sw_set_int(fd, 65535, 32, flag)
+        if name == 7:
+            return tu_sw_set_int(fd, 65535, 4097, max(4608, number))
+        if name == 8:
+            return tu_sw_set_int(fd, 65535, 4098, max(2304, number))
+        if name == 9:
+            return tu_sw_set_int(fd, 65535, 8, flag)
+        if name == 12 or name == 15:
+            return 0
+        if name == 13:
+            # struct linger is two u_short: l_onoff, l_linger.
+            packed: int = 0 if value < 0 else 1 | (min(value, 65535) << 16)
+            return tu_sw_set_int(fd, 65535, 128, packed)
+    elif level == 0:
+        if name == 2:
+            return tu_sw_set_int(fd, 0, 4, number)
+        if name == 1:
+            return 0
+    elif level == 6 and tu_sw_kind[h] == TU_SOCK_STREAM:
+        if name == 1:
+            return tu_sw_set_int(fd, 6, 1, flag)
+        if name == 4:
+            return tu_sw_set_int(fd, 6, 3, number)
+        if name == 5:
+            return tu_sw_set_int(fd, 6, 17, number)
+        if name == 6:
+            return tu_sw_set_int(fd, 6, 16, number)
+        if name == 3 or name == 12:
+            return 0
+    elif level == 41 and name == 26 and tu_sw_family[h] == TU_SOCK_IP6:
+        if tu_sw_bound[h]:
+            return -22
+        return tu_sw_set_int(fd, 41, 27, flag)
+    return -92
+
+
+def host_sock_error(h: int) -> int:
+    """The pending error as SO_ERROR reports it: 0 or a negative errno, cleared by the call."""
+    if not tu_sw_valid(h):
+        return -9
+    tu_sw_progress(h)
+    if tu_sw_kind[h] == TU_SOCK_DGRAM and tu_sw_state[h] == tu_sw_connected:
+        tu_sw_probe_datagram(h)
+    if tu_sw_pending[h] != 0:
+        return tu_sw_take_pending(h)
+    # Winsock keeps the code of a failed connect; it has been reported once already.
+    if tu_sw_state[h] == tu_sw_failed or tu_sw_state[h] == tu_sw_connecting:
+        return 0
+    return -tu_sw_socket_error(tu_sw_fd[h])
+
+
+def tu_sw_probe_datagram(h: int) -> None:
+    """Move a "port unreachable" report of a connected UDP socket into the pending error."""
+    s: int = tu_sw_scratch()
+    if int(tu_ws_recv(tu_sw_fd[h], s + 1024, i32(65536), i32(2))) < 0:
+        if int(tu_ws_last_error()) == 10054:
+            # A peek leaves the report queued; a plain receive takes it.
+            tu_ws_recv(tu_sw_fd[h], s + 1024, i32(65536), i32(0))
+            tu_sw_pending[h] = 111
+
+
+def host_sock_available(h: int) -> int:
+    """Bytes that can be read now; for UDP the size of the next datagram."""
+    if not tu_sw_valid(h):
+        return -9
+    if tu_sw_state[h] == tu_sw_listening:
+        return -22
+    s: int = tu_sw_scratch()
+    if tu_sw_kind[h] == TU_SOCK_DGRAM:
+        # FIONREAD counts every queued datagram on Windows.
+        got: int = int(tu_ws_recv(tu_sw_fd[h], s + 1024, i32(65536), i32(2)))
+        if got >= 0:
+            return got
+        if int(tu_ws_last_error()) == 10054:
+            # A peek leaves the report queued; a plain receive takes it.
+            tu_ws_recv(tu_sw_fd[h], s + 1024, i32(65536), i32(0))
+            tu_sw_pending[h] = 111
+        return 0
+    mem.write_u32(s + 136, 0)
+    if int(tu_ws_ioctl(tu_sw_fd[h], u32(1074030207), s + 136)) != 0:      # FIONREAD
+        return tu_sw_error()
+    return mem.read_u32(s + 136)
+
+
+def tu_sw_wanted(events: int) -> int:
+    """WSAPoll request bits: POLLRDNORM 256, POLLWRNORM 16."""
+    out: int = 0
+    if (events & TU_POLL_IN) != 0:
+        out = out | 256
+    if (events & TU_POLL_OUT) != 0:
+        out = out | 16
+    return out
+
+
+def host_sock_poll(h: int, events: int) -> int:
+    """The TU_POLL_* bits ready now; ERR and HUP are reported whether asked for or not."""
+    if not tu_sw_valid(h):
+        return TU_POLL_ERR
+    tu_sw_progress(h)
+    asked: int = events & (TU_POLL_IN | TU_POLL_OUT)
+    if tu_sw_kind[h] == TU_SOCK_STREAM:
+        state: int = tu_sw_state[h]
+        if state == tu_sw_new:
+            return (events & TU_POLL_OUT) | TU_POLL_HUP
+        if state == tu_sw_connecting:
+            return 0
+        if state == tu_sw_failed:
+            if tu_sw_pending[h] != 0:
+                return asked | TU_POLL_ERR | TU_POLL_HUP
+            return asked | TU_POLL_HUP
+    s: int = tu_sw_scratch()
+    mem.write_u64(s + 192, tu_sw_fd[h])
+    mem.write_u16(s + 200, tu_sw_wanted(events))
+    mem.write_u16(s + 202, 0)
+    ready: int = 0
+    if int(tu_ws_poll(s + 192, u32(1), i32(0))) > 0:
+        ready = mem.read_u16(s + 202)
+    out: int = 0
+    if (ready & 768) != 0:
+        out = out | (events & TU_POLL_IN)
+    if (ready & 16) != 0:
+        out = out | (events & TU_POLL_OUT)
+    if tu_sw_kind[h] == TU_SOCK_DGRAM:
+        if tu_sw_state[h] == tu_sw_connected and (ready & 769) != 0:
+            tu_sw_probe_datagram(h)
+        if tu_sw_pending[h] != 0:
+            out = out | asked | TU_POLL_ERR
+        return out
+    if (ready & 1) != 0:                          # POLLERR: reset
+        out = out | asked | TU_POLL_ERR | TU_POLL_HUP
+    elif (ready & 2) != 0:                        # POLLHUP: the peer closed
+        out = out | asked
+        if tu_sw_wr_shut[h]:
+            out = out | TU_POLL_HUP
+    if tu_sw_rd_shut[h]:
+        out = out | (events & TU_POLL_IN)
+        if tu_sw_wr_shut[h]:
+            out = out | TU_POLL_HUP
+    return out
+
+
+def tu_sw_poll_array(count: int) -> int:
+    if count > tu_sw_state_block[2]:
+        capacity: int = max(64, tu_sw_state_block[2])
+        while capacity < count:
+            capacity *= 2
+        if tu_sw_state_block[1] != 0:
+            mem.free(tu_sw_state_block[1])
+        tu_sw_state_block[1] = mem.alloc(capacity * 16)
+        tu_sw_state_block[2] = capacity
+    return tu_sw_state_block[1]
+
+
+def host_sock_wait(handles: list[int], events: list[int], timeout_ms: int) -> int:
+    """Sleep until a handle is ready (see host_sock_poll) or `timeout_ms` passed (negative: no
+    limit). Returns the number of ready handles, 0 on timeout."""
+    count: int = len(handles)
+    if count == 0:
+        if timeout_ms > 0:
+            tu_ws_sleep(u32(min(timeout_ms, 2147483647)))
+        return 0
+    deadline: int = -1
+    if timeout_ms >= 0:
+        deadline = int(tu_ws_ticks()) + timeout_ms
+    woken: bool = False
+    while True:
+        ready: int = 0
+        connecting: bool = False
+        i: int = 0
+        while i < count:
+            if host_sock_poll(handles[i], events[i]) != 0:
+                ready += 1
+            elif tu_sw_state[handles[i]] == tu_sw_connecting:
+                connecting = True
+            i += 1
+        if ready > 0:
+            return ready
+        left: int = -1
+        if deadline >= 0:
+            left = deadline - int(tu_ws_ticks())
+            if left <= 0:
+                return 0
+            left = min(left, 2147483647)
+        if woken:
+            # WSAPoll saw something that is not an event for the caller: do not spin.
+            tu_ws_sleep(u32(10 if left < 0 else min(left, 10)))
+        # A failed connect may not wake WSAPoll (tu_sw_progress): look again shortly.
+        if connecting and (left < 0 or left > 50):
+            left = 50
+        array: int = tu_sw_poll_array(count)
+        i = 0
+        while i < count:
+            mem.write_u64(array + 16 * i, tu_sw_fd[handles[i]])
+            mem.write_u16(array + 16 * i + 8, tu_sw_wanted(events[i]))
+            mem.write_u16(array + 16 * i + 10, 0)
+            i += 1
+        result: int = int(tu_ws_poll(array, u32(count), i32(left)))
+        if result < 0:
+            return tu_sw_error()
+        woken = result > 0

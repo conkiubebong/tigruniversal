@@ -1,0 +1,119 @@
+"""FP/SIMD behaviour a guest program cannot compare with native output: faults, precise state and
+the refusals. Values are covered by tests\\fp\\*.c."""
+import sys
+
+from tigruniversal.tu_types import TuCpu, TU_OK, TU_FAULT_PAGE, TU_FAULT_UNDEF, TU_FAULT_GP, TU_PROT_R, TU_PROT_W, TU_PROT_X
+from tigruniversal.tu_gmem import TuMem
+from tigruniversal.tu_interp import tu_step
+
+CODE: int = 4194304
+DATA: int = 8388608
+
+
+def check(name: str, ok: bool) -> None:
+    global failures, total
+    total += 1
+    if not ok:
+        print("FAIL " + name)
+        failures += 1
+
+
+class Env:
+    m: TuMem
+    cpu: TuCpu
+
+    def __init__(self, code: list[int]) -> None:
+        self.m = TuMem()
+        self.cpu = TuCpu()
+        self.m.map(CODE, 4096, TU_PROT_R | TU_PROT_X)
+        self.m.map(DATA, 4096, TU_PROT_R | TU_PROT_W)
+        self.m.write_bytes(CODE, code, 0)
+        self.cpu.rip = CODE
+        self.cpu.regs[0] = DATA
+
+    def step(self) -> int:
+        return tu_step(self.cpu, self.m)
+
+
+def stops(name: str, code: list[int], rax: int, want: int) -> None:
+    e: Env = Env(code)
+    e.cpu.regs[0] = rax
+    e.cpu.xmm[0] = 1234
+    got: int = e.step()
+    check(name, got == want and e.cpu.rip == CODE and e.cpu.insns == 0 and e.cpu.xmm[0] == 1234)
+    e.m.release()
+
+
+failures: int = 0
+total: int = 0
+
+# Aligned forms raise #GP; MOVUPS does not.
+stops("movaps misaligned", [0x0F, 0x28, 0x00], DATA + 8, TU_FAULT_GP)
+stops("addps misaligned", [0x0F, 0x58, 0x00], DATA + 4, TU_FAULT_GP)
+stops("movdqa store misaligned", [0x66, 0x0F, 0x7F, 0x00], DATA + 1, TU_FAULT_GP)
+e: Env = Env([0x0F, 0x10, 0x00])
+e.cpu.regs[0] = DATA + 1
+check("movups unaligned", e.step() == TU_OK)
+
+# SSE3 and later are not implemented: HADDPS, MOVDDUP, PSHUFB, FISTTP.
+stops("haddps", [0xF2, 0x0F, 0x7C, 0xC1], DATA, TU_FAULT_UNDEF)
+stops("movddup", [0xF2, 0x0F, 0x12, 0xC1], DATA, TU_FAULT_UNDEF)
+stops("pshufb", [0x66, 0x0F, 0x38, 0x00, 0xC1], DATA, TU_FAULT_UNDEF)
+stops("fisttp", [0xDB, 0x08], DATA, TU_FAULT_UNDEF)
+stops("x87 undefined register form", [0xD9, 0xD1], DATA, TU_FAULT_UNDEF)
+stops("x87 undefined memory form", [0xD9, 0x08], DATA, TU_FAULT_UNDEF)
+
+# A 16-byte store that crosses into an unmapped page writes nothing (movups [rax], xmm0).
+e = Env([0x0F, 0x11, 0x00])
+e.cpu.regs[0] = DATA + 4088
+e.cpu.xmm[0] = -1
+check("partial store", e.step() == TU_FAULT_PAGE and e.cpu.fault_addr == DATA + 4096 and e.m.load(DATA + 4088, 8) == 0)
+
+# FSTP to a bad address leaves the x87 stack alone (fld1; fstp qword [rax]).
+e = Env([0xD9, 0xE8, 0xDD, 0x18])
+e.cpu.regs[0] = 74565
+check("fld1", e.step() == TU_OK)
+before: int = e.cpu.fpu[0]
+check("fstp fault", e.step() == TU_FAULT_PAGE and e.cpu.fpu[0] == before and e.cpu.rip == CODE + 2)
+
+# Unmasked SIMD exception: MXCSR = 1D80 (divide-by-zero unmasked), divss xmm0, xmm1 with 1.0/0.0.
+e = Env([0xF3, 0x0F, 0x5E, 0xC1])
+e.cpu.mxcsr = 7552
+e.cpu.xmm[0] = 1065353216
+check("unmasked simd", e.step() == TU_FAULT_UNDEF and e.cpu.xmm[0] == 1065353216 and e.cpu.mxcsr == 7552)
+check("unmasked simd reason", e.cpu.fault_info == "f3 0f 5e c1 (unmasked SIMD exception)")
+# The same with no exception raised executes.
+e = Env([0xF3, 0x0F, 0x5E, 0xC1])
+e.cpu.mxcsr = 7552
+e.cpu.xmm[0] = 1065353216
+e.cpu.xmm[2] = 1065353216
+check("unmasked but quiet", e.step() == TU_OK and e.cpu.xmm[0] == 1065353216)
+
+# Unmasked x87 exception: fldcw [rax] (zero-divide unmasked), fld1, fldz, fdivp st1,st (1/0).
+e = Env([0xD9, 0x28, 0xD9, 0xE8, 0xD9, 0xEE, 0xDE, 0xF9])
+e.m.store(DATA, 2, 891)
+check("x87 setup", e.step() == TU_OK and e.step() == TU_OK and e.step() == TU_OK)
+before = e.cpu.fpu[0]
+check("unmasked x87", e.step() == TU_FAULT_UNDEF and e.cpu.fpu[0] == before and e.cpu.rip == CODE + 6)
+
+# LDMXCSR with a reserved bit is #GP.
+e = Env([0x0F, 0xAE, 0x10])
+e.m.store(DATA, 4, 65536)
+check("ldmxcsr reserved", e.step() == TU_FAULT_GP and e.cpu.mxcsr == 8064)
+
+# CMPXCHG16B needs 16-byte alignment.
+stops("cmpxchg16b misaligned", [0x48, 0x0F, 0xC7, 0x08], DATA + 8, TU_FAULT_GP)
+
+# copy_fp copies, it does not alias.
+a: TuCpu = TuCpu()
+b: TuCpu = TuCpu()
+a.xmm[3] = 9
+b.copy_fp(a)
+a.xmm[3] = 10
+check("copy_fp", b.xmm[3] == 9 and b.mxcsr == 8064)
+
+if failures == 0:
+    print("OK " + str(total) + " checks")
+else:
+    print(str(failures) + " of " + str(total) + " failed")
+    sys.exit(1)

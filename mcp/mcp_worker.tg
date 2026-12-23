@@ -1,0 +1,60 @@
+"""One guest run in its own confined process: bounded time, memory and output.
+
+The process is started by mcp_sandbox (AppContainer, no capabilities, job limits
+in place before its first instruction). If that fails, nothing is run.
+"""
+
+from proc_command import ProcResult
+from proc_windows import ProcChild, WaitForSingleObject
+from mcp_sandbox import SandboxPlan, sandbox_spawn
+from win32.clock import tick_ms
+
+
+class WorkerResult:
+    result: ProcResult
+    memory_limited: bool
+    output_exceeded: bool
+    sandbox_error: str
+
+    def __init__(self) -> None:
+        self.result = ProcResult()
+        self.memory_limited = False
+        self.output_exceeded = False
+        self.sandbox_error = ""
+
+
+def run_worker(plan: SandboxPlan, program: str, args: list[str], timeout_ms: int, max_output: int, memory_bytes: int) -> WorkerResult:
+    out: WorkerResult = WorkerResult()
+    child: ProcChild = sandbox_spawn(plan, program, args, memory_bytes, max_output)
+    if not child.running:
+        out.result = child.result()
+        out.sandbox_error = plan.error
+        return out
+    # sandbox_spawn only resumes a process that is already inside the limited job.
+    out.memory_limited = True
+    # Not child.pump(): tigr_process drains until both pipes are empty before it
+    # looks at the clock, so a child that never stops writing is never timed out
+    # (upstream defect, tigruniversal/docs/TESTING.md). One bounded read per turn here.
+    start: int = tick_ms()
+    expired: bool = False
+    while True:
+        moved: int = child._drain_one(child.out_read, child.out_buf) + child._drain_one(child.err_read, child.err_buf)
+        if child.out_buf.truncated() or child.err_buf.truncated():
+            out.output_exceeded = True
+            child.kill()
+            break
+        wait: int = 5
+        if moved > 0:
+            wait = 0
+        if int(WaitForSingleObject(child.process, u32(wait))) != 258:
+            break
+        if tick_ms() - start >= timeout_ms:
+            expired = True
+            child.kill()
+            break
+    out.result = child.wait()
+    if expired:
+        out.result.timed_out = True
+    if out.result.stdout_truncated or out.result.stderr_truncated:
+        out.output_exceeded = True
+    return out

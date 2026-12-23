@@ -1,0 +1,8 @@
+a: i64 = i64(-9223372036854775807)
+b: i64 = i64(3)
+p: i128 = i128(a) * i128(b)
+print(int(p.wrapping_into(i64)), int((p >> 64).wrapping_into(i64)))
+x: u64 = u64(18446744073709551615)
+q: u128 = u128(x) * u128(x)
+d: u128 = q // u128(x)
+print(int(d.wrapping_into(i64)), int((q % u128(x)).wrapping_into(i64)))
