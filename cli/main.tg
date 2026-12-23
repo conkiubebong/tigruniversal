@@ -12,9 +12,12 @@ from tigruniversal.tu_pe import TuPe, tu_pe_parse
 from tigruniversal.tu_pe_info import tu_pe_json
 from tigruniversal.tu_macho import TuMacho, TuFat, tu_fat_parse, tu_macho_parse
 from tigruniversal.tu_macho_info import tu_macho_json, tu_fat_json
+#if feature("macos-host")
+#else
 #if feature("linux-host")
 #else
 from tigruniversal.tu_ffi import TuFfi, tu_ffi_load, tu_ffi_run_guest
+#endif
 #endif
 
 TU_FILE_LIMIT: int = 268435456
@@ -150,6 +153,15 @@ def tu_mount_all(p: TuProc, mounts: list[str], writable: list[bool]) -> bool:
     return True
 
 
+#if feature("macos-host")
+def tu_execute(p: TuProc, manifest: str, max_insns: int) -> int:
+    if manifest != "":
+        tu_diag("--ffi-manifest needs a Windows host")
+        return 125
+    if p.cpu.engine == TU_ENGINE_DBT:
+        tu_diag("--engine dbt is not available on macOS; using the interpreter")
+    return tu_run_guest(p, max_insns)
+#else
 #if feature("linux-host")
 def tu_execute(p: TuProc, manifest: str, max_insns: int) -> int:
     if manifest != "":
@@ -166,6 +178,7 @@ def tu_execute(p: TuProc, manifest: str, max_insns: int) -> int:
         tu_diag(ffi.error)
         return 125
     return tu_ffi_run_guest(p, ffi, max_insns)
+#endif
 #endif
 
 

@@ -158,6 +158,8 @@ s.fs.release()
 s.m.release()
 
 # The commit-size probe is Windows only.
+#if feature("macos-host")
+#else
 #if feature("linux-host")
 #else
 # A run keeps nothing beyond what creating and releasing its process does: a reassigned global
@@ -197,6 +199,7 @@ base: int = exited_processes(5000, False)
 ran: int = exited_processes(5000, True)
 print("commit growth KiB: 5000 processes " + str(base) + ", the same with a run " + str(ran))
 check("runs do not leak", ran - base < 1024)
+#endif
 #endif
 
 print("linux abi failures " + str(failures))

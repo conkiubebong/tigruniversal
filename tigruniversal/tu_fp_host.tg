@@ -12,6 +12,50 @@ comparator of a one-element libc `bsearch`: exactly one synchronous call, stub(k
 import mem
 
 
+#if feature("macos-host")
+@extern("C", dll="libSystem.B.dylib", name="bsearch")
+def x_libc_bsearch(key: int, base: int, count: int, size: int, compare: int) -> int:
+    pass
+
+
+@extern("C", dll="libSystem.B.dylib", name="mmap")
+def x_libc_mmap(addr: int, length: int, prot: int, flags: int, fd: int, offset: int) -> int:
+    pass
+
+
+@extern("C", dll="libSystem.B.dylib", name="mprotect")
+def x_libc_mprotect(addr: int, length: int, prot: int) -> i32:
+    pass
+
+
+def x_fp_invoke(code: int, scratch: int) -> int:
+    return x_libc_bsearch(scratch, scratch, 1, 1, code)
+
+
+def x_fp_entry() -> list[int]:
+    """Bytes that move the argument into RCX (mov rcx, rdi)."""
+    out: list[int] = [0x48, 0x89, 0xF9]
+    return out
+
+
+def x_fp_map(size: int) -> int:
+    """MAP_PRIVATE | MAP_ANON pages, read and write."""
+    at: int = x_libc_mmap(0, size, 3, 4098, -1, 0)
+    assert at != -1
+    return at
+
+
+def x_fp_protect(at: int, size: int, prot: int) -> None:
+    assert int(x_libc_mprotect(at, size, prot)) == 0
+#else
+def x_fp_map(size: int) -> int:
+    return mem.map(size, 3)
+
+
+def x_fp_protect(at: int, size: int, prot: int) -> None:
+    mem.protect(at, size, prot)
+
+
 #if feature("linux-host")
 @extern("C", dll="libc.so.6", name="bsearch")
 def x_libc_bsearch(key: int, base: int, count: int, size: int, compare: int) -> int:
@@ -37,20 +81,21 @@ def x_fp_entry() -> list[int]:
     out: list[int] = []
     return out
 #endif
+#endif
 
 
 def x_fp_code_alloc(size: int) -> int:
     """Read+execute memory; never writable and executable at once."""
-    at: int = mem.map(size, 3)
-    mem.protect(at, size, 5)
+    at: int = x_fp_map(size)
+    x_fp_protect(at, size, 5)
     return at
 
 
 def x_fp_code_write(page: int, at: int, code: list[int]) -> None:
     """Copy `code` to `at`, inside the 4096-byte `page`."""
-    mem.protect(page, 4096, 3)
+    x_fp_protect(page, 4096, 3)
     i: int = 0
     while i < len(code):
         mem.write_u8(at + i, code[i])
         i += 1
-    mem.protect(page, 4096, 5)
+    x_fp_protect(page, 4096, 5)

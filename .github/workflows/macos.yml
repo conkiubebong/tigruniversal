@@ -1,0 +1,81 @@
+# Cross-build the macOS x64 host on Windows and run it on real Macs (Intel, and Apple Silicon
+# through Rosetta 2).
+name: macos
+
+on:
+  push:
+    branches: [macos-port]
+  workflow_dispatch:
+
+jobs:
+  build:
+    runs-on: windows-latest
+    env:
+      GH_TOKEN: ${{ github.token }}
+    steps:
+      - uses: actions/checkout@v4
+      - name: Get DaoMai
+        shell: pwsh
+        run: |
+          $dir = Join-Path $env:RUNNER_TEMP 'daomai'
+          New-Item -ItemType Directory $dir | Out-Null
+          gh release download v0.2.37 --repo conkiubebong/Tigr --pattern '*-windows-x64-embeddable.zip' --dir $dir
+          Expand-Archive (Get-ChildItem "$dir/*.zip")[0].FullName "$dir/x"
+          "$dir/x" >> $env:GITHUB_PATH
+      - name: Cross-build the runtime and the unit tests
+        shell: pwsh
+        run: |
+          New-Item -ItemType Directory out/unit | Out-Null
+          $flags = '--path', '.', '--release', '--target', 'macos-x64', '--features', 'macos-host'
+          daomai build cli/main.tg -o out/tigruniversal @flags
+          if ($LASTEXITCODE -ne 0) { exit 1 }
+          $failed = 0
+          foreach ($t in Get-ChildItem tests/unit/test_*.tg) {
+              if ($t.BaseName -match '^test_(mcp|jit|ffi|sock_win|linux_io)') { continue }
+              daomai build $t.FullName -o "out/unit/$($t.BaseName)" @flags
+              if ($LASTEXITCODE -ne 0) { "BUILD FAIL $($t.BaseName)"; $failed++ }
+          }
+          if ($failed) { exit 1 }
+      - uses: actions/upload-artifact@v4
+        with:
+          name: macos-x64
+          path: out
+
+  test:
+    needs: build
+    strategy:
+      fail-fast: false
+      matrix:
+        runner: [macos-15-intel, macos-latest]
+    runs-on: ${{ matrix.runner }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with:
+          name: macos-x64
+          path: out
+      - name: Unit tests
+        shell: bash
+        run: |
+          uname -sm
+          chmod +x out/tigruniversal out/unit/*
+          failed=0
+          for t in out/unit/*; do
+            n=$(basename "$t")
+            code=0
+            perl -e 'alarm 120; exec @ARGV' "$t" > "$n.log" 2>&1 || code=$?
+            last=$(tail -n 1 "$n.log")
+            if [ "$code" != 0 ] || echo "$last" | grep -Eq 'fail(ures|ed) [1-9]'; then
+              echo "FAIL $n (exit $code)"; grep -E 'FAIL|trap' "$n.log" | head -n 15; tail -n 3 "$n.log"; failed=1
+            else echo "ok   $n $last"; fi
+          done
+          exit $failed
+      - name: Fixtures
+        if: always()
+        shell: pwsh
+        run: |
+          ./tests/run_tests.ps1 -Exe "$PWD/out/tigruniversal"
+          if ($LASTEXITCODE -ne 0) {
+              (Get-Content work/test-results/results.json -Raw) -split "`n" | Select-Object -First 120
+              exit 1
+          }

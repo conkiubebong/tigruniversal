@@ -3,10 +3,15 @@
 This module selects the backend; a port to another system adds a `tu_host_<os>.tg` with the same
 functions and changes the import below. Only Windows x64 exists.
 """
+#if feature("macos-host")
+from tigruniversal.macos.tu_host_macos import host_stream_kind, host_stream_read, host_stream_write, host_stream_seek, host_terminal_size, host_random, host_realtime_ns, host_monotonic_ns, host_cpu_ns, host_sleep_ms, host_process_id, host_read_file
+from tigruniversal.macos.tu_host_macos import host_fs_root, host_fs_stat, host_fs_fstat, host_fs_open, host_fs_close, host_fs_pread, host_fs_pwrite, host_fs_truncate, host_fs_sync, host_fs_list, host_fs_mkdir, host_fs_remove, host_fs_rename
+#else
 #if feature("linux-host")
 from tigruniversal.linux.tu_host_linux import host_stream_kind, host_stream_read, host_stream_write, host_stream_seek, host_terminal_size, host_random, host_realtime_ns, host_monotonic_ns, host_cpu_ns, host_sleep_ms, host_process_id, host_read_file
 from tigruniversal.linux.tu_host_linux import host_fs_root, host_fs_stat, host_fs_fstat, host_fs_open, host_fs_close, host_fs_pread, host_fs_pwrite, host_fs_truncate, host_fs_sync, host_fs_list, host_fs_mkdir, host_fs_remove, host_fs_rename
 #else
 from tigruniversal.windows.tu_host_windows import host_stream_kind, host_stream_read, host_stream_write, host_stream_seek, host_terminal_size, host_random, host_realtime_ns, host_monotonic_ns, host_cpu_ns, host_sleep_ms, host_process_id, host_read_file
 from tigruniversal.windows.tu_host_windows import host_fs_root, host_fs_stat, host_fs_fstat, host_fs_open, host_fs_close, host_fs_pread, host_fs_pwrite, host_fs_truncate, host_fs_sync, host_fs_list, host_fs_mkdir, host_fs_remove, host_fs_rename
+#endif
 #endif

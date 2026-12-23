@@ -12,7 +12,7 @@ from tigruniversal.tu_types import TU_FAULT_DIVIDE, TU_FAULT_GP, TU_PROT_R, TU_P
 from tigruniversal.tu_gmem import TuMem
 from tigruniversal.tu_decode import TuInsn, x_decode, x_address, x_code_changed, x_code_reset, x_code_stable
 from tigruniversal.tu_jit import TuJit, J_REGS, J_XMM, J_FLAGS, J_RIP, J_BUDGET, J_REASON, J_RESUME, J_ENTRY
-from tigruniversal.tu_jit import J_MXCSR, J_FS, J_GS, J_REFUND, J_SPENT, J_MISS, J_STEP, x_jit_invoke
+from tigruniversal.tu_jit import J_MXCSR, J_FS, J_GS, J_REFUND, J_SPENT, J_MISS, J_STEP, x_jit_invoke, TU_HAS_JIT
 from tigruniversal.tu_fp_base import x_add, x_sub, x_shl, x_shr, x_rd, x_wr, x_probe, x_fault
 from tigruniversal.tu_fp_sse import tu_sse
 from tigruniversal.tu_fp_x87 import tu_x87, tu_fwait, tu_group_ae
@@ -1360,7 +1360,7 @@ def tu_run(cpu: TuCpu, m: TuMem, max_insns: int) -> int:
     global x_last_call
     x_sync(m)
     code: int = TU_OK
-    if cpu.engine == TU_ENGINE_DBT:
+    if cpu.engine == TU_ENGINE_DBT and TU_HAS_JIT:
         code = x_run_dbt(cpu, m, max_insns)
     else:
         n: int = 0

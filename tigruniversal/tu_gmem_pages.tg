@@ -3,8 +3,12 @@
 `mem.alloc` traps when the host is out of memory; guest requests must get ENOMEM instead. The
 "linux-host" feature selects the backend.
 """
+#if feature("macos-host")
+from tigruniversal.macos.tu_pages_macos import tu_block_alloc, tu_block_free
+#else
 #if feature("linux-host")
 from tigruniversal.linux.tu_pages_linux import tu_block_alloc, tu_block_free
 #else
 from tigruniversal.windows.tu_pages_windows import tu_block_alloc, tu_block_free
+#endif
 #endif

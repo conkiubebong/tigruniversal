@@ -17,7 +17,7 @@ import mem
 from tigruniversal.tu_types import TuCpu, TU_OK, TU_PROT_R, TU_PROT_W
 from tigruniversal.tu_gmem import TuMem
 from tigruniversal.tu_decode import TuInsn, x_decode, x_code_stable
-from tigruniversal.tu_fp_host import x_fp_entry
+from tigruniversal.tu_fp_host import x_fp_entry, x_fp_map, x_fp_protect
 
 # Context offsets.
 J_REGS: int = 0
@@ -53,9 +53,23 @@ J_CACHE: int = 16777216
 J_BLOCK_MAX: int = 64
 
 
+# DaoMai has no indirect foreign calls and no mem.map on macOS: there the interpreter runs
+# everything and the translator is never entered.
+#if feature("macos-host")
+TU_HAS_JIT: bool = False
+
+
+def x_jit_invoke(code: int, context: int) -> int:
+    assert False
+    return 0
+#else
+TU_HAS_JIT: bool = True
+
+
 @extern("C", indirect=True)
 def x_jit_invoke(code: int, context: int) -> int:
     pass
+#endif
 
 
 class TuInfo:
@@ -96,7 +110,7 @@ class TuJit:
     def __init__(self) -> None:
         self.ctx = mem.alloc(J_SIZE)
         mem.fill(self.ctx, 0, J_SIZE)
-        self.cache = mem.map(J_CACHE, 3)
+        self.cache = x_fp_map(J_CACHE)
         self.blocks = {}
         self.out = []
         self.miss_at = []
@@ -134,7 +148,7 @@ class TuJit:
             i += 1
         self.base_used = (len(self.out) + 15) // 16 * 16
         self.used = self.base_used
-        mem.protect(self.cache, J_CACHE, 5)
+        x_fp_protect(self.cache, J_CACHE, 5)
         self.flush()
 
     def flush(self) -> None:
@@ -1321,12 +1335,12 @@ class TuJit:
         size: int = len(self.out)
         first: int = self.used & -4096
         length: int = ((self.used + size + 4095) & -4096) - first
-        mem.protect(self.cache + first, length, 3)
+        x_fp_protect(self.cache + first, length, 3)
         j: int = 0
         while j < size:
             mem.write_u8(entry + j, self.out[j])
             j += 1
-        mem.protect(self.cache + first, length, 5)
+        x_fp_protect(self.cache + first, length, 5)
         self.used += (size + 15) // 16 * 16
         self.blocks[rip] = entry
         return entry
