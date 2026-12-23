@@ -31,10 +31,10 @@ jobs:
         run: |
           $dir = Join-Path $env:RUNNER_TEMP 'daomai'
           New-Item -ItemType Directory $dir | Out-Null
-          gh release download v0.2.37 --repo conkiubebong/Tigr --pattern '*-windows-x64-embeddable.zip' --dir $dir
+          gh release download v0.2.39 --repo conkiubebong/Tigr --pattern '*-windows-x64-embeddable.zip' --dir $dir
           Expand-Archive (Get-ChildItem "$dir/*.zip")[0].FullName "$dir/x"
           "$dir/x" >> $env:GITHUB_PATH
-      # One Windows runner cross-builds all three. Release code generation for linux-x64 crashes
+      # One Windows runner cross-builds all four. Release code generation for linux-x64 crashes
       # (tigruniversal/docs/PORTING.md), so that one is a debug build.
       - name: Build and attach the executables
         shell: pwsh
@@ -43,6 +43,7 @@ jobs:
               @{ name = "tigruniversal-$env:TAG-windows-x64.exe"; flags = @('--release') }
               @{ name = "tigruniversal-$env:TAG-linux-x64"; flags = @('--debug', '--target', 'linux-x64', '--features', 'linux-host') }
               @{ name = "tigruniversal-$env:TAG-macos-x64"; flags = @('--release', '--target', 'macos-x64', '--features', 'macos-host') }
+              @{ name = "tigruniversal-$env:TAG-macos-arm64"; flags = @('--release', '--target', 'macos-arm64', '--features', 'macos-host,arm64-host,softfp') }
           )
           foreach ($b in $builds) {
               $name = $b.name
@@ -64,6 +65,7 @@ jobs:
           - { runner: windows-latest, asset: windows-x64.exe, engines: 'interp dbt' }
           - { runner: ubuntu-latest, asset: linux-x64, engines: 'interp' }
           - { runner: macos-15-intel, asset: macos-x64, engines: 'interp' }
+          - { runner: macos-26, asset: macos-arm64, engines: 'interp' }
     runs-on: ${{ matrix.runner }}
     env:
       GH_TOKEN: ${{ github.token }}

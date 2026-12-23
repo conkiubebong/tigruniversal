@@ -8,7 +8,7 @@ on:
   workflow_dispatch:
 
 env:
-  DAOMAI_RELEASE: v0.2.37
+  DAOMAI_RELEASE: v0.2.39
 
 jobs:
   oracle:
@@ -49,6 +49,7 @@ jobs:
               # Release code generation for linux-x64 crashes (docs/PORTING.md).
               @{ name = 'linux-x64'; exe = ''; skip = 'mcp|linux_io|jit|ffi|sock_win|soft_'; flags = @('--debug', '--target', 'linux-x64', '--features', 'linux-host') }
               @{ name = 'macos-x64'; exe = ''; skip = 'mcp|linux_io|jit|ffi|sock_win|soft_'; flags = @('--release', '--target', 'macos-x64', '--features', 'macos-host') }
+              @{ name = 'macos-arm64'; exe = ''; skip = 'mcp|linux_io|jit|ffi|sock_win|soft_'; flags = @('--release', '--target', 'macos-arm64', '--features', 'macos-host,arm64-host,softfp') }
           )
           $failed = 0
           foreach ($h in $hosts) {
@@ -79,6 +80,7 @@ jobs:
           - { label: 'Linux x64', runner: ubuntu-latest, host: linux-x64, engines: 'interp' }
           - { label: 'macOS Intel', runner: macos-15-intel, host: macos-x64, engines: 'interp' }
           - { label: 'macOS Apple Silicon (Rosetta)', runner: macos-latest, host: macos-x64, engines: 'interp' }
+          - { label: 'macOS Apple Silicon (native)', runner: macos-26, host: macos-arm64, engines: 'interp' }
     name: test (${{ matrix.label }})
     runs-on: ${{ matrix.runner }}
     timeout-minutes: 30
