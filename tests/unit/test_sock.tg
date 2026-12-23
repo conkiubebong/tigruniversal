@@ -194,6 +194,7 @@ def udp(family: int, out: int, back: int) -> None:
     check("recvfrom cut", host_sock_recvfrom(b, back, 10, False, peer), 10)
     check("sender port", peer.port, pa)
     check("udp data", same(out, back, 10), 1)
+    wait1(b, 1, 2000)
     check("second datagram", host_sock_recv(b, back, 64, False), 7)
     check("empty datagram", host_sock_sendto(a, out, 0, loopback(family, pb)), 0)
     wait1(b, 1, 2000)

@@ -2461,6 +2461,27 @@ def tu_clear_procs() -> None:
         x_procs.pop()
 
 
+def tu_wake_order(turn: list[TuProc]) -> None:
+    """Sleepers whose time has passed take their turns earliest deadline first, as timers fire,
+    also when the host stalled long enough for several to expire together."""
+    now: int = host_monotonic_ns()
+    slots: list[int] = []
+    i: int = 0
+    while i < len(turn):
+        if turn[i].deadline > 0 and turn[i].deadline <= now:
+            slots.append(i)
+        i += 1
+    i = 1
+    while i < len(slots):
+        j: int = i
+        while j > 0 and turn[slots[j]].deadline < turn[slots[j - 1]].deadline:
+            earlier: TuProc = turn[slots[j]]
+            turn[slots[j]] = turn[slots[j - 1]]
+            turn[slots[j - 1]] = earlier
+            j -= 1
+        i += 1
+
+
 def tu_run_guest(p: TuProc, max_insns: int) -> int:
     """Run `p` and the processes it starts until all have exited, or a fault or the instruction
     limit ends the run; returns the CLI exit code (that of `p`)."""
@@ -2483,6 +2504,7 @@ def tu_run_guest(p: TuProc, max_insns: int) -> int:
             result = p.exit_code
             break
         progressed: bool = False
+        tu_wake_order(turn)
         for q in turn:
             if q.zombie or q.gone or result >= 0:
                 continue
