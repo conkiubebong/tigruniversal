@@ -7,8 +7,14 @@
   "keywords": ["emulator", "linux", "elf", "x86-64", "interpreter", "jit", "syscall", "musl", "glibc"],
   "imports": ["tigruniversal"],
   "verified_targets": ["windows-x64"],
-  "latest": "v0.1.0",
+  "latest": "v0.1.1",
   "versions": {
+    "v0.1.1": {
+      "url": "https://github.com/conkiubebong/tigruniversal/releases/download/v0.1.1/tigruniversal-v0.1.1.zip",
+      "sha256": "b08909f345a8da34f6fd094128d27742ad70b33c1d86000d6d0656bf17033af0",
+      "date": "2026-12-23",
+      "dependencies": {}
+    },
     "v0.1.0": {
       "url": "https://github.com/conkiubebong/TigrUniversal/releases/download/v0.1.0/TigrUniversal-v0.1.0.zip",
       "sha256": "a74417db1efb94810b9a7c54d5818f95f8ef22aff81800ff7acb84546542c6a8",
