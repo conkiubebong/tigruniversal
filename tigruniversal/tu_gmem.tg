@@ -12,8 +12,9 @@ TU_PAGE: int = 4096
 # Lowest and one-past-highest guest address a program may map.
 TU_ADDR_MIN: int = 65536
 TU_ADDR_MAX: int = 140737488355328
-# Quota for all mappings of one guest.
-TU_MEM_LIMIT: int = 536870912
+# Quota for all mappings of one guest. glibc gives each thread an 8 MiB stack, so 64 threads
+# need more than 512 MiB.
+TU_MEM_LIMIT: int = 1073741824
 # A mapping is stored as regions of at most this size, so that splitting one (which copies the
 # pieces) costs a bounded amount however large the mapping is.
 TU_CHUNK: int = 1048576

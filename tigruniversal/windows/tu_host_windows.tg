@@ -181,6 +181,9 @@ def host_stream_seek(stream: int, offset: int, whence: int) -> int:
     h: int = host_handle(stream)
     if h == 0:
         return TU_HOST_EBADF
+    # NUL and other character devices accept a seek and stay at 0, as /dev/null does.
+    if host_stream_kind(stream) == TU_STREAM_DEVICE and whence >= 0 and whence <= 2:
+        return 0
     if int(GetFileType(h)) != 1:
         return TU_HOST_ESPIPE
     if whence < 0 or whence > 2:

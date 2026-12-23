@@ -138,6 +138,9 @@ def host_stream_seek(stream: int, offset: int, whence: int) -> int:
     kind: int = host_stream_kind(stream)
     if kind == TU_STREAM_NONE:
         return TU_HOST_EBADF
+    # /dev/null and other character devices accept a seek and stay at 0.
+    if kind == TU_STREAM_DEVICE and whence >= 0 and whence <= 2:
+        return 0
     if kind != TU_STREAM_FILE:
         return TU_HOST_ESPIPE
     if whence < 0 or whence > 2:

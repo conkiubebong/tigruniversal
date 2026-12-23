@@ -5,6 +5,9 @@
 #   tests/run_cross_guests.sh record <dir>
 #   tests/run_cross_guests.sh check <dir> <runtime> <engine> <result-file>
 # Left out: programs that need mounts, a dynamic loader, BusyBox, or have no native oracle.
+# Not compared: results the CPU itself may round differently from one model to another (reciprocal
+# estimates, x87 transcendentals and the FXSAVE image after them), because the program was
+# recorded on another machine. On one CPU they match native bit for bit.
 set -u
 mode=$1
 dir=$2
@@ -36,6 +39,21 @@ if [ "$mode" = record ]; then
   exit 0
 fi
 
+cpu_filter() {
+  case "$1" in
+    fp-sse) sed -E '/^(rsqrtps|rsqrtss|rcpps|rcpss) /d' ;;
+    fp-x87) sed -E '/^(depth )?(f2xm1|fyl2x|fyl2xp1|fptan|fpatan|fsincos|fsin|fcos) |^fxsave/d' ;;
+    # The last column of a result line is the long double (x87) value.
+    fp-libc) sed -E '/ -> /s/ -?0x[0-9a-f.]+p[+-]?[0-9]+$//' ;;
+    *) cat ;;
+  esac
+}
+
+# Differences of the host itself, reported but not counted as a failed run.
+# macOS lets a connect to a bound, not listening port time out instead of refusing it.
+known=""
+[ "$(uname -s)" = Darwin ] && known=" net-refused "
+
 runtime=$(cd "$(dirname "$3")" && pwd)/$(basename "$3")
 engine=$4
 result=$(cd "$(dirname "$5")" && pwd)/$(basename "$5")
@@ -50,13 +68,17 @@ for libc in musl glibc; do
     total=$((total + 1))
     limit "$runtime" run --engine "$engine" --net "./$name" < /dev/null > "$name.got" 2> "$name.err"
     code=$?
-    if [ "$code" = "$(cat "$expected")" ] && cmp -s "$name.got" "$name.out"; then
+    cpu_filter "$name" < "$name.out" > "$name.want"
+    cpu_filter "$name" < "$name.got" > "$name.have"
+    if [ "$code" = "$(cat "$expected")" ] && cmp -s "$name.have" "$name.want"; then
       passed=$((passed + 1))
     else
       bad="$bad $name"
-      status=1
-      echo "FAIL $libc $engine $name (exit $code, native $(cat "$expected"))"
-      diff "$name.out" "$name.got" | head -n 6
+      case "$known" in
+        *" $name "*) echo "KNOWN $libc $engine $name (exit $code, native $(cat "$expected"))" ;;
+        *) status=1; echo "FAIL $libc $engine $name (exit $code, native $(cat "$expected"))" ;;
+      esac
+      diff "$name.want" "$name.have" | head -n 6
       tail -n 4 "$name.err"
     fi
   done

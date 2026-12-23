@@ -30,7 +30,8 @@ def x87_reg_ok(op: int, b: int) -> bool:
         return b <= 0xC7 or (b >= 0xD0 and b <= 0xEF)
     if op == 0xDE:
         return b <= 0xCF or b == 0xD9 or b >= 0xE0
-    return b >= 0xE8 and b <= 0xF7
+    # DF: FFREEP (glibc uses it), FUCOMIP and FCOMIP.
+    return b <= 0xC7 or (b >= 0xE8 and b <= 0xF7)
 
 
 def x87_size(op: int, g: int) -> int:
