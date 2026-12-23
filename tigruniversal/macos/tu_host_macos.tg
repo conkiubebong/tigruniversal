@@ -30,21 +30,45 @@ def libc_close(fd: i32) -> i32:
 def libc_lseek(fd: i32, offset: int, whence: i32) -> int:
     pass
 
+#if feature("arm64-host")
+@extern("C", dll="libSystem.B.dylib", name="fstat")
+def libc_fstat(fd: i32, out: int) -> i32:
+    pass
+#else
 @extern("C", dll="libSystem.B.dylib", name="fstat$INODE64")
 def libc_fstat(fd: i32, out: int) -> i32:
     pass
+#endif
 
+#if feature("arm64-host")
+@extern("C", dll="libSystem.B.dylib", name="fstatat")
+def libc_fstatat(dirfd: i32, path: list[u8], out: int, flags: i32) -> i32:
+    pass
+#else
 @extern("C", dll="libSystem.B.dylib", name="fstatat$INODE64")
 def libc_fstatat(dirfd: i32, path: list[u8], out: int, flags: i32) -> i32:
     pass
+#endif
 
 @extern("C", dll="libSystem.B.dylib", name="isatty")
 def libc_isatty(fd: i32) -> i32:
     pass
 
+#if feature("arm64-host")
+# ARM64 passes variadic arguments on the stack: six unused parameters fill the registers so that
+# the last one lands there.
+@extern("C", dll="libSystem.B.dylib", name="ioctl")
+def x_ioctl9(fd: i32, request: int, a: int, b: int, c: int, d: int, e: int, f: int, arg: int) -> i32:
+    pass
+
+
+def libc_ioctl(fd: i32, request: int, arg: int) -> i32:
+    return x_ioctl9(fd, request, 0, 0, 0, 0, 0, 0, arg)
+#else
 @extern("C", dll="libSystem.B.dylib", name="ioctl")
 def libc_ioctl(fd: i32, request: int, arg: int) -> i32:
     pass
+#endif
 
 @extern("C", dll="libSystem.B.dylib", name="arc4random_buf")
 def libc_random(buffer: int, count: int) -> None:
@@ -258,9 +282,20 @@ def host_read_file(path: str, limit: int) -> TuHostFile:
 # RENAME_EXCL, where another spelling counts as an existing name, as on Windows.
 # Every directory on the way must be readable, not only searchable.
 
+#if feature("arm64-host")
+# The mode of openat is variadic (see libc_ioctl).
+@extern("C", dll="libSystem.B.dylib", name="openat")
+def x_openat9(dirfd: i32, name: list[u8], flags: i32, a: int, b: int, c: int, d: int, e: int, mode: int) -> i32:
+    pass
+
+
+def libc_openat(dirfd: i32, name: list[u8], flags: i32, mode: u32) -> i32:
+    return x_openat9(dirfd, name, flags, 0, 0, 0, 0, 0, int(mode))
+#else
 @extern("C", dll="libSystem.B.dylib", name="openat")
 def libc_openat(dirfd: i32, name: list[u8], flags: i32, mode: u32) -> i32:
     pass
+#endif
 
 @extern("C", dll="libSystem.B.dylib", name="realpath$DARWIN_EXTSN")
 def libc_realpath(path: list[u8], resolved: int) -> int:
@@ -282,13 +317,25 @@ def libc_ftruncate(fd: i32, size: int) -> i32:
 def libc_fsync(fd: i32) -> i32:
     pass
 
+#if feature("arm64-host")
+@extern("C", dll="libSystem.B.dylib", name="fdopendir")
+def libc_fdopendir(fd: i32) -> int:
+    pass
+#else
 @extern("C", dll="libSystem.B.dylib", name="fdopendir$INODE64")
 def libc_fdopendir(fd: i32) -> int:
     pass
+#endif
 
+#if feature("arm64-host")
+@extern("C", dll="libSystem.B.dylib", name="readdir")
+def libc_readdir(directory: int) -> int:
+    pass
+#else
 @extern("C", dll="libSystem.B.dylib", name="readdir$INODE64")
 def libc_readdir(directory: int) -> int:
     pass
+#endif
 
 @extern("C", dll="libSystem.B.dylib", name="closedir")
 def libc_closedir(directory: int) -> i32:

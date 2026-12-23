@@ -1,0 +1,829 @@
+"""SSE/SSE2 floating point in integer arithmetic, bit-exact with x86 (ADR "FP/SIMD").
+
+`soft_float` replaces the host stub of one template of tu_fp_sse on the same scratch block:
+arithmetic, compares, COMIS, all conversions (including the MMX-register forms) and the bitwise
+and shuffle instructions of the PS/PD family. All four rounding modes, FZ, DAZ, NaN propagation
+and the MXCSR exception flags follow MXCSR; all exceptions are taken as masked, as in the stub.
+RCP and RSQRT return the correctly rounded value, which is inside the architectural error bound
+but differs from the table approximation of a real CPU.
+
+No allocation per operation and no shared state: flags go straight into the scratch block.
+
+Inside this module `dbl` selects binary64 (else binary32), values are bit patterns in an int, and
+a finite number being rounded is `sig * 2^(exp - bias - 61)` with sig in [2^61, 2^62).
+"""
+import mem
+
+from tigruniversal.tu_soft_state import soft_mm_read, soft_mm_enter, soft_mm_write, soft_img_reserved, soft_tags
+
+# MXCSR exception flags.
+SF_IE: int = 1
+SF_DE: int = 2
+SF_ZE: int = 4
+SF_OE: int = 8
+SF_UE: int = 16
+SF_PE: int = 32
+
+SF_BIT61: int = 2305843009213693952
+SF_BIT62: int = 4611686018427387904
+SF_MIN64: int = -9223372036854775807 - 1
+SF_MAG64: int = 9223372036854775807
+SF_LOW32: int = 4294967295
+
+
+def sf_raise(s: int, bits: int) -> None:
+    mem.write_u32(s + 48, mem.read_u32(s + 48) | bits)
+
+
+# ---------------------------------------------------------------- format
+
+def sf_mbits(dbl: bool) -> int:
+    return 52 if dbl else 23
+
+
+def sf_bias(dbl: bool) -> int:
+    return 1023 if dbl else 127
+
+
+def sf_mag(x: int, dbl: bool) -> int:
+    return x & SF_MAG64 if dbl else x & 2147483647
+
+
+def sf_neg(x: int, dbl: bool) -> bool:
+    if dbl:
+        return x < 0
+    return (x & 2147483648) != 0
+
+
+def sf_signed(neg: bool, mag: int, dbl: bool) -> int:
+    if not neg:
+        return mag
+    return mag | SF_MIN64 if dbl else mag | 2147483648
+
+
+def sf_inf(dbl: bool) -> int:
+    return 9218868437227405312 if dbl else 2139095040
+
+
+def sf_quiet_bit(dbl: bool) -> int:
+    return 2251799813685248 if dbl else 4194304
+
+
+def sf_default_nan(dbl: bool) -> int:
+    return -2251799813685248 if dbl else 4290772992
+
+
+def sf_is_nan(x: int, dbl: bool) -> bool:
+    return sf_mag(x, dbl) > sf_inf(dbl)
+
+
+def sf_is_snan(x: int, dbl: bool) -> bool:
+    return sf_is_nan(x, dbl) and (x & sf_quiet_bit(dbl)) == 0
+
+
+def sf_is_denormal(x: int, dbl: bool) -> bool:
+    m: int = sf_mag(x, dbl)
+    return m != 0 and m < (1 << sf_mbits(dbl))
+
+
+def sf_daz(x: int, dbl: bool, mx: int) -> int:
+    """With DAZ a denormal operand is a zero of the same sign."""
+    if (mx & 64) != 0 and sf_is_denormal(x, dbl):
+        return sf_signed(sf_neg(x, dbl), 0, dbl)
+    return x
+
+
+def sf_exp(mag: int, dbl: bool) -> int:
+    """Biased exponent of a finite nonzero magnitude, extended below 1 for denormals."""
+    mbits: int = sf_mbits(dbl)
+    e: int = mag >> mbits
+    if e != 0:
+        return e
+    e = 1
+    low: int = 1 << mbits
+    m: int = mag
+    while m < low:
+        m = m << 1
+        e -= 1
+    return e
+
+
+def sf_sig(mag: int, dbl: bool) -> int:
+    """Significand of a finite nonzero magnitude, normalized to [2^mbits, 2^(mbits+1))."""
+    low: int = 1 << sf_mbits(dbl)
+    if mag >= low:
+        return (mag & (low - 1)) | low
+    m: int = mag
+    while m < low:
+        m = m << 1
+    return m
+
+
+def sf_shr_sticky(x: int, n: int) -> int:
+    """x >> n for x >= 0, with every lost bit ORed into bit 0."""
+    if n <= 0:
+        return x
+    if n >= 63:
+        return 1 if x != 0 else 0
+    r: int = x >> n
+    if (r << n) != x:
+        r = r | 1
+    return r
+
+
+# ---------------------------------------------------------------- rounding
+
+def sf_increment(neg: bool, rs: int, rc: int) -> int:
+    """What to add before dropping `rs` bits, in rounding mode rc (nearest, down, up, zero)."""
+    if rc == 0:
+        return 1 << (rs - 1)
+    if (rc == 1 and neg) or (rc == 2 and not neg):
+        return (1 << rs) - 1
+    return 0
+
+
+def sf_round_pack(neg: bool, exp: int, sig: int, dbl: bool, mx: int, s: int) -> int:
+    mbits: int = sf_mbits(dbl)
+    emax: int = 2047 if dbl else 255
+    rc: int = (mx >> 13) & 3
+    rs: int = 61 - mbits
+    mask: int = (1 << rs) - 1
+    inc: int = sf_increment(neg, rs, rc)
+    tiny: bool = False
+    v: int = sig
+    e: int = exp
+    if e <= 0:
+        # Tininess is detected after rounding to full precision.
+        tiny = e < 0 or v < SF_BIT62 - inc
+        if tiny and (mx & 32768) != 0:
+            sf_raise(s, SF_UE | SF_PE)
+            return sf_signed(neg, 0, dbl)
+        v = sf_shr_sticky(v, 1 - e)
+        e = 1
+    rest: int = v & mask
+    r: int = (v + inc) >> rs
+    if rc == 0 and rest == (1 << (rs - 1)):
+        r = r & -2
+    if rest != 0:
+        sf_raise(s, SF_UE | SF_PE if tiny else SF_PE)
+    if e >= emax or (e == emax - 1 and r >= (2 << mbits)):
+        sf_raise(s, SF_OE | SF_PE)
+        if rc == 0 or (rc == 1 and neg) or (rc == 2 and not neg):
+            return sf_signed(neg, sf_inf(dbl), dbl)
+        return sf_signed(neg, sf_inf(dbl) - 1, dbl)
+    # r carries the implicit bit, which adds one to the exponent field.
+    return sf_signed(neg, ((e - 1) << mbits) + r, dbl)
+
+
+# ---------------------------------------------------------------- arithmetic
+
+def sf_nan_result(a: int, b: int, dbl: bool, s: int) -> int:
+    """At least one of a, b is a NaN: the first NaN operand, quieted."""
+    if sf_is_snan(a, dbl) or sf_is_snan(b, dbl):
+        sf_raise(s, SF_IE)
+    return (a if sf_is_nan(a, dbl) else b) | sf_quiet_bit(dbl)
+
+
+def sf_invalid(dbl: bool, s: int) -> int:
+    sf_raise(s, SF_IE)
+    return sf_default_nan(dbl)
+
+
+def sf_note_denormal(a: int, b: int, dbl: bool, s: int) -> None:
+    if sf_is_denormal(a, dbl) or sf_is_denormal(b, dbl):
+        sf_raise(s, SF_DE)
+
+
+def sf_add(a0: int, b0: int, sub: bool, dbl: bool, mx: int, s: int) -> int:
+    a: int = sf_daz(a0, dbl, mx)
+    b: int = sf_daz(b0, dbl, mx)
+    if sf_is_nan(a, dbl) or sf_is_nan(b, dbl):
+        return sf_nan_result(a, b, dbl, s)
+    am: int = sf_mag(a, dbl)
+    bm: int = sf_mag(b, dbl)
+    an: bool = sf_neg(a, dbl)
+    bn: bool = sf_neg(b, dbl) != sub
+    inf: int = sf_inf(dbl)
+    if am == inf and bm == inf and an != bn:
+        return sf_invalid(dbl, s)
+    sf_note_denormal(a, b, dbl, s)
+    if am == inf:
+        return sf_signed(an, inf, dbl)
+    if bm == inf:
+        return sf_signed(bn, inf, dbl)
+    down: bool = ((mx >> 13) & 3) == 1
+    if am == 0 and bm == 0:
+        return sf_signed(an if an == bn else down, 0, dbl)
+    # Order so that |a| >= |b|.
+    if am < bm:
+        t: int = am
+        am = bm
+        bm = t
+        tn: bool = an
+        an = bn
+        bn = tn
+    lift: int = 61 - sf_mbits(dbl)
+    exp: int = sf_exp(am, dbl)
+    sig: int = sf_sig(am, dbl) << lift
+    other: int = 0
+    if bm != 0:
+        other = sf_shr_sticky(sf_sig(bm, dbl) << lift, exp - sf_exp(bm, dbl))
+    if an == bn:
+        sig = sig + other
+        if sig >= SF_BIT62:
+            sig = (sig >> 1) | (sig & 1)
+            exp += 1
+    else:
+        sig = sig - other
+        if sig == 0:
+            return sf_signed(down, 0, dbl)
+        while sig < SF_BIT61:
+            sig = sig << 1
+            exp -= 1
+    return sf_round_pack(an, exp, sig, dbl, mx, s)
+
+
+def sf_mul(a0: int, b0: int, dbl: bool, mx: int, s: int) -> int:
+    a: int = sf_daz(a0, dbl, mx)
+    b: int = sf_daz(b0, dbl, mx)
+    if sf_is_nan(a, dbl) or sf_is_nan(b, dbl):
+        return sf_nan_result(a, b, dbl, s)
+    am: int = sf_mag(a, dbl)
+    bm: int = sf_mag(b, dbl)
+    neg: bool = sf_neg(a, dbl) != sf_neg(b, dbl)
+    inf: int = sf_inf(dbl)
+    if (am == inf and bm == 0) or (bm == inf and am == 0):
+        return sf_invalid(dbl, s)
+    sf_note_denormal(a, b, dbl, s)
+    if am == inf or bm == inf:
+        return sf_signed(neg, inf, dbl)
+    if am == 0 or bm == 0:
+        return sf_signed(neg, 0, dbl)
+    exp: int = sf_exp(am, dbl) + sf_exp(bm, dbl) - sf_bias(dbl)
+    x: int = sf_sig(am, dbl)
+    y: int = sf_sig(bm, dbl)
+    sig: int = 0
+    if not dbl:
+        p: int = x * y
+        if p >= 140737488355328:                                     # 2^47
+            sig = p << 14
+            exp += 1
+        else:
+            sig = p << 15
+    else:
+        # 53 x 53 bits in 26-bit limbs, so that no partial product leaves int (the ARM64 backend
+        # has no u64 shifts); keep bits 43 and up, the rest is sticky.
+        xh: int = x >> 26
+        xl: int = x & 67108863
+        yh: int = y >> 26
+        yl: int = y & 67108863
+        low: int = xl * yl
+        mid: int = xl * yh + xh * yl + (low >> 26)
+        high: int = xh * yh + (mid >> 26)
+        mid = mid & 67108863
+        sig = (high << 9) | (mid >> 17)
+        if (mid & 131071) != 0 or (low & 67108863) != 0:
+            sig = sig | 1
+        if sig >= SF_BIT62:
+            sig = (sig >> 1) | (sig & 1)
+            exp += 1
+    return sf_round_pack(neg, exp, sig, dbl, mx, s)
+
+
+def sf_div(a0: int, b0: int, dbl: bool, mx: int, s: int) -> int:
+    a: int = sf_daz(a0, dbl, mx)
+    b: int = sf_daz(b0, dbl, mx)
+    if sf_is_nan(a, dbl) or sf_is_nan(b, dbl):
+        return sf_nan_result(a, b, dbl, s)
+    am: int = sf_mag(a, dbl)
+    bm: int = sf_mag(b, dbl)
+    neg: bool = sf_neg(a, dbl) != sf_neg(b, dbl)
+    inf: int = sf_inf(dbl)
+    if (am == inf and bm == inf) or (am == 0 and bm == 0):
+        return sf_invalid(dbl, s)
+    if bm == 0 and am != inf:
+        sf_raise(s, SF_ZE)
+        return sf_signed(neg, inf, dbl)
+    sf_note_denormal(a, b, dbl, s)
+    if am == inf:
+        return sf_signed(neg, inf, dbl)
+    if bm == inf or am == 0:
+        return sf_signed(neg, 0, dbl)
+    exp: int = sf_exp(am, dbl) - sf_exp(bm, dbl) + sf_bias(dbl)
+    x: int = sf_sig(am, dbl)
+    y: int = sf_sig(bm, dbl)
+    if x < y:
+        x = x << 1
+        exp -= 1
+    # Long division, 10 bits per step: the leading 1, then 60 fraction bits.
+    q: int = 1
+    rem: int = x - y
+    i: int = 0
+    while i < 6:
+        rem = rem << 10
+        q = (q << 10) | (rem // y)
+        rem = rem % y
+        i += 1
+    q = q << 1
+    if rem != 0:
+        q = q | 1
+    return sf_round_pack(neg, exp, q, dbl, mx, s)
+
+
+def sf_sqrt(a0: int, dbl: bool, mx: int, s: int) -> int:
+    a: int = sf_daz(a0, dbl, mx)
+    if sf_is_nan(a, dbl):
+        return sf_nan_result(a, a, dbl, s)
+    am: int = sf_mag(a, dbl)
+    if am == 0:
+        return a
+    if sf_neg(a, dbl):
+        return sf_invalid(dbl, s)
+    if am == sf_inf(dbl):
+        return a
+    if sf_is_denormal(a, dbl):
+        sf_raise(s, SF_DE)
+    mbits: int = sf_mbits(dbl)
+    e: int = sf_exp(am, dbl) - sf_bias(dbl)
+    x: int = sf_sig(am, dbl)
+    if (e & 1) != 0:
+        x = x << 1
+        e -= 1
+    # Digit-by-digit root of x in [1, 4) with 54 fraction bits: 57 root bits.
+    frac: int = x << (54 - mbits)
+    root: int = 0
+    rem: int = 0
+    i: int = 0
+    while i < 57:
+        pair: int = 0
+        if i <= 27:
+            pair = (frac >> (54 - 2 * i)) & 3
+        rem = (rem << 2) | pair
+        trial: int = (root << 2) | 1
+        root = root << 1
+        if rem >= trial:
+            rem -= trial
+            root = root | 1
+        i += 1
+    sig: int = root << 5
+    if rem != 0:
+        sig = sig | 1
+    return sf_round_pack(False, (e >> 1) + sf_bias(dbl), sig, dbl, mx, s)
+
+
+def sf_key(x: int, dbl: bool) -> int:
+    """Order of non-NaN values; both zeros are 0."""
+    m: int = sf_mag(x, dbl)
+    return -m if sf_neg(x, dbl) else m
+
+
+def sf_minmax(a0: int, b0: int, is_max: bool, dbl: bool, mx: int, s: int) -> int:
+    """MIN and MAX return the second operand for NaNs (unquieted) and for two zeros."""
+    a: int = sf_daz(a0, dbl, mx)
+    b: int = sf_daz(b0, dbl, mx)
+    if sf_is_nan(a, dbl) or sf_is_nan(b, dbl):
+        sf_raise(s, SF_IE)
+        return b
+    sf_note_denormal(a, b, dbl, s)
+    ka: int = sf_key(a, dbl)
+    kb: int = sf_key(b, dbl)
+    if is_max:
+        return a if ka > kb else b
+    return a if ka < kb else b
+
+
+def sf_compare(a0: int, b0: int, pred: int, dbl: bool, mx: int, s: int) -> bool:
+    a: int = sf_daz(a0, dbl, mx)
+    b: int = sf_daz(b0, dbl, mx)
+    kind: int = pred & 3
+    negate: bool = (pred & 4) != 0
+    if sf_is_nan(a, dbl) or sf_is_nan(b, dbl):
+        # LT, LE, NLT and NLE signal on quiet NaNs too.
+        if sf_is_snan(a, dbl) or sf_is_snan(b, dbl) or kind == 1 or kind == 2:
+            sf_raise(s, SF_IE)
+        return (kind == 3) != negate
+    sf_note_denormal(a, b, dbl, s)
+    ka: int = sf_key(a, dbl)
+    kb: int = sf_key(b, dbl)
+    truth: bool = False
+    if kind == 0:
+        truth = ka == kb
+    elif kind == 1:
+        truth = ka < kb
+    elif kind == 2:
+        truth = ka <= kb
+    return truth != negate
+
+
+def sf_comi(a0: int, b0: int, signaling: bool, dbl: bool, mx: int, s: int) -> None:
+    """COMIS/UCOMIS: ZF, PF, CF from the comparison; OF, SF, AF cleared."""
+    a: int = sf_daz(a0, dbl, mx)
+    b: int = sf_daz(b0, dbl, mx)
+    f: int = 0
+    if sf_is_nan(a, dbl) or sf_is_nan(b, dbl):
+        if signaling or sf_is_snan(a, dbl) or sf_is_snan(b, dbl):
+            sf_raise(s, SF_IE)
+        f = 69
+    else:
+        sf_note_denormal(a, b, dbl, s)
+        ka: int = sf_key(a, dbl)
+        kb: int = sf_key(b, dbl)
+        if ka < kb:
+            f = 1
+        elif ka == kb:
+            f = 64
+    mem.write_u64(s + 40, (mem.read_u64(s + 40) & -2262) | f)
+
+
+# ---------------------------------------------------------------- conversions
+
+def sf_from_int(v: int, dbl: bool, mx: int, s: int) -> int:
+    if v == 0:
+        return 0
+    neg: bool = v < 0
+    bias: int = sf_bias(dbl)
+    if v == SF_MIN64:
+        return sf_round_pack(True, bias + 63, SF_BIT61, dbl, mx, s)
+    m: int = -v if neg else v
+    exp: int = bias + 61
+    if m >= SF_BIT62:
+        m = (m >> 1) | (m & 1)
+        exp += 1
+    while m < SF_BIT61:
+        m = m << 1
+        exp -= 1
+    return sf_round_pack(neg, exp, m, dbl, mx, s)
+
+
+def sf_to_int(a0: int, dbl: bool, wide: bool, truncate: bool, mx: int, s: int) -> int:
+    """Signed 32- or 64-bit result as a bit pattern (32-bit zero-extended)."""
+    a: int = sf_daz(a0, dbl, mx)
+    indefinite: int = SF_MIN64 if wide else 2147483648
+    am: int = sf_mag(a, dbl)
+    if am == 0:
+        return 0
+    if am >= sf_inf(dbl):
+        sf_raise(s, SF_IE)
+        return indefinite
+    neg: bool = sf_neg(a, dbl)
+    mbits: int = sf_mbits(dbl)
+    e: int = sf_exp(am, dbl) - sf_bias(dbl)
+    sig: int = sf_sig(am, dbl)
+    if e >= 63:
+        if not (wide and neg and e == 63 and sig == (1 << mbits)):
+            sf_raise(s, SF_IE)
+        return indefinite
+    m: int = 0
+    inexact: bool = False
+    if e >= mbits:
+        m = sig << (e - mbits)
+    else:
+        # Two extra bits (half and sticky) decide the rounding.
+        v: int = sf_shr_sticky(sig << 2, mbits - e)
+        m = v >> 2
+        rest: int = v & 3
+        inexact = rest != 0
+        if not truncate:
+            rc: int = (mx >> 13) & 3
+            if rc == 0:
+                if rest == 3 or (rest == 2 and (m & 1) != 0):
+                    m += 1
+            elif (rc == 1 and neg) or (rc == 2 and not neg):
+                if rest != 0:
+                    m += 1
+    if not wide and (m > 2147483648 or (m == 2147483648 and not neg)):
+        sf_raise(s, SF_IE)
+        return indefinite
+    if inexact:
+        sf_raise(s, SF_PE)
+    if neg:
+        m = -m
+    return m if wide else m & SF_LOW32
+
+
+def sf_widen(x0: int, mx: int, s: int) -> int:
+    """binary32 to binary64."""
+    x: int = sf_daz(x0, False, mx)
+    neg: bool = sf_neg(x, False)
+    m: int = x & 2147483647
+    if m >= 2139095040:
+        if m == 2139095040:
+            return sf_signed(neg, sf_inf(True), True)
+        if sf_is_snan(x, False):
+            sf_raise(s, SF_IE)
+        return sf_signed(neg, sf_inf(True) | sf_quiet_bit(True) | ((m & 8388607) << 29), True)
+    if m == 0:
+        return sf_signed(neg, 0, True)
+    if m < 8388608:
+        sf_raise(s, SF_DE)
+    e: int = sf_exp(m, False) - 127 + 1023
+    return sf_signed(neg, (e << 52) | ((sf_sig(m, False) & 8388607) << 29), True)
+
+
+def sf_narrow(x0: int, mx: int, s: int) -> int:
+    """binary64 to binary32."""
+    x: int = sf_daz(x0, True, mx)
+    neg: bool = sf_neg(x, True)
+    m: int = x & SF_MAG64
+    if m >= sf_inf(True):
+        if m == sf_inf(True):
+            return sf_signed(neg, 2139095040, False)
+        if sf_is_snan(x, True):
+            sf_raise(s, SF_IE)
+        return sf_signed(neg, 2143289344 | ((m >> 29) & 4194303), False)
+    if m == 0:
+        return sf_signed(neg, 0, False)
+    if sf_is_denormal(x, True):
+        sf_raise(s, SF_DE)
+    e: int = sf_exp(m, True) - 1023 + 127
+    return sf_round_pack(neg, e, sf_sig(m, True) << 9, False, mx, s)
+
+
+# ---------------------------------------------------------------- approximations
+
+def sf_reciprocal(x: int, root: bool, s: int) -> int:
+    """RCPSS (root False) and RSQRTSS (root True) of one binary32 lane: no flags, MXCSR ignored,
+    denormal inputs are zeros and tiny results are flushed."""
+    neg: bool = sf_neg(x, False)
+    m: int = x & 2147483647
+    if m > 2139095040:
+        return x | 4194304
+    if m < 8388608:
+        return sf_signed(neg, 2139095040, False)
+    if root and neg:
+        return sf_default_nan(False)
+    if m == 2139095040:
+        return sf_signed(neg, 0, False)
+    keep: int = mem.read_u32(s + 48)
+    r: int = 0
+    if root:
+        wide: int = sf_sqrt(sf_widen(x, 8064, s), True, 8064, s)
+        r = sf_narrow(sf_div(4607182418800017408, wide, True, 8064, s), 8064, s)
+    else:
+        r = sf_div(1065353216, x, False, 8064, s)
+    mem.write_u32(s + 48, keep)
+    if (r & 2147483647) < 8388608:
+        return sf_signed(neg, 0, False)
+    return r
+
+
+# ---------------------------------------------------------------- lanes
+
+def sf_get(at: int, dbl: bool) -> int:
+    return mem.read_u64(at) if dbl else mem.read_u32(at)
+
+
+def sf_put(at: int, v: int, dbl: bool) -> None:
+    if dbl:
+        mem.write_u64(at, v)
+    else:
+        mem.write_u32(at, v)
+
+
+def sf_join(low: int, high: int) -> int:
+    """Two 32-bit patterns as one 64-bit pattern."""
+    h: int = high - 4294967296 if high >= 2147483648 else high
+    return (h * 4294967296) | low
+
+
+def sf_arith(op: int, pfx: int, imm: int, mx: int, s: int) -> None:
+    """SQRT, RSQRT, RCP, ADD, MUL, SUB, MIN, DIV, MAX and CMP on xmm0 (scratch +0) and xmm1 (+16)."""
+    dbl: bool = pfx == 1 or pfx == 3
+    size: int = 8 if dbl else 4
+    lanes: int = 1
+    if pfx < 2:
+        lanes = 16 // size
+    i: int = 0
+    while i < lanes:
+        at: int = s + i * size
+        a: int = sf_get(at, dbl)
+        b: int = sf_get(at + 16, dbl)
+        r: int = 0
+        if op == 0x58:
+            r = sf_add(a, b, False, dbl, mx, s)
+        elif op == 0x59:
+            r = sf_mul(a, b, dbl, mx, s)
+        elif op == 0x5C:
+            r = sf_add(a, b, True, dbl, mx, s)
+        elif op == 0x5E:
+            r = sf_div(a, b, dbl, mx, s)
+        elif op == 0x5D:
+            r = sf_minmax(a, b, False, dbl, mx, s)
+        elif op == 0x5F:
+            r = sf_minmax(a, b, True, dbl, mx, s)
+        elif op == 0x51:
+            r = sf_sqrt(b, dbl, mx, s)
+        elif op == 0x52:
+            r = sf_reciprocal(b, True, s)
+        elif op == 0x53:
+            r = sf_reciprocal(b, False, s)
+        elif sf_compare(a, b, imm & 7, dbl, mx, s):
+            r = -1 if dbl else SF_LOW32
+        sf_put(at, r, dbl)
+        i += 1
+
+
+def sf_convert_packed(op: int, pfx: int, mx: int, s: int) -> None:
+    """0F 5A, 5B and E6: xmm1 (scratch +16) into xmm0 (+0); the two slots never overlap."""
+    src: int = s + 16
+    i: int = 0
+    if op == 0x5A:
+        if pfx == 0:
+            while i < 2:
+                mem.write_u64(s + 8 * i, sf_widen(mem.read_u32(src + 4 * i), mx, s))
+                i += 1
+        elif pfx == 1:
+            while i < 2:
+                mem.write_u32(s + 4 * i, sf_narrow(mem.read_u64(src + 8 * i), mx, s))
+                i += 1
+            mem.write_u64(s + 8, 0)
+        elif pfx == 2:
+            mem.write_u64(s, sf_widen(mem.read_u32(src), mx, s))
+        else:
+            mem.write_u32(s, sf_narrow(mem.read_u64(src), mx, s))
+    elif op == 0x5B:
+        while i < 4:
+            v: int = mem.read_u32(src + 4 * i)
+            if pfx == 0:
+                if v >= 2147483648:
+                    v -= 4294967296
+                mem.write_u32(s + 4 * i, sf_from_int(v, False, mx, s))
+            else:
+                mem.write_u32(s + 4 * i, sf_to_int(v, False, False, pfx == 2, mx, s))
+            i += 1
+    elif pfx == 2:
+        while i < 2:
+            w: int = mem.read_u32(src + 4 * i)
+            if w >= 2147483648:
+                w -= 4294967296
+            mem.write_u64(s + 8 * i, sf_from_int(w, True, mx, s))
+            i += 1
+    else:
+        while i < 2:
+            mem.write_u32(s + 4 * i, sf_to_int(mem.read_u64(src + 8 * i), True, False, pfx == 1, mx, s))
+            i += 1
+        mem.write_u64(s + 8, 0)
+
+
+def sf_convert_scalar(pfx: int, wide: bool, op: int, mx: int, s: int) -> None:
+    """CVTSI2SS/SD (xmm0 from rax) and CVT(T)SS2SI/SD2SI (rax from xmm1)."""
+    dbl: bool = pfx == 3
+    if op == 0x2A:
+        v: int = mem.read_u64(s + 32)
+        if not wide:
+            v = v & SF_LOW32
+            if v >= 2147483648:
+                v -= 4294967296
+        sf_put(s, sf_from_int(v, dbl, mx, s), dbl)
+    else:
+        mem.write_u64(s + 32, sf_to_int(sf_get(s + 16, dbl), dbl, wide, op == 0x2C, mx, s))
+
+
+def sf_convert_mmx(pfx: int, op: int, modrm: int, mx: int, s: int) -> None:
+    """CVTPI2PS/PD (xmm0 from mm or m64) and CVT(T)PS2PI/PD2PI (mm from xmm1)."""
+    dbl: bool = pfx == 1
+    i: int = 0
+    if op == 0x2A:
+        in_memory: bool = (modrm >> 6) != 3
+        v: int = mem.read_u64(s + 16) if in_memory else soft_mm_read(s, modrm & 7)
+        # The memory forms stay in x87 state (as measured on an Intel host; the SDM says so only
+        # for CVTPI2PD).
+        if in_memory:
+            soft_img_reserved(s)
+            soft_tags(s)
+        else:
+            soft_mm_enter(s)
+        size: int = 8 if dbl else 4
+        while i < 2:
+            w: int = (v >> (32 * i)) & SF_LOW32
+            if w >= 2147483648:
+                w -= 4294967296
+            sf_put(s + i * size, sf_from_int(w, dbl, mx, s), dbl)
+            i += 1
+    else:
+        step: int = 8 if dbl else 4
+        low: int = sf_to_int(sf_get(s + 16, dbl), dbl, False, op == 0x2C, mx, s)
+        high: int = sf_to_int(sf_get(s + 16 + step, dbl), dbl, False, op == 0x2C, mx, s)
+        soft_mm_enter(s)
+        soft_mm_write(s, (modrm >> 3) & 7, sf_join(low, high))
+
+
+def sf_bitwise(op: int, s: int) -> None:
+    """ANDPS/PD, ANDNPS/PD, ORPS/PD, XORPS/PD."""
+    i: int = 0
+    while i < 16:
+        a: int = mem.read_u64(s + i)
+        b: int = mem.read_u64(s + 16 + i)
+        if op == 0x54:
+            a = a & b
+        elif op == 0x55:
+            a = ~a & b
+        elif op == 0x56:
+            a = a | b
+        else:
+            a = a ^ b
+        mem.write_u64(s + i, a)
+        i += 8
+
+
+def sf_shuffle(op: int, pfx: int, imm: int, s: int) -> None:
+    """UNPCKLPS/PD, UNPCKHPS/PD and SHUFPS/PD."""
+    if pfx == 1:
+        x: int = 0
+        y: int = 0
+        if op == 0x14:
+            x = 0
+        elif op == 0x15:
+            x = 1
+        else:
+            x = imm & 1
+        y = x if op != 0xC6 else (imm >> 1) & 1
+        low: int = mem.read_u64(s + 8 * x)
+        high: int = mem.read_u64(s + 16 + 8 * y)
+        mem.write_u64(s, low)
+        mem.write_u64(s + 8, high)
+        return
+    a: int = 0
+    b: int = 0
+    c: int = 0
+    d: int = 0
+    if op == 0xC6:
+        a = mem.read_u32(s + 4 * (imm & 3))
+        b = mem.read_u32(s + 4 * ((imm >> 2) & 3))
+        c = mem.read_u32(s + 16 + 4 * ((imm >> 4) & 3))
+        d = mem.read_u32(s + 16 + 4 * ((imm >> 6) & 3))
+    else:
+        first: int = 0 if op == 0x14 else 8
+        a = mem.read_u32(s + first)
+        b = mem.read_u32(s + 16 + first)
+        c = mem.read_u32(s + first + 4)
+        d = mem.read_u32(s + 16 + first + 4)
+    mem.write_u32(s, a)
+    mem.write_u32(s + 4, b)
+    mem.write_u32(s + 8, c)
+    mem.write_u32(s + 12, d)
+
+
+def sf_movmsk(pfx: int, s: int) -> None:
+    """MOVMSKPS/PD: the sign bits of xmm1 into rax."""
+    size: int = 8 if pfx == 1 else 4
+    lanes: int = 16 // size
+    out: int = 0
+    i: int = 0
+    while i < lanes:
+        out = out | ((mem.read_u8(s + 16 + i * size + size - 1) >> 7) << i)
+        i += 1
+    mem.write_u64(s + 32, out)
+
+
+# ---------------------------------------------------------------- dispatch
+
+def soft_float(fpu: bool, escape: bool, pfx: int, wide: bool, op: int, modrm: int, imm: int, s: int) -> bool:
+    """Do on the scratch block `s` what the stub of this template does; False when the template
+    is not a floating-point one of tu_fp_sse."""
+    if not escape or modrm < 0:
+        return False
+    mx: int = mem.read_u32(s + 48)
+    if op == 0x2A or op == 0x2C or op == 0x2D:
+        if pfx < 2:
+            if not fpu:
+                return False
+            sf_convert_mmx(pfx, op, modrm, mx, s)
+        else:
+            if fpu:
+                return False
+            sf_convert_scalar(pfx, wide, op, mx, s)
+        return True
+    if fpu or wide or modrm != 0xC1:
+        return False
+    if op == 0x51 or op == 0x58 or op == 0x59 or (op >= 0x5C and op <= 0x5F) or op == 0xC2:
+        sf_arith(op, pfx, imm, mx, s)
+    elif op == 0x52 or op == 0x53:
+        if pfx != 0 and pfx != 2:
+            return False
+        sf_arith(op, pfx, imm, mx, s)
+    elif op == 0x2E or op == 0x2F:
+        if pfx > 1:
+            return False
+        sf_comi(sf_get(s, pfx == 1), sf_get(s + 16, pfx == 1), op == 0x2F, pfx == 1, mx, s)
+    elif op == 0x5A:
+        sf_convert_packed(op, pfx, mx, s)
+    elif op == 0x5B:
+        if pfx > 2:
+            return False
+        sf_convert_packed(op, pfx, mx, s)
+    elif op == 0xE6:
+        if pfx == 0:
+            return False
+        sf_convert_packed(op, pfx, mx, s)
+    elif pfx > 1:
+        return False
+    elif op >= 0x54 and op <= 0x57:
+        sf_bitwise(op, s)
+    elif op == 0x14 or op == 0x15 or op == 0xC6:
+        sf_shuffle(op, pfx, imm, s)
+    elif op == 0x50:
+        sf_movmsk(pfx, s)
+    else:
+        return False
+    return True

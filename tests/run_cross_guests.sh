@@ -55,7 +55,9 @@ known=""
 [ "$(uname -s)" = Darwin ] && known=" net-refused "
 # On Apple Silicon the guest's floating point runs through Rosetta 2, which does not reproduce
 # x86 results bit for bit (NaN payloads, some compare predicates, x87 arithmetic).
-[ "$(uname -s)-$(uname -m)" = Darwin-arm64 ] && known="$known fp-libc fp-sse fp-x87 "
+if [ "$(uname -s)-$(uname -m)" = Darwin-arm64 ] && file "$3" | grep -q x86_64; then
+  known="$known fp-libc fp-sse fp-x87 "
+fi
 
 runtime=$(cd "$(dirname "$3")" && pwd)/$(basename "$3")
 engine=$4

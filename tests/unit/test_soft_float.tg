@@ -1,0 +1,359 @@
+"""tu_soft_float against the x86 host, template by template, on the whole scratch block.
+
+Only the RCP and RSQRT approximations are not compared bit for bit: their normal results are
+checked against the architectural bound of 1.5 * 2^-12 and then taken from the hardware.
+Usage: test_soft_float [cases per template] [seed]
+"""
+import mem
+import sys
+
+from tests.unit.soft_diff import SoftRandom, soft_case, soft_fill, soft_hardware, soft_same, x_want
+from tigruniversal.tu_soft_float import soft_float
+
+# What to put in the operand slots.
+K_F32: int = 0         # float32 lane pairs
+K_F64: int = 1         # float64 lane pairs
+K_I32: int = 2         # int32 lanes in the source
+K_GPR: int = 3         # integer in rax
+K_MM: int = 4          # int32 pair in the memory operand and in the MMX registers
+K_NARROW: int = 5      # float64 values around the float32 range
+K_BITS: int = 6        # anything
+
+
+def below(r: SoftRandom, n: int) -> int:
+    return (r.next() & 9223372036854775807) % n
+
+
+def mantissa(r: SoftRandom, mbits: int) -> int:
+    full: int = (1 << mbits) - 1
+    k: int = below(r, 7)
+    if k == 0:
+        return 0
+    if k == 1:
+        return full
+    if k == 2:
+        return 1 << below(r, mbits)
+    if k == 3:
+        return (full >> below(r, mbits)) << below(r, 3) & full
+    if k == 4:
+        n: int = below(r, mbits)
+        return full ^ ((1 << n) - 1)
+    return r.next() & full
+
+
+def pack(neg: int, e: int, m: int, mbits: int) -> int:
+    v: int = (e << mbits) | m
+    if neg != 0:
+        if mbits == 52:
+            return v | (-9223372036854775807 - 1)
+        return v | 2147483648
+    return v
+
+
+def number(r: SoftRandom, dbl: bool) -> int:
+    mbits: int = 52 if dbl else 23
+    bias: int = 1023 if dbl else 127
+    emax: int = 2047 if dbl else 255
+    neg: int = below(r, 2)
+    m: int = mantissa(r, mbits)
+    k: int = below(r, 14)
+    if k == 0:
+        return r.next() if dbl else r.next() & 4294967295
+    if k == 1:
+        return pack(neg, 0, 0, mbits)
+    if k == 2:
+        return pack(neg, 0, m, mbits)
+    if k == 3:
+        return pack(neg, emax, 0, mbits)
+    if k == 4:
+        if m == 0:
+            m = 1 << below(r, mbits)
+        return pack(neg, emax, m, mbits)
+    if k == 5:
+        return pack(neg, emax - 1 - below(r, 3), m, mbits)
+    if k == 6:
+        return pack(neg, 1 + below(r, 3), m, mbits)
+    if k == 7 or k == 8:
+        return pack(neg, bias + below(r, 9) - 4, m, mbits)
+    if k == 9:
+        # Integer conversion limits.
+        limits: list[int] = [-2, -1, 0, 1, 22, 23, 24, 30, 31, 32, 51, 52, 53, 62, 63, 64]
+        return pack(neg, bias + limits[below(r, len(limits))], m, mbits)
+    if k == 10:
+        # Halfway between two integers, and next to it.
+        e: int = below(r, mbits)
+        half: int = 1 << (mbits - e - 1)
+        m = (r.next() & ((1 << mbits) - 1)) & ~(half * 2 - 1) | half
+        return pack(neg, bias + e, m + below(r, 3) - 1, mbits)
+    if k == 11:
+        near: int = bias // 2 if below(r, 2) == 0 else bias + bias // 2
+        return pack(neg, near + below(r, 7) - 3, m, mbits)
+    return pack(neg, below(r, emax), m, mbits)
+
+
+def partner(r: SoftRandom, a: int, dbl: bool) -> int:
+    """A second operand, often chosen so that the result is near a boundary."""
+    mbits: int = 52 if dbl else 23
+    bias: int = 1023 if dbl else 127
+    emax: int = 2047 if dbl else 255
+    ea: int = (a >> mbits) & emax
+    k: int = below(r, 11)
+    b: int = number(r, dbl)
+    if k < 4:
+        return b
+    if k == 4:
+        v: int = a ^ pack(below(r, 2), 0, 0, mbits) if below(r, 2) == 0 else a
+        step: int = below(r, 7) - 3
+        low: int = v & (9223372036854775807 if dbl else 2147483647)
+        if low > 8 and low < (9223372036854775807 if dbl else 2147483647) - 8:
+            v += step
+        return v
+    e: int = 0
+    if k == 5 or k == 6:
+        e = ea + below(r, 2 * mbits + 10) - mbits - 5
+    else:
+        # Target exponent of a product or a quotient.
+        target: int = below(r, mbits + 6) - mbits - 3
+        if below(r, 2) == 0:
+            target = emax + below(r, 6) - 3
+        if k < 9:
+            e = target - ea + bias
+        else:
+            e = ea + bias - target
+    if e < 0:
+        e = 0
+    if e >= emax:
+        e = emax - 1
+    return pack(below(r, 2), e, mantissa(r, mbits), mbits)
+
+
+def narrow_source(r: SoftRandom) -> int:
+    if below(r, 3) == 0:
+        return number(r, True)
+    e: int = 0
+    k: int = below(r, 4)
+    if k == 0:
+        e = 1023 - 126 - below(r, 28) + 2
+    elif k == 1:
+        e = 1023 + 127 + below(r, 5) - 2
+    elif k == 2:
+        e = 1023 - 126 + below(r, 5) - 2
+    else:
+        e = 1023 + below(r, 200) - 100
+    tails: list[int] = [0, 268435456, 268435455, 268435457, 536870911]
+    tail: int = tails[below(r, 5)]
+    if below(r, 4) == 0:
+        tail = r.next() & 536870911
+    return pack(below(r, 2), e, (mantissa(r, 23) << 29) | tail, 52)
+
+
+def integer(r: SoftRandom, width: int) -> int:
+    """A signed integer of `width` bits, near the limits and the rounding halfway points."""
+    top: int = 9223372036854775807 if width == 64 else 2147483647
+    k: int = below(r, 7)
+    if k == 0:
+        return below(r, 11) - 5
+    if k == 1:
+        v: int = top - below(r, 1100 if width == 64 else 200)
+        return v if below(r, 2) == 0 else -v - 1 + below(r, 2) * below(r, 1100)
+    if k == 2:
+        return top if below(r, 2) == 0 else -top - 1
+    if k == 3 or k == 4:
+        p: int = 24 if below(r, 2) == 0 or width == 32 else 53
+        n: int = p + below(r, width - 1 - p)
+        h: int = (1 << n) | (1 << (n - p)) | ((below(r, 2) << (n - p + 1)))
+        h += below(r, 3) - 1
+        return h if below(r, 2) == 0 else -h
+    v2: int = r.next() >> below(r, 64)
+    if width == 32:
+        v2 = v2 & 4294967295
+        if v2 >= 2147483648:
+            v2 -= 4294967296
+    return v2
+
+
+def operands(r: SoftRandom, kind: int) -> None:
+    s: int = soft_case()
+    i: int = 0
+    if kind == K_F32:
+        while i < 4:
+            a: int = number(r, False)
+            mem.write_u32(s + 4 * i, a)
+            mem.write_u32(s + 16 + 4 * i, partner(r, a, False))
+            i += 1
+    elif kind == K_F64:
+        while i < 2:
+            c: int = number(r, True)
+            mem.write_u64(s + 8 * i, c)
+            mem.write_u64(s + 16 + 8 * i, partner(r, c, True))
+            i += 1
+    elif kind == K_I32:
+        while i < 4:
+            mem.write_u32(s + 16 + 4 * i, integer(r, 32) & 4294967295)
+            i += 1
+    elif kind == K_GPR:
+        v: int = integer(r, 64 if below(r, 2) == 0 else 32)
+        mem.write_u64(s + 32, v)
+    elif kind == K_MM:
+        while i < 2:
+            mem.write_u32(s + 16 + 4 * i, integer(r, 32) & 4294967295)
+            i += 1
+        i = 0
+        while i < 8:
+            mem.write_u32(s + 64 + 28 + 10 * i, integer(r, 32) & 4294967295)
+            mem.write_u32(s + 64 + 28 + 10 * i + 4, integer(r, 32) & 4294967295)
+            i += 1
+    elif kind == K_NARROW:
+        while i < 2:
+            mem.write_u64(s + 16 + 8 * i, narrow_source(r))
+            i += 1
+
+
+def magnitude(x: float) -> float:
+    return -x if x < 0.0 else x
+
+
+def accept_approximations(pfx: int, op: int) -> bool:
+    """Check the bound of each RCP/RSQRT lane that is an approximation, then take the
+    hardware's value so that the rest of the block can be compared exactly."""
+    s: int = soft_case()
+    lanes: int = 4 if pfx == 0 else 1
+    good: bool = True
+    i: int = 0
+    while i < lanes:
+        x: int = mem.read_u32(s + 16 + 4 * i)
+        e: int = (x >> 23) & 255
+        if e != 0 and e != 255 and (op == 0x53 or x < 2147483648):
+            hw: float = mem.read_f32(x_want + 4 * i)
+            sw: float = mem.read_f32(s + 4 * i)
+            close: bool = False
+            if hw == 0.0 or sw == 0.0:
+                # The boundary of flushing a tiny RCP result is implementation-specific.
+                close = magnitude(hw) < 0.0000000000000000000000000000000000000118 and magnitude(sw) < 0.0000000000000000000000000000000000000118
+            else:
+                close = magnitude(hw / sw - 1.0) <= 0.00036628
+            if close:
+                mem.write_u32(s + 4 * i, mem.read_u32(x_want + 4 * i))
+            else:
+                good = False
+        i += 1
+    return good
+
+
+class Totals:
+    templates: int
+    cases: int
+    failures: int
+
+    def __init__(self) -> None:
+        self.templates = 0
+        self.cases = 0
+        self.failures = 0
+
+
+totals: Totals = Totals()
+saved: int = mem.alloc(256)
+
+
+def check(r: SoftRandom, count: int, kind: int, fpu: bool, pfx: int, wide: bool, op: int, modrm: int, imm: int) -> None:
+    name: str = "pfx " + str(pfx) + " wide " + str(wide) + " op " + str(op) + " modrm " + str(modrm) + " imm " + str(imm)
+    s: int = soft_case()
+    failed: int = 0
+    n: int = 0
+    totals.templates += 1
+    while n < count and failed < 3:
+        soft_fill(r)
+        operands(r, kind)
+        # Now and then start with sticky flags already set.
+        if below(r, 16) == 0:
+            mem.write_u32(s + 48, mem.read_u32(s + 48) | below(r, 64))
+        form: int = modrm
+        if modrm == 256:
+            form = 192 | below(r, 8)
+        elif modrm == 257:
+            form = 193 | (below(r, 8) << 3)
+        byte: int = imm
+        if imm == 256:
+            byte = below(r, 256)
+        mem.copy(saved, s, 172)
+        soft_hardware(fpu, True, pfx, wide, op, form, byte)
+        if not soft_float(fpu, True, pfx, wide, op, form, byte, s):
+            print("not handled: " + name)
+            failed = 3
+        else:
+            good: bool = True
+            if op == 0x52 or op == 0x53:
+                good = accept_approximations(pfx, op)
+                if not good:
+                    print("out of bound: " + name)
+            if not soft_same(name, saved):
+                good = False
+            if not good:
+                failed += 1
+        n += 1
+    totals.cases += n
+    totals.failures += failed
+
+
+count: int = 20000
+seed: int = 1
+if len(sys.argv) > 1:
+    count = int(sys.argv[1])
+if len(sys.argv) > 2:
+    seed = int(sys.argv[2])
+r: SoftRandom = SoftRandom(seed)
+
+# add, mul, sub, min, div, max, sqrt in ps, pd, ss, sd; cmp with every predicate.
+for pfx in [0, 1, 2, 3]:
+    kind: int = K_F64 if pfx == 1 or pfx == 3 else K_F32
+    for op in [0x58, 0x59, 0x5C, 0x5D, 0x5E, 0x5F, 0x51]:
+        check(r, count, kind, False, pfx, False, op, 0xC1, -1)
+    for pred in [0, 1, 2, 3, 4, 5, 6, 7]:
+        check(r, count, kind, False, pfx, False, 0xC2, 0xC1, pred)
+for pfx in [0, 2]:
+    check(r, count, K_F32, False, pfx, False, 0x52, 0xC1, -1)
+    check(r, count, K_F32, False, pfx, False, 0x53, 0xC1, -1)
+for pfx in [0, 1]:
+    kind2: int = K_F64 if pfx == 1 else K_F32
+    check(r, count, kind2, False, pfx, False, 0x2E, 0xC1, -1)
+    check(r, count, kind2, False, pfx, False, 0x2F, 0xC1, -1)
+
+# Scalar conversions with a general register.
+for pfx in [2, 3]:
+    for wide in [False, True]:
+        check(r, count, K_GPR, False, pfx, wide, 0x2A, 0xC0, -1)
+        kind3: int = K_F64 if pfx == 3 else K_F32
+        check(r, count, kind3, False, pfx, wide, 0x2C, 0xC1, -1)
+        check(r, count, kind3, False, pfx, wide, 0x2D, 0xC1, -1)
+
+# MMX-register forms: memory and register source, then every destination register.
+for pfx in [0, 1]:
+    check(r, count, K_MM, True, pfx, False, 0x2A, 0x41, -1)
+    check(r, count, K_MM, True, pfx, False, 0x2A, 256, -1)
+    kind4: int = K_F64 if pfx == 1 else K_F32
+    check(r, count, kind4, True, pfx, False, 0x2C, 257, -1)
+    check(r, count, kind4, True, pfx, False, 0x2D, 257, -1)
+
+# Packed and scalar format conversions.
+check(r, count, K_F32, False, 0, False, 0x5A, 0xC1, -1)
+check(r, count, K_NARROW, False, 1, False, 0x5A, 0xC1, -1)
+check(r, count, K_F32, False, 2, False, 0x5A, 0xC1, -1)
+check(r, count, K_NARROW, False, 3, False, 0x5A, 0xC1, -1)
+check(r, count, K_I32, False, 0, False, 0x5B, 0xC1, -1)
+check(r, count, K_F32, False, 1, False, 0x5B, 0xC1, -1)
+check(r, count, K_F32, False, 2, False, 0x5B, 0xC1, -1)
+check(r, count, K_F64, False, 1, False, 0xE6, 0xC1, -1)
+check(r, count, K_I32, False, 2, False, 0xE6, 0xC1, -1)
+check(r, count, K_F64, False, 3, False, 0xE6, 0xC1, -1)
+
+# Bitwise, shuffle and sign mask forms.
+for pfx in [0, 1]:
+    for op in [0x14, 0x15, 0x54, 0x55, 0x56, 0x57]:
+        check(r, count, K_BITS, False, pfx, False, op, 0xC1, -1)
+    check(r, count, K_BITS, False, pfx, False, 0xC6, 0xC1, 256)
+    check(r, count, K_BITS, False, pfx, False, 0x50, 0xC1, -1)
+
+print("templates " + str(totals.templates) + " cases " + str(totals.cases))
+print("soft float failures " + str(totals.failures))
+if totals.failures != 0:
+    sys.exit(1)

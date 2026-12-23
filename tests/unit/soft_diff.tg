@@ -1,0 +1,114 @@
+"""Differential support for the software FP/SIMD backend: run a template on the x86 host through
+tu_fp_stub and compare the whole scratch block with what the software produced from the same
+input. Windows and other x86 hosts only.
+
+A test fills `soft_case()` (and may overwrite operands with chosen values), calls
+`soft_hardware` for the template, runs its software function on `soft_case()` and then calls
+`soft_same`."""
+import mem
+
+from tigruniversal.tu_fp_host import x_fp_invoke
+from tigruniversal.tu_fp_stub import x_scratch, x_stub
+
+SOFT_BYTES: int = 172
+
+
+class SoftRandom:
+    state: u64
+
+    def __init__(self, seed: int) -> None:
+        self.state = u64(seed * 2 + 1)
+
+    def next(self) -> int:
+        """64 pseudo-random bits (xorshift64*), as a signed int."""
+        x: u64 = self.state
+        x = x ^ (x >> 12)
+        x = x ^ x.wrapping_shl(25)
+        x = x ^ (x >> 27)
+        self.state = x
+        v: u64 = x.wrapping_mul(u64(2685821657736338717))
+        high: int = int(v >> 32)
+        if high >= 2147483648:
+            high -= 4294967296
+        return high * 4294967296 + int(v & u64(4294967295))
+
+
+x_case: int = mem.alloc(256)
+x_want: int = mem.alloc(256)
+
+
+def soft_case() -> int:
+    """The scratch block the software function works on."""
+    return x_case
+
+
+def soft_fill(r: SoftRandom) -> None:
+    """Random operands, flags with only the arithmetic bits, MXCSR with a random rounding mode
+    and FZ/DAZ and all exceptions masked, and an initialised x87 image (no tags empty)."""
+    i: int = 0
+    while i < 256:
+        mem.write_u64(x_case + i, 0)
+        i += 8
+    i = 0
+    while i < 40:
+        mem.write_u64(x_case + i, r.next())
+        i += 8
+    mem.write_u64(x_case + 40, 514 | (r.next() & 2261))
+    bits: int = r.next()
+    mem.write_u32(x_case + 48, 8064 | (bits & (0x6000 | 0x8000 | 0x0040)))
+    img: int = x_case + 64
+    mem.write_u16(img, 0x037F)
+    mem.write_u16(img + 4, (bits >> 20) & (7 << 11))
+    mem.write_u16(img + 8, 0)
+    # Reserved halves, which FNSAVE stores as ones.
+    for at in [2, 6, 10, 26]:
+        mem.write_u16(img + at, 65535)
+    i = 0
+    while i < 8:
+        mem.write_u64(img + 28 + 10 * i, r.next())
+        mem.write_u16(img + 28 + 10 * i + 8, r.next() & 65535)
+        i += 1
+
+
+def soft_hardware(fpu: bool, escape: bool, pfx: int, wide: bool, op: int, modrm: int, imm: int) -> None:
+    """Run the template on the host from a copy of the current case."""
+    s: int = x_scratch()
+    mem.copy(s, x_case, SOFT_BYTES)
+    x_fp_invoke(x_stub(fpu, escape, pfx, wide, op, modrm, imm), s)
+    mem.copy(x_want, s, SOFT_BYTES)
+    # Bytes 52..63 are where the stub saves the host's MXCSR and control word.
+    mem.copy(x_want + 52, x_case + 52, 12)
+    # FNSAVE stores host instruction and data pointers, which the runtime never shows.
+    mem.write_u32(x_want + 64 + 12, mem.read_u32(x_case + 64 + 12))
+    mem.write_u64(x_want + 64 + 16, mem.read_u64(x_case + 64 + 16))
+    mem.write_u16(x_want + 64 + 24, mem.read_u16(x_case + 64 + 24))
+
+
+def soft_hex(at: int, count: int) -> str:
+    digits: str = "0123456789abcdef"
+    out: list[str] = []
+    i: int = count - 1
+    while i >= 0:
+        b: int = mem.read_u8(at + i)
+        out.append(digits[b >> 4])
+        out.append(digits[b & 15])
+        i -= 1
+    return "".join(out)
+
+
+def soft_same(what: str, input_copy: int) -> bool:
+    """Whether the software result equals the hardware's; prints the first difference.
+    `input_copy` is a copy of the case taken before running the software function."""
+    i: int = 0
+    while i < SOFT_BYTES:
+        if mem.read_u8(x_case + i) != mem.read_u8(x_want + i):
+            print("DIFF " + what + " at byte " + str(i))
+            print("  in  dst " + soft_hex(input_copy, 16) + " src " + soft_hex(input_copy + 16, 16) + " gpr " + soft_hex(input_copy + 32, 8) + " mxcsr " + soft_hex(input_copy + 48, 4))
+            print("  hw  dst " + soft_hex(x_want, 16) + " gpr " + soft_hex(x_want + 32, 8) + " fl " + soft_hex(x_want + 40, 8) + " mxcsr " + soft_hex(x_want + 48, 4))
+            print("  sw  dst " + soft_hex(x_case, 16) + " gpr " + soft_hex(x_case + 32, 8) + " fl " + soft_hex(x_case + 40, 8) + " mxcsr " + soft_hex(x_case + 48, 4))
+            if i >= 64:
+                k: int = i - 64
+                print("  img hw " + soft_hex(x_want + 64 + k - k % 2, 10) + " sw " + soft_hex(x_case + 64 + k - k % 2, 10))
+            return False
+        i += 1
+    return True

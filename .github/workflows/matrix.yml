@@ -47,8 +47,8 @@ jobs:
           $hosts = @(
               @{ name = 'windows-x64'; exe = '.exe'; skip = 'mcp|linux_io'; flags = @('--release') }
               # Release code generation for linux-x64 crashes (docs/PORTING.md).
-              @{ name = 'linux-x64'; exe = ''; skip = 'mcp|linux_io|jit|ffi|sock_win'; flags = @('--debug', '--target', 'linux-x64', '--features', 'linux-host') }
-              @{ name = 'macos-x64'; exe = ''; skip = 'mcp|linux_io|jit|ffi|sock_win'; flags = @('--release', '--target', 'macos-x64', '--features', 'macos-host') }
+              @{ name = 'linux-x64'; exe = ''; skip = 'mcp|linux_io|jit|ffi|sock_win|soft_'; flags = @('--debug', '--target', 'linux-x64', '--features', 'linux-host') }
+              @{ name = 'macos-x64'; exe = ''; skip = 'mcp|linux_io|jit|ffi|sock_win|soft_'; flags = @('--release', '--target', 'macos-x64', '--features', 'macos-host') }
           )
           $failed = 0
           foreach ($h in $hosts) {

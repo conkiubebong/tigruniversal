@@ -1,0 +1,475 @@
+"""Differential test of tu_soft_x87 against the x87 of the host (x86 hosts only).
+
+Every template that tu_fp_x87 can run, on random blocks weighted to edge values. Everything must be
+identical, except the transcendental instructions: their results may differ by a few ulp, and C1
+with them. Optional arguments: cases per template, seed."""
+import mem
+import sys
+
+from tigruniversal.tu_soft_x87 import soft_x87
+from tigruniversal.tu_fp_x87 import x87_reg_ok, x87_size
+from soft_diff import SoftRandom, soft_case, soft_fill, soft_hardware, soft_hex, x_want
+
+ULP_LIMIT: int = 2
+
+
+def pick(r: SoftRandom, n: int) -> int:
+    return ((r.next() >> 8) & 1099511627775) % n
+
+
+def bits32(r: SoftRandom) -> int:
+    return (r.next() >> 16) & 4294967295
+
+
+def put80(at: int, se: int, high: int, low: int) -> None:
+    mem.write_u32(at, low)
+    mem.write_u32(at + 4, high)
+    mem.write_u16(at + 8, se)
+
+
+def significand_low(r: SoftRandom, kind: int) -> int:
+    """Low words that provoke rounding ties and carries at 24, 53 and 64 bits."""
+    if kind == 0:
+        return 0
+    if kind == 1:
+        return 4294967295
+    if kind == 2:
+        return 2048 * pick(r, 4)
+    if kind == 3:
+        return 1024
+    if kind == 4:
+        return pick(r, 4)
+    return bits32(r)
+
+
+def edge80(r: SoftRandom, at: int) -> None:
+    sign: int = pick(r, 2) * 32768
+    low: int = significand_low(r, pick(r, 9))
+    high: int = bits32(r) | 2147483648
+    shape: int = pick(r, 8)
+    if shape == 0:
+        high = 2147483648
+        low = 0
+    elif shape == 1:
+        high = 4294967295
+    elif shape == 2:
+        high = 2147483648 + 128 * pick(r, 4)
+    exponent: int = 16383
+    kind: int = pick(r, 24)
+    if kind == 0:
+        put80(at, sign, 0, 0)
+        return
+    if kind == 1:
+        # Denormal.
+        high = high & 2147483647
+        if pick(r, 3) == 0:
+            high = 0
+            low = 1 + pick(r, 3)
+        put80(at, sign, high, low)
+        return
+    if kind == 2:
+        put80(at, sign, high, low)
+        return
+    if kind == 3:
+        # Unnormal and pseudo-values.
+        exponent = 32767 if pick(r, 2) == 0 else 1 + pick(r, 32766)
+        put80(at, sign | exponent, high & 2147483647, low if pick(r, 2) == 0 else 0)
+        return
+    if kind == 4:
+        put80(at, sign | 32767, 2147483648, 0)
+        return
+    if kind == 5:
+        put80(at, sign | 32767, high | 1073741824, low)
+        return
+    if kind == 6:
+        high = 2147483648 | (high & 1073741823)
+        if high == 2147483648 and low == 0:
+            low = 1 + pick(r, 3)
+        put80(at, sign | 32767, high, low)
+        return
+    if kind <= 11:
+        exponent = 16383 + pick(r, 9) - 4
+    elif kind <= 14:
+        exponent = 16383 + pick(r, 141) - 70
+    elif kind == 15:
+        exponent = 1 + pick(r, 70)
+    elif kind == 16:
+        exponent = 32766 - pick(r, 70)
+    elif kind == 17:
+        # Around the range of binary32 and binary64.
+        base: list[int] = [16383 - 126, 16383 - 1022, 16383 + 127, 16383 + 1023]
+        exponent = base[pick(r, 4)] + pick(r, 71) - 60
+    elif kind == 18:
+        # Around the integer ranges and the last fraction bit.
+        base2: list[int] = [15, 31, 59, 63]
+        exponent = 16383 + base2[pick(r, 4)] + pick(r, 5) - 3
+    elif kind == 19:
+        # Scales large enough to leave the extended range.
+        exponent = 16383 + 12 + pick(r, 8)
+    elif kind == 20:
+        high = 2147483648
+        low = 0
+        exponent = 16383 + pick(r, 7) - 3
+    else:
+        exponent = 1 + pick(r, 32766)
+    put80(at, sign | exponent, high, low)
+
+
+def edge_float(r: SoftRandom, at: int, size: int) -> None:
+    ebits: int = 8 if size == 4 else 11
+    hbits: int = 23 if size == 4 else 20
+    top: int = (1 << ebits) - 1
+    sign: int = pick(r, 2) * 2147483648
+    frac: int = bits32(r) & ((1 << hbits) - 1)
+    low: int = significand_low(r, pick(r, 8))
+    kind: int = pick(r, 8)
+    exponent: int = pick(r, top + 1)
+    if kind == 0:
+        exponent = 0
+        frac = 0
+        low = 0
+    elif kind == 1:
+        exponent = 0
+    elif kind == 2:
+        exponent = top
+        if pick(r, 2) == 0:
+            frac = 0
+            low = 0
+    elif kind <= 5:
+        exponent = (top >> 1) + pick(r, 9) - 4
+    if size == 4:
+        mem.write_u32(at, sign | (exponent << hbits) | frac)
+    else:
+        mem.write_u32(at, low)
+        mem.write_u32(at + 4, sign | (exponent << hbits) | frac)
+
+
+def edge_int(r: SoftRandom, at: int, size: int) -> None:
+    v: int = r.next()
+    kind: int = pick(r, 5)
+    if kind == 0:
+        v = pick(r, 5) - 2
+    elif kind == 1:
+        v = (1 << (8 * size - 2)) * 2 - 1 if size < 8 else 9223372036854775807
+        if pick(r, 2) == 0:
+            v = 0 - v - pick(r, 2)
+    elif kind == 2:
+        v = pick(r, 20000) - 10000
+    mem.write_u64(at, 0)
+    if size == 2:
+        mem.write_u16(at, v & 65535)
+    elif size == 4:
+        mem.write_u32(at, v & 4294967295)
+    else:
+        mem.write_u64(at, v)
+
+
+def edge_bcd(r: SoftRandom, at: int) -> None:
+    kind: int = pick(r, 6)
+    i: int = 0
+    while i < 9:
+        b: int = 16 * pick(r, 10) + pick(r, 10)
+        if kind == 0:
+            b = 0
+        elif kind == 1:
+            b = 153
+        elif kind == 2:
+            b = pick(r, 256)
+        mem.write_u8(at + i, b)
+        i += 1
+    mem.write_u8(at + 9, pick(r, 2) * 128 + (pick(r, 128) if kind == 2 else 0))
+
+
+def prepare(r: SoftRandom, op: int, modrm: int) -> None:
+    soft_fill(r)
+    s: int = soft_case()
+    img: int = s + 64
+    # Control word: every precision and rounding mode, mostly all exceptions masked.
+    cw: int = 63 | (pick(r, 16) << 8)
+    if pick(r, 6) == 0:
+        cw = (cw & ~63) | pick(r, 64)
+    if pick(r, 8) == 0:
+        cw = cw | (bits32(r) & 61632)
+    if pick(r, 4) == 0:
+        cw = (cw & ~768) | 768
+    mem.write_u16(img, cw)
+    # Status word: TOP, condition codes and old flags, never a pending unmasked exception.
+    status: int = bits32(r) & (32768 | 18176 | 14336 | 128)
+    if pick(r, 2) == 0:
+        status = status | (bits32(r) & 127 & (cw | (64 if (cw & 1) != 0 else 0)))
+    mem.write_u16(img + 4, status)
+    top: int = (status >> 11) & 7
+    tags: int = 0
+    mode: int = pick(r, 4)
+    i: int = 0
+    while i < 8:
+        empty: bool = False
+        if mode == 1:
+            empty = pick(r, 6) == 0
+        elif mode == 2:
+            empty = pick(r, 2) == 0
+        elif mode == 3:
+            empty = i == ((top + 7) & 7) or pick(r, 8) == 0
+        if empty:
+            tags = tags | (3 << (2 * i))
+        else:
+            tags = tags | (pick(r, 3) << (2 * i))
+        i += 1
+    mem.write_u16(img + 8, tags)
+    i = 0
+    while i < 8:
+        edge80(r, img + 28 + 10 * i)
+        i += 1
+    # Pairs that are equal, opposite or neighbours.
+    if pick(r, 6) == 0:
+        other: int = 1 if modrm < 0xC0 else modrm & 7
+        mem.copy(img + 28 + 10 * other, img + 28, 10)
+        twist: int = pick(r, 4)
+        if twist == 1:
+            mem.write_u16(img + 28 + 10 * other + 8, mem.read_u16(img + 36) ^ 32768)
+        elif twist == 2:
+            mem.write_u8(img + 28 + 10 * other, mem.read_u8(img + 28) ^ (1 << pick(r, 8)))
+        elif twist == 3 and (mem.read_u16(img + 36) & 32767) < 32000:
+            mem.write_u16(img + 28 + 10 * other + 8, mem.read_u16(img + 36) + pick(r, 130))
+    if modrm >= 0xC0:
+        return
+    g: int = (modrm >> 3) & 7
+    size: int = x87_size(op, g)
+    if size < 0:
+        return
+    at: int = s + 16
+    mem.write_u64(at, 0)
+    mem.write_u64(at + 8, 0)
+    if op == 0xDA or op == 0xDE or (op == 0xDB and g == 0) or (op == 0xDF and (g == 0 or g == 5)):
+        edge_int(r, at, size)
+    elif op == 0xDF and g == 4:
+        edge_bcd(r, at)
+    elif size == 10:
+        edge80(r, at)
+    else:
+        edge_float(r, at, size)
+
+
+def transcendental(op: int, modrm: int) -> bool:
+    return op == 0xD9 and (modrm == 0xF0 or modrm == 0xF1 or modrm == 0xF2 or modrm == 0xF3 or modrm == 0xF9
+                           or modrm == 0xFB or modrm == 0xFE or modrm == 0xFF)
+
+
+def restrict(r: SoftRandom, modrm: int) -> None:
+    """Operands inside the documented domain of F2XM1 and FYL2XP1, and mostly ordinary ones for
+    the others."""
+    img: int = soft_case() + 64
+    at: int = img + 28
+    se: int = mem.read_u16(at + 8)
+    e: int = se & 32767
+    if modrm == 0xF0 or modrm == 0xF9:
+        limit: int = 16382 if modrm == 0xF0 else 16380
+        if e > limit and not (modrm == 0xF0 and se == (se & 32768) + 16383 and mem.read_u64(at) == (-9223372036854775807 - 1)):
+            if e != 32767:
+                mem.write_u16(at + 8, (se & 32768) | (limit - (pick(r, 4) if pick(r, 3) != 0 else pick(r, 80))))
+    elif pick(r, 2) == 0:
+        put80(at, (se & 32768) | (16383 + pick(r, 140) - 70), bits32(r) | 2147483648, bits32(r))
+        if pick(r, 2) == 0:
+            put80(at + 10, (pick(r, 2) * 32768) | (16383 + pick(r, 40) - 20), bits32(r) | 2147483648, bits32(r))
+    # Near multiples of pi/2, where the reduction matters.
+    if (modrm == 0xFE or modrm == 0xFF or modrm == 0xF2 or modrm == 0xFB) and pick(r, 10) == 0:
+        k: int = pick(r, 4)
+        put80(at, (pick(r, 2) * 32768) | (16383 + k), 3373259426, 560513589 + pick(r, 5) - 2)
+
+
+def u64_at(at: int) -> u64:
+    return u64(mem.read_u32(at + 4)).wrapping_mul(u64(4294967296)) | u64(mem.read_u32(at))
+
+
+def ulps(hw: int, sw: int) -> int:
+    """Distance of two 80-bit registers in units of the last place of the hardware's."""
+    hs: int = mem.read_u16(hw + 8)
+    ss: int = mem.read_u16(sw + 8)
+    a: u64 = u64_at(hw)
+    b: u64 = u64_at(sw)
+    if hs == ss:
+        d: u64 = a - b if a > b else b - a
+        return int(d) if d < u64(1000000) else 1000000
+    if (hs & 32768) != (ss & 32768) or (hs & 32767) == 32767 or (ss & 32767) == 32767:
+        return 1000000
+    top: u64 = u64(1) << 63
+    full: u64 = top - u64(1) + top
+    he: int = hs & 32767
+    se: int = ss & 32767
+    if se == he + 1 or (he == 0 and se == 1):
+        if he == 0:
+            d0: u64 = b - a
+            return int(d0) if d0 < u64(1000000) else 1000000
+        up: u64 = full - a
+        over: u64 = b - top
+        if up < u64(1000000) and over < u64(1000000):
+            return int(up) + 1 + 2 * int(over)
+    if he == se + 1 or (se == 0 and he == 1):
+        if se == 0:
+            d1: u64 = a - b
+            return int(d1) if d1 < u64(1000000) else 1000000
+        up2: u64 = full - b
+        over2: u64 = a - top
+        if up2 < u64(1000000) and over2 < u64(1000000):
+            return (int(up2) + 2) // 2 + int(over2)
+    return 1000000
+
+
+def dump(label: str, block: int) -> None:
+    img: int = block + 64
+    line: str = "  " + label + " cw " + soft_hex(img, 2) + " sw " + soft_hex(img + 4, 2) + " tw " + soft_hex(img + 8, 2)
+    line = line + " fl " + soft_hex(block + 40, 2) + " ax " + soft_hex(block + 32, 2) + " src " + soft_hex(block + 16, 10) + " st"
+    i: int = 0
+    while i < 8:
+        line = line + " " + soft_hex(img + 28 + 10 * i, 10)
+        i += 1
+    print(line)
+
+
+def name(op: int, modrm: int) -> str:
+    digits: str = "0123456789ABCDEF"
+    return digits[op >> 4] + digits[op & 15] + " " + digits[modrm >> 4] + digits[modrm & 15]
+
+
+class Stats:
+    worst: list[int]
+    inexact: list[int]
+    seen: list[int]
+    c1: list[int]
+
+    def __init__(self) -> None:
+        self.worst = []
+        self.inexact = []
+        self.seen = []
+        self.c1 = []
+        i: int = 0
+        while i < 256:
+            self.worst.append(0)
+            self.inexact.append(0)
+            self.seen.append(0)
+            self.c1.append(0)
+            i += 1
+
+
+stats: Stats = Stats()
+
+
+def same(op: int, modrm: int) -> bool:
+    s: int = soft_case()
+    fuzzy: bool = transcendental(op, modrm)
+    i: int = 0
+    while i < 92:
+        if mem.read_u8(s + i) != mem.read_u8(x_want + i):
+            if not (fuzzy and i == 69 and (mem.read_u8(s + i) ^ mem.read_u8(x_want + i)) == 2):
+                return False
+        i += 1
+    if fuzzy and mem.read_u8(s + 69) != mem.read_u8(x_want + 69):
+        stats.c1[modrm] = stats.c1[modrm] + 1
+    i = 0
+    while i < 8:
+        hw: int = x_want + 92 + 10 * i
+        sw: int = s + 92 + 10 * i
+        if mem.read_u64(hw) != mem.read_u64(sw) or mem.read_u16(hw + 8) != mem.read_u16(sw + 8):
+            if not fuzzy:
+                return False
+            d: int = ulps(hw, sw)
+            if d > ULP_LIMIT:
+                return False
+            stats.inexact[modrm] = stats.inexact[modrm] + 1
+            if d > stats.worst[modrm]:
+                stats.worst[modrm] = d
+        i += 1
+    return True
+
+
+x_saved: int = mem.alloc(256)
+
+
+def run(r: SoftRandom, op: int, modrm: int, cases: int) -> int:
+    s: int = soft_case()
+    n: int = 0
+    while n < cases:
+        prepare(r, op, modrm)
+        if transcendental(op, modrm):
+            restrict(r, modrm)
+            stats.seen[modrm] = stats.seen[modrm] + 1
+        mem.copy(x_saved, s, 176)
+        soft_hardware(True, False, 0, False, op, modrm, -1)
+        if not soft_x87(op, modrm, s):
+            print("FAIL unsupported " + name(op, modrm))
+            return 1
+        if not same(op, modrm):
+            print("FAIL " + name(op, modrm) + " case " + str(n))
+            dump("in", x_saved)
+            dump("hw", x_want)
+            dump("sw", s)
+            return 1
+        n += 1
+    return 0
+
+
+def normalize(r: SoftRandom, cases: int) -> int:
+    """FNSTSW AX as used on an edited image: any control, status, tag and reserved words,
+    including pending unmasked exceptions."""
+    s: int = soft_case()
+    n: int = 0
+    while n < cases:
+        soft_fill(r)
+        i: int = 0
+        while i < 8:
+            edge80(r, s + 92 + 10 * i)
+            i += 1
+        for at in [0, 2, 4, 6, 8, 10, 26]:
+            mem.write_u16(s + 64 + at, bits32(r) & 65535)
+        mem.copy(x_saved, s, 176)
+        soft_hardware(True, False, 0, False, 0xDF, 0xE0, -1)
+        if not soft_x87(0xDF, 0xE0, s) or not same(0xDF, 0xE0):
+            print("FAIL normalize case " + str(n))
+            dump("in", x_saved)
+            dump("hw", x_want)
+            dump("sw", s)
+            return 1
+        n += 1
+    return 0
+
+
+def main() -> None:
+    cases: int = 3000
+    if len(sys.argv) > 1:
+        cases = int(sys.argv[1])
+    seed: int = 87
+    if len(sys.argv) > 2:
+        seed = int(sys.argv[2])
+    r: SoftRandom = SoftRandom(seed)
+    failed: int = 0
+    templates: int = 0
+    op: int = 0xD8
+    while op <= 0xDF:
+        g: int = 0
+        while g < 8:
+            # The control forms of D9 and DD are not templates.
+            if x87_size(op, g) != 0 and not (op == 0xD9 and g >= 4):
+                templates += 1
+                failed += run(r, op, 0x41 | (g << 3), cases * 4)
+            g += 1
+        b: int = 0xC0
+        while b <= 0xFF:
+            if x87_reg_ok(op, b) or (op == 0xDF and b == 0xE0):
+                templates += 1
+                count: int = cases
+                if (b & 7) != 1 and not (op == 0xD9 and b >= 0xE0):
+                    count = cases // 4
+                if op == 0xD9 and b >= 0xE0:
+                    count = cases * 4
+                failed += run(r, op, b, count)
+            b += 1
+        op += 1
+    failed += normalize(r, cases * 4)
+    t: list[int] = [0xF0, 0xF1, 0xF2, 0xF3, 0xF9, 0xFB, 0xFE, 0xFF]
+    for m in t:
+        print("D9 " + str(m) + ": cases " + str(stats.seen[m]) + ", registers not identical " + str(stats.inexact[m]) + ", worst ulp " + str(stats.worst[m]) + ", C1 differs " + str(stats.c1[m]))
+    print(str(templates) + " templates")
+    print("soft x87 failures " + str(failed))
+
+
+main()

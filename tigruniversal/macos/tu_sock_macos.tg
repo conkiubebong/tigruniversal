@@ -24,9 +24,20 @@ def tu_sm_socket(af: i32, kind: i32, proto: i32) -> i32:
 def tu_sm_close(fd: i32) -> i32:
     pass
 
+#if feature("arm64-host")
+# Variadic on ARM64: the third argument goes on the stack, after six unused registers.
+@extern("C", dll="libSystem.B.dylib", name="fcntl")
+def x_fcntl9(fd: i32, command: i32, a: int, b: int, c: int, d: int, e: int, f: int, argument: int) -> i32:
+    pass
+
+
+def tu_sm_fcntl(fd: i32, command: i32, argument: i32) -> i32:
+    return x_fcntl9(fd, command, 0, 0, 0, 0, 0, 0, int(argument))
+#else
 @extern("C", dll="libSystem.B.dylib", name="fcntl")
 def tu_sm_fcntl(fd: i32, command: i32, argument: i32) -> i32:
     pass
+#endif
 
 @extern("C", dll="libSystem.B.dylib", name="connect")
 def tu_sm_connect(fd: i32, address: int, size: u32) -> i32:
@@ -84,9 +95,20 @@ def tu_sm_shutdown(fd: i32, how: i32) -> i32:
 def tu_sm_poll(fds: int, count: u32, timeout: i32) -> i32:
     pass
 
+#if feature("arm64-host")
+# Variadic on ARM64: the third argument goes on the stack, after six unused registers.
+@extern("C", dll="libSystem.B.dylib", name="ioctl")
+def x_ioctl9(fd: i32, request: int, a: int, b: int, c: int, d: int, e: int, f: int, argument: int) -> i32:
+    pass
+
+
+def tu_sm_ioctl(fd: i32, request: int, argument: int) -> i32:
+    return x_ioctl9(fd, request, 0, 0, 0, 0, 0, 0, int(argument))
+#else
 @extern("C", dll="libSystem.B.dylib", name="ioctl")
 def tu_sm_ioctl(fd: i32, request: int, argument: int) -> i32:
     pass
+#endif
 
 @extern("C", dll="libSystem.B.dylib", name="clock_gettime")
 def tu_sm_clock(clock: i32, out: int) -> i32:

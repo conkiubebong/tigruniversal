@@ -4,13 +4,17 @@ A stub is built only from the fixed bytes below plus one instruction whose prefi
 ModRM come from the callers' whitelists (tu_fp_sse, tu_fp_x87); the only guest-derived byte is a
 validated imm8. Operands live in the private scratch block, never in guest memory. The code area
 is W^X: a page is writable only while a stub is being written into it. The host-dependent part
-is tu_fp_host.
+is tu_fp_host. With feature "softfp" no stub is built: a "stub" is the packed template, and
+tu_soft executes it in software on the same scratch block.
 """
 import mem
 
 from tigruniversal.tu_types import TuCpu, TU_OK, TU_FAULT_UNDEF
+#if feature("softfp")
+from tigruniversal.tu_soft import tu_soft_exec
+#else
 from tigruniversal.tu_fp_host import x_fp_invoke, x_fp_entry, x_fp_code_alloc, x_fp_code_write
-
+#endif
 # Scratch layout.
 FP_DST: int = 0      # xmm0 in/out (16 bytes)
 FP_SRC: int = 16     # xmm1 in, and the memory operand of x87/MMX instructions (16 bytes)
@@ -33,7 +37,11 @@ class TuStubCache:
     slots: list[int]
 
     def __init__(self) -> None:
+#if feature("softfp")
+        self.code = 0
+#else
         self.code = x_fp_code_alloc(FP_SLOT * FP_SLOTS)
+#endif
         self.scratch = mem.alloc(1024)
         mem.fill(self.scratch, 0, 1024)
         self.used = 0
@@ -53,6 +61,19 @@ def x_scratch() -> int:
     return x_cache.scratch
 
 
+def x_key(fpu: bool, escape: bool, pfx: int, wide: bool, op: int, modrm: int, imm: int) -> int:
+    """The template packed into one non-zero int."""
+    key: int = pfx | (op << 3) | ((modrm + 1) << 11) | ((imm + 1) << 20)
+    if fpu:
+        key = key | (1 << 29)
+    if escape:
+        key = key | (1 << 30)
+    if wide:
+        key = key | (1 << 31)
+    return key
+
+
+#if not feature("softfp")
 def x_body(fpu: bool, escape: bool, pfx: int, wide: bool, op: int, modrm: int, imm: int) -> list[int]:
     out: list[int] = x_fp_entry()
     head: list[int] = [0x0F, 0xAE, 0x59, 52, 0xD9, 0x79, 56]         # stmxcsr, fnstcw (host)
@@ -100,13 +121,7 @@ def x_body(fpu: bool, escape: bool, pfx: int, wide: bool, op: int, modrm: int, i
 
 def x_stub(fpu: bool, escape: bool, pfx: int, wide: bool, op: int, modrm: int, imm: int) -> int:
     """Address of the stub for this template; built on first use."""
-    key: int = pfx | (op << 3) | ((modrm + 1) << 11) | ((imm + 1) << 20)
-    if fpu:
-        key = key | (1 << 29)
-    if escape:
-        key = key | (1 << 30)
-    if wide:
-        key = key | (1 << 31)
+    key: int = x_key(fpu, escape, pfx, wide, op, modrm, imm)
     h: int = (key ^ (key >> 7) ^ (key >> 17)) & (FP_HASH - 1)
     while x_cache.keys[h] != -1:
         if x_cache.keys[h] == key:
@@ -127,6 +142,19 @@ def x_stub(fpu: bool, escape: bool, pfx: int, wide: bool, op: int, modrm: int, i
     x_cache.keys[h] = key
     x_cache.slots[h] = at
     return at
+
+
+def x_invoke(stub: int, scratch: int) -> bool:
+    x_fp_invoke(stub, scratch)
+    return True
+#else
+def x_stub(fpu: bool, escape: bool, pfx: int, wide: bool, op: int, modrm: int, imm: int) -> int:
+    return x_key(fpu, escape, pfx, wide, op, modrm, imm)
+
+
+def x_invoke(stub: int, scratch: int) -> bool:
+    return tu_soft_exec(stub, scratch)
+#endif
 
 
 def x_flags_in(cpu: TuCpu) -> None:
@@ -161,7 +189,8 @@ def x_run(cpu: TuCpu, stub: int) -> int:
     unmasked is reported as unsupported and leaves MXCSR unchanged."""
     s: int = x_cache.scratch
     mem.write_u32(s + FP_MXCSR, (cpu.mxcsr & 65472) | 8064)
-    x_fp_invoke(stub, s)
+    if not x_invoke(stub, s):
+        return TU_FAULT_UNDEF
     raised: int = mem.read_u32(s + FP_MXCSR) & 63
     if (raised & ~(cpu.mxcsr >> 7) & 63) != 0:
         return TU_FAULT_UNDEF
@@ -201,5 +230,5 @@ def x_img_normalize(cpu: TuCpu) -> None:
     """Let the host recompute tags and summary bits of an edited scratch image (FNSTSW AX body,
     which never traps)."""
     mem.write_u32(x_cache.scratch + FP_MXCSR, 8064)
-    x_fp_invoke(x_stub(True, False, 0, False, 0xDF, 0xE0, -1), x_cache.scratch)
+    x_invoke(x_stub(True, False, 0, False, 0xDF, 0xE0, -1), x_cache.scratch)
     x_img_save(cpu)

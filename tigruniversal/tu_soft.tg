@@ -1,0 +1,20 @@
+"""Software execution of one stub template, in place of the x86 host (feature "softfp")."""
+from tigruniversal.tu_soft_int import soft_int
+from tigruniversal.tu_soft_float import soft_float
+from tigruniversal.tu_soft_x87 import soft_x87
+
+
+def tu_soft_exec(key: int, s: int) -> bool:
+    """`key` is the template as tu_fp_stub.x_key packs it. False when it is not implemented."""
+    pfx: int = key & 7
+    op: int = (key >> 3) & 255
+    modrm: int = ((key >> 11) & 511) - 1
+    imm: int = ((key >> 20) & 511) - 1
+    fpu: bool = (key & (1 << 29)) != 0
+    escape: bool = (key & (1 << 30)) != 0
+    wide: bool = (key & (1 << 31)) != 0
+    if fpu and not escape:
+        return soft_x87(op, modrm, s)
+    if soft_int(fpu, escape, pfx, wide, op, modrm, imm, s):
+        return True
+    return soft_float(fpu, escape, pfx, wide, op, modrm, imm, s)

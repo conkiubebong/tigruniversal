@@ -1,0 +1,2056 @@
+"""Software x87 for hosts that cannot execute x86 (ADR "FP/SIMD"): replaces the host stub
+`x_stub(True, False, 0, False, op, modrm, -1)` of opcodes D8..DF on the same scratch block.
+
+Arithmetic, rounding and conversions are integer code with the results and flags of the hardware.
+The transcendental instructions work on a 128-bit significand and are close to the hardware, not
+identical: the last bit (and C1) may differ. Angles are reduced with the 66-bit pi of the hardware.
+
+The ARM64 backend has only &, |, ^, ==, wrapping add, sub and mul for `u64`, so shifts and unsigned
+comparisons go through the `xf_` helpers, which work on `int`."""
+import mem
+
+from tigruniversal.tu_soft_state import SOFT_SRC, SOFT_GPR, SOFT_FLAGS, SOFT_IMG, soft_tags, soft_img_reserved
+
+# Status word bits.
+XF_IE: int = 1
+XF_DE: int = 2
+XF_ZE: int = 4
+XF_OE: int = 8
+XF_UE: int = 16
+XF_PE: int = 32
+XF_SF: int = 64
+XF_C0: int = 256
+XF_C1: int = 512
+XF_C2: int = 1024
+XF_C3: int = 16384
+
+# Classes of an 80-bit value.
+XK_ZERO: int = 0
+XK_DENORMAL: int = 1
+XK_NORMAL: int = 2
+XK_INF: int = 3
+XK_QNAN: int = 4
+XK_SNAN: int = 5
+XK_UNSUPPORTED: int = 6
+
+
+# ---------------------------------------------------------------- 64-bit helpers
+
+def xf_u(high: int, low: int) -> u64:
+    return u64(high).wrapping_mul(u64(4294967296)) | u64(low)
+
+
+def xf_top() -> u64:
+    return xf_u(2147483648, 0)
+
+
+def xf_ones() -> u64:
+    return xf_u(4294967295, 4294967295)
+
+
+def xf_bit63(x: u64) -> bool:
+    return (x & xf_top()) != u64(0)
+
+
+def xf_low63(x: u64) -> int:
+    return int(x & xf_u(2147483647, 4294967295))
+
+
+def xf_pow2(n: int) -> u64:
+    if n == 63:
+        return xf_top()
+    return u64(1 << n)
+
+
+def xf_shl(x: u64, n: int) -> u64:
+    if n >= 64:
+        return u64(0)
+    return x.wrapping_mul(xf_pow2(n))
+
+
+def xf_shr(x: u64, n: int) -> u64:
+    if n >= 64:
+        return u64(0)
+    if n == 0:
+        return x
+    out: u64 = u64(xf_low63(x) >> n)
+    if xf_bit63(x):
+        out = out | xf_pow2(63 - n)
+    return out
+
+
+def xf_below(a: u64, b: u64) -> bool:
+    """Unsigned a < b."""
+    high: bool = xf_bit63(b)
+    if xf_bit63(a) != high:
+        return high
+    return xf_low63(a) < xf_low63(b)
+
+
+def xf_mulhi(a: u64, b: u64) -> u64:
+    m: u64 = u64(4294967295)
+    a0: u64 = a & m
+    a1: u64 = xf_shr(a, 32)
+    b0: u64 = b & m
+    b1: u64 = xf_shr(b, 32)
+    p00: u64 = a0.wrapping_mul(b0)
+    p01: u64 = a0.wrapping_mul(b1)
+    p10: u64 = a1.wrapping_mul(b0)
+    p11: u64 = a1.wrapping_mul(b1)
+    mid: u64 = xf_shr(p00, 32).wrapping_add(p01 & m).wrapping_add(p10 & m)
+    return p11.wrapping_add(xf_shr(p01, 32)).wrapping_add(xf_shr(p10, 32)).wrapping_add(xf_shr(mid, 32))
+
+
+def xf_read64(at: int) -> u64:
+    return xf_u(mem.read_u32(at + 4), mem.read_u32(at))
+
+
+def xf_write64(at: int, v: u64) -> None:
+    mem.write_u32(at, int(v & u64(4294967295)))
+    mem.write_u32(at + 4, int(xf_shr(v, 32)))
+
+
+# ---------------------------------------------------------------- wide floats
+
+class XfWide:
+    """(-1)^s * (hi:lo) * 2^(e - 127), with bit 63 of hi set, or zero (hi = lo = 0)."""
+    s: int
+    e: int
+    hi: u64
+    lo: u64
+
+    def __init__(self, s: int, e: int, hi: u64, lo: u64) -> None:
+        self.s = s
+        self.e = e
+        self.hi = hi
+        self.lo = lo
+
+
+def xw_zero(s: int) -> XfWide:
+    return XfWide(s, 0, u64(0), u64(0))
+
+
+def xw_is_zero(a: XfWide) -> bool:
+    return a.hi == u64(0) and a.lo == u64(0)
+
+
+def xw_norm(s: int, e: int, hi: u64, lo: u64) -> XfWide:
+    if hi == u64(0):
+        if lo == u64(0):
+            return xw_zero(s)
+        hi = lo
+        lo = u64(0)
+        e -= 64
+    step: int = 32
+    n: int = 0
+    while step > 0:
+        if xf_shr(hi, 64 - n - step) == u64(0):
+            n += step
+        step = step // 2
+    if n > 0:
+        hi = xf_shl(hi, n) | xf_shr(lo, 64 - n)
+        lo = xf_shl(lo, n)
+    return XfWide(s, e - n, hi, lo)
+
+
+def xw_jam(a: XfWide, d: int) -> XfWide:
+    """The significand of `a` shifted right by d, lost bits collected in the last one. The result is
+    not normalised and its exponent is that of `a` plus d."""
+    hi: u64 = a.hi
+    lo: u64 = a.lo
+    if d <= 0:
+        return XfWide(a.s, a.e, hi, lo)
+    lost: bool = False
+    if d >= 128:
+        lost = hi != u64(0) or lo != u64(0)
+        hi = u64(0)
+        lo = u64(0)
+    elif d >= 64:
+        lost = lo != u64(0) or xf_shl(hi, 128 - d) != u64(0)
+        lo = xf_shr(hi, d - 64)
+        hi = u64(0)
+    else:
+        lost = xf_shl(lo, 64 - d) != u64(0)
+        lo = xf_shr(lo, d) | xf_shl(hi, 64 - d)
+        hi = xf_shr(hi, d)
+    if lost:
+        lo = lo | u64(1)
+    return XfWide(a.s, a.e + d, hi, lo)
+
+
+def xw_less(a: XfWide, b: XfWide) -> bool:
+    """|a| < |b| for non-zero values."""
+    if a.e != b.e:
+        return a.e < b.e
+    if a.hi != b.hi:
+        return xf_below(a.hi, b.hi)
+    return xf_below(a.lo, b.lo)
+
+
+def xw_add(a: XfWide, b: XfWide) -> XfWide:
+    """Sum of two values; an exact zero from opposite values has sign 0."""
+    if xw_is_zero(a):
+        return b
+    if xw_is_zero(b):
+        return a
+    if xw_less(a, b):
+        t: XfWide = a
+        a = b
+        b = t
+    c: XfWide = xw_jam(b, a.e - b.e)
+    if a.s == c.s:
+        lo: u64 = a.lo.wrapping_add(c.lo)
+        carry: u64 = u64(1) if xf_below(lo, a.lo) else u64(0)
+        hi: u64 = a.hi.wrapping_add(c.hi)
+        over: bool = xf_below(hi, a.hi)
+        hi2: u64 = hi.wrapping_add(carry)
+        if xf_below(hi2, hi):
+            over = True
+        if over:
+            lost: u64 = lo & u64(1)
+            lo = xf_shr(lo, 1) | xf_shl(hi2, 63) | lost
+            return XfWide(a.s, a.e + 1, xf_shr(hi2, 1) | xf_top(), lo)
+        return XfWide(a.s, a.e, hi2, lo)
+    low: u64 = a.lo.wrapping_sub(c.lo)
+    borrow: u64 = u64(1) if xf_below(a.lo, c.lo) else u64(0)
+    high: u64 = a.hi.wrapping_sub(c.hi).wrapping_sub(borrow)
+    if high == u64(0) and low == u64(0):
+        return xw_zero(0)
+    return xw_norm(a.s, a.e, high, low)
+
+
+def xw_neg(a: XfWide) -> XfWide:
+    return XfWide(a.s ^ 1, a.e, a.hi, a.lo)
+
+
+def xw_sub(a: XfWide, b: XfWide) -> XfWide:
+    return xw_add(a, xw_neg(b))
+
+
+def xw_mul(a: XfWide, b: XfWide) -> XfWide:
+    s: int = a.s ^ b.s
+    if xw_is_zero(a) or xw_is_zero(b):
+        return xw_zero(s)
+    r0: u64 = a.lo.wrapping_mul(b.lo)
+    r1: u64 = xf_mulhi(a.lo, b.lo)
+    r2: u64 = a.hi.wrapping_mul(b.hi)
+    r3: u64 = xf_mulhi(a.hi, b.hi)
+    k: int = 0
+    while k < 2:
+        x: u64 = a.lo if k == 0 else a.hi
+        y: u64 = b.hi if k == 0 else b.lo
+        pl: u64 = x.wrapping_mul(y)
+        ph: u64 = xf_mulhi(x, y)
+        r1 = r1.wrapping_add(pl)
+        if xf_below(r1, pl):
+            ph = ph.wrapping_add(u64(1))
+        r2 = r2.wrapping_add(ph)
+        if xf_below(r2, ph):
+            r3 = r3.wrapping_add(u64(1))
+        k += 1
+    e: int = a.e + b.e + 1
+    if not xf_bit63(r3):
+        r3 = xf_shl(r3, 1) | xf_shr(r2, 63)
+        r2 = xf_shl(r2, 1) | xf_shr(r1, 63)
+        r1 = xf_shl(r1, 1)
+        e -= 1
+    if r1 != u64(0) or r0 != u64(0):
+        r2 = r2 | u64(1)
+    return XfWide(s, e, r3, r2)
+
+
+def xw_div(a: XfWide, b: XfWide) -> XfWide:
+    """a / b for non-zero b."""
+    s: int = a.s ^ b.s
+    if xw_is_zero(a):
+        return xw_zero(s)
+    rh: u64 = a.hi
+    rl: u64 = a.lo
+    carry: bool = False
+    e: int = a.e - b.e
+    if xf_below(rh, b.hi) or (rh == b.hi and xf_below(rl, b.lo)):
+        carry = xf_bit63(rh)
+        rh = xf_shl(rh, 1) | xf_shr(rl, 63)
+        rl = xf_shl(rl, 1)
+        e -= 1
+    qh: u64 = u64(0)
+    ql: u64 = u64(0)
+    i: int = 0
+    while i < 128:
+        bit: u64 = u64(0)
+        if carry or xf_below(b.hi, rh) or (rh == b.hi and not xf_below(rl, b.lo)):
+            borrow: u64 = u64(1) if xf_below(rl, b.lo) else u64(0)
+            rl = rl.wrapping_sub(b.lo)
+            rh = rh.wrapping_sub(b.hi).wrapping_sub(borrow)
+            bit = u64(1)
+        qh = xf_shl(qh, 1) | xf_shr(ql, 63)
+        ql = xf_shl(ql, 1) | bit
+        carry = xf_bit63(rh)
+        rh = xf_shl(rh, 1) | xf_shr(rl, 63)
+        rl = xf_shl(rl, 1)
+        i += 1
+    if carry or rh != u64(0) or rl != u64(0):
+        ql = ql | u64(1)
+    return XfWide(s, e, qh, ql)
+
+
+def xw_divn(a: XfWide, n: int) -> XfWide:
+    """a / n for 0 < n < 2^31."""
+    if xw_is_zero(a):
+        return a
+    m: u64 = u64(4294967295)
+    limbs: list[int] = [int(xf_shr(a.hi, 32)), int(a.hi & m), int(xf_shr(a.lo, 32)), int(a.lo & m), 0, 0]
+    q: list[u64] = []
+    rem: int = 0
+    i: int = 0
+    while i < 6:
+        # rem < n < 2^31, so rem * 2^32 + limb fits.
+        cur: int = rem * 4294967296 + limbs[i]
+        q.append(u64(cur // n))
+        rem = cur % n
+        i += 1
+    # q holds 192 bits; the value of its first 128 is the quotient at the exponent of a.
+    hi: u64 = xf_shl(q[0], 32) | q[1]
+    lo: u64 = xf_shl(q[2], 32) | q[3]
+    ext: u64 = xf_shl(q[4], 32) | q[5]
+    shift: int = 0
+    while not xf_bit63(hi):
+        hi = xf_shl(hi, 1) | xf_shr(lo, 63)
+        lo = xf_shl(lo, 1) | xf_shr(ext, 63)
+        ext = xf_shl(ext, 1)
+        shift += 1
+    if ext != u64(0) or rem != 0:
+        lo = lo | u64(1)
+    return XfWide(a.s, a.e - shift, hi, lo)
+
+
+def xw_u64(s: int, v: u64) -> XfWide:
+    return xw_norm(s, 127, u64(0), v)
+
+
+def xw_int(v: int) -> XfWide:
+    if v < 0:
+        return xw_u64(1, u64(0 - v))
+    return xw_u64(0, u64(v))
+
+
+def xw_pow2(s: int, e: int) -> XfWide:
+    return XfWide(s, e, xf_top(), u64(0))
+
+
+def xw_sqrt(a: XfWide) -> XfWide:
+    """Square root of a positive value with at most 64 significant bits, correctly roundable."""
+    odd: int = a.e & 1
+    nh: u64 = xf_shr(a.hi, 1 - odd)
+    nl: u64 = xf_shl(a.hi, 63 + odd) if odd == 0 else u64(0)
+    root: u64 = u64(0)
+    i: int = 63
+    while i >= 0:
+        t: u64 = root | xf_shl(u64(1), i)
+        ph: u64 = xf_mulhi(t, t)
+        pl: u64 = t.wrapping_mul(t)
+        if xf_below(ph, nh) or (ph == nh and not xf_below(nl, pl)):
+            root = t
+        i -= 1
+    sl: u64 = root.wrapping_mul(root)
+    remh: u64 = nh.wrapping_sub(xf_mulhi(root, root)).wrapping_sub(u64(1) if xf_below(nl, sl) else u64(0))
+    reml: u64 = nl.wrapping_sub(sl)
+    low: u64 = u64(0)
+    if remh != u64(0) or xf_below(root, reml):
+        low = xf_top() | u64(1)
+    elif reml != u64(0):
+        low = u64(1)
+    return XfWide(0, (a.e - odd) // 2, root, low)
+
+
+# ---------------------------------------------------------------- rounding
+
+class XfRounded:
+    """e is the exponent of bit 63 of sig; sig has bit 63 clear only for denormal and zero."""
+    e: int
+    sig: u64
+    flags: int
+    up: bool
+
+    def __init__(self, e: int, sig: u64) -> None:
+        self.e = e
+        self.sig = sig
+        self.flags = 0
+        self.up = False
+
+
+def xf_cut(s: int, hi: u64, lo: u64, p: int, rc: int) -> XfRounded:
+    """hi:lo rounded to the top p bits of hi; e is the carry out."""
+    guard: bool = False
+    rest: bool = False
+    unit: u64 = u64(1)
+    kept: u64 = hi
+    if p == 64:
+        guard = xf_bit63(lo)
+        rest = xf_shl(lo, 1) != u64(0)
+    else:
+        unit = xf_shl(u64(1), 64 - p)
+        tail: u64 = hi & unit.wrapping_sub(u64(1))
+        half: u64 = xf_shr(unit, 1)
+        guard = (tail & half) != u64(0)
+        rest = (tail & half.wrapping_sub(u64(1))) != u64(0) or lo != u64(0)
+        kept = hi ^ tail
+    out: XfRounded = XfRounded(0, kept)
+    if not guard and not rest:
+        return out
+    out.flags = XF_PE
+    up: bool = False
+    if rc == 0:
+        up = guard and (rest or (kept & unit) != u64(0))
+    elif rc == 1:
+        up = s == 1
+    elif rc == 2:
+        up = s == 0
+    if up:
+        out.up = True
+        out.sig = kept.wrapping_add(unit)
+        if out.sig == u64(0):
+            out.sig = xf_top()
+            out.e = 1
+    return out
+
+
+def xf_round(w: XfWide, p: int, emin: int, emax: int, rc: int, unmasked: int) -> XfRounded:
+    """Round a wide value to p bits and the exponent range; `unmasked` holds the unmasked exception
+    bits, for which over- and underflow deliver the biased result."""
+    if xw_is_zero(w):
+        return XfRounded(emin, u64(0))
+    r: XfRounded = xf_cut(w.s, w.hi, w.lo, p, rc)
+    e: int = w.e + r.e
+    if e < emin:
+        if (unmasked & XF_UE) != 0:
+            r.flags = r.flags | XF_UE
+            r.e = e + 24576
+            if r.e < emin:
+                r.flags = XF_UE | XF_PE
+                r.e = emin
+                r.sig = u64(0)
+                r.up = False
+            return r
+        d: XfWide = xw_jam(w, emin - w.e)
+        r = xf_cut(w.s, d.hi, d.lo, p, rc)
+        r.e = emin
+        if r.flags != 0:
+            r.flags = r.flags | XF_UE
+        return r
+    r.e = e
+    if e > emax:
+        if (unmasked & XF_OE) != 0:
+            r.flags = r.flags | XF_OE
+            r.e = e - 24576
+            if r.e <= emax:
+                return r
+            # Still too large after the bias: infinity.
+            r.flags = XF_OE | XF_PE
+            r.e = emax + 1
+            r.sig = xf_top()
+            r.up = True
+            return r
+        r.flags = XF_OE | XF_PE
+        if rc == 0 or (rc == 1 and w.s == 1) or (rc == 2 and w.s == 0):
+            r.e = emax + 1
+            r.sig = xf_top()
+            r.up = True
+        else:
+            r.e = emax
+            r.sig = xf_shl(xf_shr(xf_ones(), 64 - p), 64 - p)
+            r.up = False
+    return r
+
+
+class XfInt:
+    """Magnitude of a value rounded to an integer."""
+    mag: u64
+    huge: bool
+    inexact: bool
+    up: bool
+
+    def __init__(self) -> None:
+        self.mag = u64(0)
+        self.huge = False
+        self.inexact = False
+        self.up = False
+
+
+def xf_to_int(w: XfWide, rc: int) -> XfInt:
+    out: XfInt = XfInt()
+    if xw_is_zero(w):
+        return out
+    if w.e > 63:
+        out.huge = True
+        return out
+    d: XfWide = xw_jam(w, 63 - w.e)
+    out.mag = d.hi
+    if d.lo == u64(0):
+        return out
+    out.inexact = True
+    if rc == 0:
+        out.up = xf_below(xf_top(), d.lo) or (d.lo == xf_top() and (d.hi & u64(1)) != u64(0))
+    elif rc == 1:
+        out.up = w.s == 1
+    elif rc == 2:
+        out.up = w.s == 0
+    if out.up:
+        out.mag = d.hi.wrapping_add(u64(1))
+        if out.mag == u64(0):
+            out.huge = True
+    return out
+
+
+# ---------------------------------------------------------------- 80-bit values
+
+class XfVal:
+    """An operand in the extended format. `den` marks a denormal m32 or m64 source."""
+    se: int
+    sig: u64
+    den: bool
+
+    def __init__(self, se: int, sig: u64) -> None:
+        self.se = se
+        self.sig = sig
+        self.den = False
+
+
+def xv_indefinite() -> XfVal:
+    return XfVal(65535, xf_u(3221225472, 0))
+
+
+def xv_zero(s: int) -> XfVal:
+    return XfVal(s * 32768, u64(0))
+
+
+def xv_inf(s: int) -> XfVal:
+    return XfVal(s * 32768 + 32767, xf_top())
+
+
+def xv_one() -> XfVal:
+    return XfVal(16383, xf_top())
+
+
+def xv_sign(v: XfVal) -> int:
+    return v.se >> 15
+
+
+def xv_kind(v: XfVal) -> int:
+    e: int = v.se & 32767
+    j: bool = xf_bit63(v.sig)
+    if e == 0:
+        return XK_ZERO if v.sig == u64(0) else XK_DENORMAL
+    if not j:
+        return XK_UNSUPPORTED
+    if e != 32767:
+        return XK_NORMAL
+    if xf_shl(v.sig, 1) == u64(0):
+        return XK_INF
+    return XK_QNAN if (v.sig & xf_shr(xf_top(), 1)) != u64(0) else XK_SNAN
+
+
+def xv_denormal(v: XfVal) -> bool:
+    return v.den or xv_kind(v) == XK_DENORMAL
+
+
+def xv_wide(v: XfVal) -> XfWide:
+    """A finite value."""
+    e: int = v.se & 32767
+    if e == 0:
+        e = 1
+    return xw_norm(v.se >> 15, e - 16383, v.sig, u64(0))
+
+
+def xv_quiet(v: XfVal) -> XfVal:
+    return XfVal(v.se, v.sig | xf_shr(xf_top(), 1))
+
+
+def xv_nan(a: XfVal, b: XfVal) -> XfVal:
+    """The NaN result of two operands of which at least one is a NaN."""
+    ka: int = xv_kind(a)
+    kb: int = xv_kind(b)
+    na: bool = ka == XK_QNAN or ka == XK_SNAN
+    nb: bool = kb == XK_QNAN or kb == XK_SNAN
+    if na and not nb:
+        return xv_quiet(a)
+    if nb and not na:
+        return xv_quiet(b)
+    if ka != kb:
+        return a if ka == XK_QNAN else b
+    if xf_below(b.sig, a.sig) or (a.sig == b.sig and xv_sign(a) == 0):
+        return xv_quiet(a)
+    return xv_quiet(b)
+
+
+def xv_pack(s: int, r: XfRounded) -> XfVal:
+    e: int = r.e + 16383 if xf_bit63(r.sig) else 0
+    return XfVal(s * 32768 + e, r.sig)
+
+
+def xv_from_float(bits: u64, ebits: int, fbits: int) -> XfVal:
+    """A binary32 or binary64 memory operand, unchanged in value and NaN kind."""
+    s: int = int(xf_shr(bits, ebits + fbits))
+    top: int = (1 << ebits) - 1
+    e: int = int(xf_shr(bits, fbits) & u64(top))
+    f: u64 = xf_shl(bits, 64 - fbits)
+    bias: int = top >> 1
+    if e == top:
+        return XfVal(s * 32768 + 32767, xf_top() | xf_shr(f, 1))
+    if e != 0:
+        return XfVal(s * 32768 + e - bias + 16383, xf_top() | xf_shr(f, 1))
+    if f == u64(0):
+        return xv_zero(s)
+    w: XfWide = xw_norm(s, 0 - bias, f, u64(0))
+    out: XfVal = XfVal(s * 32768 + w.e + 16383, w.hi)
+    out.den = True
+    return out
+
+
+def xv_from_wide(w: XfWide) -> XfVal:
+    """An exactly representable value."""
+    if xw_is_zero(w):
+        return xv_zero(w.s)
+    return XfVal(w.s * 32768 + w.e + 16383, w.hi)
+
+
+# ---------------------------------------------------------------- the FPU
+
+class XfFpu:
+    s: int
+    cw: int
+    sw: int
+    top: int
+    empty: list[bool]
+    se: list[int]
+    sig: list[u64]
+
+    def __init__(self, s: int) -> None:
+        img: int = s + SOFT_IMG
+        self.s = s
+        self.cw = (mem.read_u16(img) & 7999) | 64
+        self.sw = mem.read_u16(img + 4)
+        self.top = (self.sw >> 11) & 7
+        tags: int = mem.read_u16(img + 8)
+        self.empty = []
+        self.se = []
+        self.sig = []
+        i: int = 0
+        while i < 8:
+            self.empty.append(((tags >> (2 * i)) & 3) == 3)
+            at: int = img + 28 + 10 * ((i - self.top) & 7)
+            self.se.append(mem.read_u16(at + 8))
+            self.sig.append(xf_read64(at))
+            i += 1
+
+    def commit(self) -> None:
+        img: int = self.s + SOFT_IMG
+        sw: int = self.sw & ~(128 | 32768 | 14336)
+        sw = sw | (self.top << 11)
+        if (sw & ~self.cw & 63) != 0:
+            sw = sw | 128 | 32768
+        mem.write_u16(img, self.cw)
+        mem.write_u16(img + 4, sw)
+        tags: int = 0
+        i: int = 0
+        while i < 8:
+            if self.empty[i]:
+                tags = tags | (3 << (2 * i))
+            at: int = img + 28 + 10 * ((i - self.top) & 7)
+            xf_write64(at, self.sig[i])
+            mem.write_u16(at + 8, self.se[i])
+            i += 1
+        mem.write_u16(img + 8, tags)
+        soft_img_reserved(self.s)
+        soft_tags(self.s)
+
+    def rc(self) -> int:
+        return (self.cw >> 10) & 3
+
+    def precision(self) -> int:
+        pc: int = (self.cw >> 8) & 3
+        if pc == 0:
+            return 24
+        return 53 if pc == 2 else 64
+
+    def raised(self, flags: int) -> bool:
+        """Set exception flags; whether one of them is unmasked."""
+        self.sw = self.sw | flags
+        return (flags & ~self.cw & 63) != 0
+
+    def c1(self, on: bool) -> None:
+        self.sw = self.sw & ~XF_C1
+        if on:
+            self.sw = self.sw | XF_C1
+
+    def c2(self, on: bool) -> None:
+        self.sw = self.sw & ~XF_C2
+        if on:
+            self.sw = self.sw | XF_C2
+
+    def st_empty(self, i: int) -> bool:
+        return self.empty[(self.top + i) & 7]
+
+    def get(self, i: int) -> XfVal:
+        k: int = (self.top + i) & 7
+        return XfVal(self.se[k], self.sig[k])
+
+    def put(self, i: int, v: XfVal) -> None:
+        k: int = (self.top + i) & 7
+        self.se[k] = v.se
+        self.sig[k] = v.sig
+        self.empty[k] = False
+
+    def free(self, i: int) -> None:
+        self.empty[(self.top + i) & 7] = True
+
+    def pop(self) -> None:
+        self.free(0)
+        self.top = (self.top + 1) & 7
+
+    def underflow(self) -> bool:
+        """Stack underflow; whether the instruction has to stop."""
+        self.c1(False)
+        return self.raised(XF_IE | XF_SF)
+
+    def push(self, v: XfVal) -> None:
+        self.top = (self.top - 1) & 7
+        self.put(0, v)
+
+    def overflow(self) -> bool:
+        """Sets the flags of a push onto a full stack."""
+        if self.st_empty(7):
+            return False
+        self.sw = self.sw | XF_IE | XF_SF | XF_C1
+        return True
+
+    def load(self, v: XfVal, have: bool) -> None:
+        """Push v (FLD family); `have` is False when the source register is empty."""
+        self.c1(False)
+        if not have:
+            if not self.underflow():
+                self.push(xv_indefinite())
+            return
+        if self.overflow():
+            if (self.cw & 1) != 0:
+                self.push(xv_indefinite())
+            return
+        self.push(v)
+
+    def deliver(self, w: XfWide, i: int, p: int) -> None:
+        """Round a result into ST(i): C1, OE, UE, PE."""
+        r: XfRounded = xf_round(w, p, -16382, 16383, self.rc(), ~self.cw & 63)
+        self.c1(r.up)
+        self.sw = self.sw | r.flags
+        self.put(i, xv_pack(w.s, r))
+
+    def repack(self, i: int) -> None:
+        """A pseudo-denormal that an instruction returns unchanged gets exponent 1; nothing is
+        signalled, even for a denormal with underflow unmasked."""
+        k: int = (self.top + i) & 7
+        if (self.se[k] & 32767) == 0 and xf_bit63(self.sig[k]):
+            self.se[k] = self.se[k] | 1
+
+    def deliver_tiny(self, w: XfWide, i: int) -> None:
+        """f(x) ~ x for a tiny x: the hardware returns x, inexact, in every rounding mode."""
+        r: XfRounded = xf_round(xf_inexact(w), 64, -16382, 16383, 0, ~self.cw & 63)
+        self.sw = self.sw | r.flags
+        self.put(i, xv_pack(w.s, r))
+
+    def deliver_exact(self, w: XfWide) -> None:
+        """An exact remainder into ST0."""
+        self.deliver(w, 0, 64)
+
+
+# ---------------------------------------------------------------- operand checks
+
+def xf_nan_or_bad(f: XfFpu, a: XfVal, b: XfVal) -> XfVal:
+    """Response to NaN or unsupported operands. Call only when `xf_special(a, b)`."""
+    ka: int = xv_kind(a)
+    kb: int = xv_kind(b)
+    if ka == XK_UNSUPPORTED or kb == XK_UNSUPPORTED:
+        f.sw = f.sw | XF_IE
+        return xv_indefinite()
+    if ka == XK_SNAN or kb == XK_SNAN:
+        f.sw = f.sw | XF_IE
+    return xv_nan(a, b)
+
+
+def xf_special(a: XfVal, b: XfVal) -> bool:
+    return xv_kind(a) >= XK_QNAN or xv_kind(b) >= XK_QNAN
+
+
+def xf_blocked(f: XfFpu, flag: int) -> bool:
+    """A flag of `f.sw` set by this instruction that is unmasked."""
+    return (f.sw & flag) != 0 and (f.cw & flag) == 0
+
+
+# ---------------------------------------------------------------- arithmetic
+
+def xf_arith(f: XfFpu, g: int, dest: int, src: XfVal, have: bool, pops: bool) -> None:
+    """g: 0 add, 1 mul, 4 dest-src, 5 src-dest, 6 dest/src, 7 src/dest."""
+    if f.st_empty(dest) or not have:
+        if not f.underflow():
+            f.put(dest, xv_indefinite())
+            if pops:
+                f.pop()
+        return
+    a: XfVal = f.get(dest)
+    b: XfVal = src
+    f.c1(False)
+    result: XfVal = xv_indefinite()
+    done: bool = True
+    ka: int = xv_kind(a)
+    kb: int = xv_kind(b)
+    sa: int = xv_sign(a)
+    sb: int = xv_sign(b)
+    invalid: bool = False
+    if xf_special(a, b):
+        result = xf_nan_or_bad(f, a, b)
+        if ((xv_kind(a) == XK_SNAN or xv_kind(b) == XK_SNAN or ka == XK_UNSUPPORTED or kb == XK_UNSUPPORTED)
+                and (f.cw & 1) == 0):
+            return
+    else:
+        if g == 0 or g == 4 or g == 5:
+            if ka == XK_INF and kb == XK_INF:
+                eff: int = sa ^ sb
+                invalid = eff == 1 if g == 0 else eff == 0
+        elif g == 1:
+            invalid = (ka == XK_INF and kb == XK_ZERO) or (ka == XK_ZERO and kb == XK_INF)
+        else:
+            invalid = (ka == XK_INF and kb == XK_INF) or (ka == XK_ZERO and kb == XK_ZERO)
+        if invalid:
+            if f.raised(XF_IE):
+                return
+        elif (g == 6 and kb == XK_ZERO and ka != XK_INF) or (g == 7 and ka == XK_ZERO and kb != XK_INF):
+            if f.raised(XF_ZE):
+                return
+            result = xv_inf(sa ^ sb)
+        else:
+            if xv_denormal(a) or xv_denormal(b):
+                if f.raised(XF_DE):
+                    return
+            done = False
+            if ka == XK_INF or kb == XK_INF:
+                done = True
+                if g == 0 or g == 4 or g == 5:
+                    if ka == XK_INF:
+                        result = xv_inf(sa ^ 1 if g == 5 else sa)
+                    else:
+                        result = xv_inf(sb ^ 1 if g == 4 else sb)
+                elif g == 1:
+                    result = xv_inf(sa ^ sb)
+                elif (g == 6 and ka == XK_INF) or (g == 7 and kb == XK_INF):
+                    result = xv_inf(sa ^ sb)
+                else:
+                    result = xv_zero(sa ^ sb)
+    if done:
+        f.put(dest, result)
+        if pops:
+            f.pop()
+        return
+    x: XfWide = xv_wide(a)
+    y: XfWide = xv_wide(b)
+    w: XfWide = xw_zero(0)
+    if g == 1:
+        w = xw_mul(x, y)
+    elif g == 6:
+        w = xw_div(x, y)
+    elif g == 7:
+        w = xw_div(y, x)
+    else:
+        if g == 4:
+            y = xw_neg(y)
+        elif g == 5:
+            x = xw_neg(x)
+        w = xw_add(x, y)
+        if xw_is_zero(w):
+            zs: int = 1 if f.rc() == 1 else 0
+            if xw_is_zero(x) and xw_is_zero(y) and x.s == y.s:
+                zs = x.s
+            w = xw_zero(zs)
+    f.deliver(w, dest, f.precision())
+    if pops:
+        f.pop()
+
+
+def xf_compare(f: XfFpu, src: XfVal, have: bool, quiet: bool) -> int:
+    """Compare ST0 with src: 0 greater, 1 less, 4 equal, 7 unordered (C3 C2 C0 as bits 2..0, C3
+    high). An unmasked exception adds 8: the condition is still reported, but nothing is popped."""
+    if f.st_empty(0) or not have:
+        f.c1(False)
+        if f.raised(XF_IE | XF_SF):
+            return 15
+        return 7
+    a: XfVal = f.get(0)
+    b: XfVal = src
+    ka: int = xv_kind(a)
+    kb: int = xv_kind(b)
+    if ka >= XK_QNAN or kb >= XK_QNAN:
+        if not quiet or ka >= XK_SNAN or kb >= XK_SNAN:
+            if f.raised(XF_IE):
+                return 15
+        return 7
+    stop: int = 0
+    if xv_denormal(a) or xv_denormal(b):
+        if f.raised(XF_DE):
+            stop = 8
+    return stop + xf_order(a, b)
+
+
+def xf_order(a: XfVal, b: XfVal) -> int:
+    """The condition of two ordered values."""
+    ka: int = xv_kind(a)
+    kb: int = xv_kind(b)
+    if ka == XK_ZERO and kb == XK_ZERO:
+        return 4
+    sa: int = xv_sign(a)
+    sb: int = xv_sign(b)
+    if ka == XK_ZERO:
+        return 0 if sb == 1 else 1
+    if kb == XK_ZERO:
+        return 1 if sa == 1 else 0
+    if sa != sb:
+        return 1 if sa == 1 else 0
+    x: XfWide = xv_wide(a)
+    y: XfWide = xv_wide(b)
+    if ka == XK_INF and kb == XK_INF:
+        return 4
+    less: bool = False
+    if ka == XK_INF:
+        less = False
+    elif kb == XK_INF:
+        less = True
+    elif x.e == y.e and x.hi == y.hi:
+        return 4
+    else:
+        less = xw_less(x, y)
+    if sa == 1:
+        less = not less
+    return 1 if less else 0
+
+
+def xf_fcom(f: XfFpu, src: XfVal, have: bool, quiet: bool, pops: int) -> None:
+    # FCOMI leaves C1 alone unless the stack underflows; FCOM always clears it.
+    f.c1(False)
+    r: int = xf_compare(f, src, have, quiet)
+    if r >= 8:
+        pops = 0
+    f.sw = f.sw & ~(XF_C0 | XF_C2 | XF_C3)
+    if (r & 1) != 0:
+        f.sw = f.sw | XF_C0
+    if (r & 2) != 0:
+        f.sw = f.sw | XF_C2
+    if (r & 4) != 0:
+        f.sw = f.sw | XF_C3
+    i: int = 0
+    while i < pops:
+        f.pop()
+        i += 1
+
+
+def xf_fcomi(f: XfFpu, src: XfVal, have: bool, quiet: bool, pops: int) -> None:
+    r: int = xf_compare(f, src, have, quiet)
+    if r >= 8:
+        pops = 0
+    flags: int = mem.read_u64(f.s + SOFT_FLAGS) & ~(2048 | 128 | 64 | 16 | 4 | 1)
+    if (r & 1) != 0:
+        flags = flags | 1
+    if (r & 2) != 0:
+        flags = flags | 4
+    if (r & 4) != 0:
+        flags = flags | 64
+    mem.write_u64(f.s + SOFT_FLAGS, flags)
+    i: int = 0
+    while i < pops:
+        f.pop()
+        i += 1
+
+
+# ---------------------------------------------------------------- stores
+
+def xf_store_float(f: XfFpu, size: int, pops: bool) -> None:
+    """FST/FSTP m32 and m64."""
+    ebits: int = 8 if size == 4 else 11
+    fbits: int = 23 if size == 4 else 52
+    top: int = (1 << ebits) - 1
+    bits: u64 = xf_shl(u64(1), ebits + fbits) | xf_shl(u64(top), fbits) | xf_shl(u64(1), fbits - 1)
+    mask: u64 = xf_shr(xf_ones(), 64 - fbits)
+    f.c1(False)
+    if f.st_empty(0):
+        if f.raised(XF_IE | XF_SF):
+            return
+    else:
+        v: XfVal = f.get(0)
+        k: int = xv_kind(v)
+        sign: u64 = xf_shl(u64(xv_sign(v)), ebits + fbits)
+        if k == XK_UNSUPPORTED:
+            if f.raised(XF_IE):
+                return
+        elif k >= XK_INF:
+            if k == XK_SNAN:
+                if f.raised(XF_IE):
+                    return
+            frac: u64 = xf_shr(xf_shl(v.sig, 1), 64 - fbits)
+            if k != XK_INF:
+                frac = frac | xf_shl(u64(1), fbits - 1)
+            bits = sign | xf_shl(u64(top), fbits) | frac
+        elif k == XK_ZERO:
+            bits = sign
+        else:
+            bias: int = top >> 1
+            r: XfRounded = xf_round(xv_wide(v), fbits + 1, 1 - bias, bias, f.rc(), 0)
+            unmasked: int = ~f.cw & 63
+            if (unmasked & XF_OE) != 0 and (r.flags & XF_OE) != 0:
+                f.sw = f.sw | XF_OE
+                return
+            if (unmasked & XF_UE) != 0:
+                exact: XfRounded = xf_round(xv_wide(v), fbits + 1, 1 - bias, bias, f.rc(), XF_UE)
+                if (exact.flags & XF_UE) != 0:
+                    f.sw = f.sw | XF_UE
+                    return
+            f.c1(r.up)
+            f.sw = f.sw | r.flags
+            e: int = r.e + bias if xf_bit63(r.sig) else 0
+            frac2: u64 = xf_shr(xf_shl(r.sig, 1), 64 - fbits) & mask
+            bits = sign | xf_shl(u64(e), fbits) | frac2
+    if size == 4:
+        mem.write_u32(f.s + SOFT_SRC, int(bits & u64(4294967295)))
+    else:
+        xf_write64(f.s + SOFT_SRC, bits)
+    if pops:
+        f.pop()
+
+
+def xf_store_int(f: XfFpu, size: int, pops: bool) -> None:
+    """FIST/FISTP m16, m32 and m64."""
+    limit: u64 = xf_shl(u64(1), 8 * size - 1)
+    out: u64 = limit
+    f.c1(False)
+    if f.st_empty(0):
+        if f.raised(XF_IE | XF_SF):
+            return
+    else:
+        v: XfVal = f.get(0)
+        k: int = xv_kind(v)
+        bad: bool = k >= XK_INF
+        n: XfInt = XfInt()
+        if not bad:
+            n = xf_to_int(xv_wide(v), f.rc())
+            bad = n.huge or xf_below(limit, n.mag) or (n.mag == limit and xv_sign(v) == 0)
+        if bad:
+            if f.raised(XF_IE):
+                return
+        else:
+            out = n.mag
+            if xv_sign(v) == 1:
+                out = u64(0).wrapping_sub(n.mag)
+            if n.inexact:
+                f.sw = f.sw | XF_PE
+            f.c1(n.up)
+    if size == 2:
+        mem.write_u16(f.s + SOFT_SRC, int(out & u64(65535)))
+    elif size == 4:
+        mem.write_u32(f.s + SOFT_SRC, int(out & u64(4294967295)))
+    else:
+        xf_write64(f.s + SOFT_SRC, out)
+    if pops:
+        f.pop()
+
+
+def xf_store_bcd(f: XfFpu) -> None:
+    """FBSTP."""
+    low: u64 = xf_u(3221225472, 0)
+    high: int = 65535
+    f.c1(False)
+    if f.st_empty(0):
+        if f.raised(XF_IE | XF_SF):
+            return
+    else:
+        v: XfVal = f.get(0)
+        k: int = xv_kind(v)
+        bad: bool = k >= XK_INF
+        n: XfInt = XfInt()
+        if not bad:
+            n = xf_to_int(xv_wide(v), f.rc())
+            bad = n.huge or not xf_below(n.mag, xf_u(232830643, 2808348672))
+        if bad:
+            if f.raised(XF_IE):
+                return
+        else:
+            rest: int = int(n.mag)
+            low = u64(0)
+            i: int = 0
+            while i < 16:
+                low = low | xf_shl(u64(rest % 10), 4 * i)
+                rest = rest // 10
+                i += 1
+            high = rest % 10 + 16 * ((rest // 10) % 10) + 32768 * xv_sign(v)
+            if n.inexact:
+                f.sw = f.sw | XF_PE
+            f.c1(n.up)
+    xf_write64(f.s + SOFT_SRC, low)
+    mem.write_u16(f.s + SOFT_SRC + 8, high)
+    f.pop()
+
+
+def xf_load_bcd(s: int) -> XfVal:
+    at: int = s + SOFT_SRC
+    v: u64 = u64(0)
+    i: int = 8
+    while i >= 0:
+        b: int = mem.read_u8(at + i)
+        v = v.wrapping_mul(u64(100)).wrapping_add(u64((b >> 4) * 10 + (b & 15)))
+        i -= 1
+    return xv_from_wide(xw_u64(mem.read_u8(at + 9) >> 7, v))
+
+
+# ---------------------------------------------------------------- D9 unary operations
+
+def xf_fxam(f: XfFpu) -> None:
+    v: XfVal = f.get(0)
+    k: int = xv_kind(v)
+    f.sw = f.sw & ~(XF_C0 | XF_C1 | XF_C2 | XF_C3)
+    if xv_sign(v) == 1:
+        f.sw = f.sw | XF_C1
+    code: int = 0
+    if f.st_empty(0):
+        code = XF_C3 | XF_C0
+    elif k == XK_ZERO:
+        code = XF_C3
+    elif k == XK_DENORMAL:
+        code = XF_C3 | XF_C2
+    elif k == XK_NORMAL:
+        code = XF_C2
+    elif k == XK_INF:
+        code = XF_C2 | XF_C0
+    elif k == XK_QNAN or k == XK_SNAN:
+        code = XF_C0
+    f.sw = f.sw | code
+
+
+def xf_constant(f: XfFpu, b: int) -> None:
+    """FLD1, FLDL2T, FLDL2E, FLDPI, FLDLG2, FLDLN2, FLDZ."""
+    v: XfVal = xv_one()
+    if b == 0xEE:
+        v = xv_zero(0)
+    elif b != 0xE8:
+        w: XfWide = xw_log2_10()
+        if b == 0xEA:
+            w = xw_log2_e()
+        elif b == 0xEB:
+            w = xw_pi()
+        elif b == 0xEC:
+            w = xw_log10_2()
+        elif b == 0xED:
+            w = xw_ln_2()
+        r: XfRounded = xf_round(w, 64, -16382, 16383, f.rc(), 0)
+        v = xv_pack(0, r)
+    f.load(v, True)
+
+
+def xf_sqrt(f: XfFpu) -> None:
+    if f.st_empty(0):
+        if not f.underflow():
+            f.put(0, xv_indefinite())
+        return
+    a: XfVal = f.get(0)
+    k: int = xv_kind(a)
+    f.c1(False)
+    if k >= XK_QNAN:
+        r: XfVal = xf_nan_or_bad(f, a, a)
+        if not (k != XK_QNAN and (f.cw & 1) == 0):
+            f.put(0, r)
+        return
+    if k == XK_ZERO:
+        return
+    if xv_sign(a) == 1:
+        if not f.raised(XF_IE):
+            f.put(0, xv_indefinite())
+        return
+    if k == XK_INF:
+        return
+    if k == XK_DENORMAL:
+        if f.raised(XF_DE):
+            return
+    f.deliver(xw_sqrt(xv_wide(a)), 0, f.precision())
+
+
+def xf_rndint(f: XfFpu) -> None:
+    if f.st_empty(0):
+        if not f.underflow():
+            f.put(0, xv_indefinite())
+        return
+    a: XfVal = f.get(0)
+    k: int = xv_kind(a)
+    f.c1(False)
+    if k >= XK_QNAN:
+        r: XfVal = xf_nan_or_bad(f, a, a)
+        if not (k != XK_QNAN and (f.cw & 1) == 0):
+            f.put(0, r)
+        return
+    if k == XK_ZERO or k == XK_INF:
+        return
+    if k == XK_DENORMAL:
+        if f.raised(XF_DE):
+            return
+    w: XfWide = xv_wide(a)
+    if w.e >= 63:
+        return
+    n: XfInt = xf_to_int(w, f.rc())
+    out: XfVal = xv_from_wide(xw_u64(w.s, n.mag))
+    if n.inexact:
+        f.sw = f.sw | XF_PE
+    f.c1(n.up)
+    f.put(0, out)
+
+
+def xf_scale(f: XfFpu) -> None:
+    if f.st_empty(0) or f.st_empty(1):
+        if not f.underflow():
+            f.put(0, xv_indefinite())
+        return
+    a: XfVal = f.get(0)
+    b: XfVal = f.get(1)
+    ka: int = xv_kind(a)
+    kb: int = xv_kind(b)
+    f.c1(False)
+    if xf_special(a, b):
+        r: XfVal = xf_nan_or_bad(f, a, b)
+        if not xf_blocked(f, XF_IE):
+            f.put(0, r)
+        return
+    if kb == XK_INF:
+        minus: bool = xv_sign(b) == 1
+        if (not minus and ka == XK_ZERO) or (minus and ka == XK_INF):
+            if not f.raised(XF_IE):
+                f.put(0, xv_indefinite())
+            return
+    if xv_denormal(a) or xv_denormal(b):
+        if f.raised(XF_DE):
+            return
+    if kb == XK_INF:
+        f.put(0, xv_zero(xv_sign(a)) if xv_sign(b) == 1 else xv_inf(xv_sign(a)))
+        return
+    # A zero scale leaves even a denormal as it is.
+    if ka == XK_ZERO or ka == XK_INF:
+        return
+    if kb == XK_ZERO:
+        f.repack(0)
+        return
+    w: XfWide = xv_wide(a)
+    by: int = 0
+    if kb != XK_ZERO:
+        y: XfWide = xv_wide(b)
+        if y.e >= 17:
+            by = 131072
+        elif y.e >= 0:
+            by = int(xf_shr(y.hi, 63 - y.e))
+        if y.s == 1:
+            by = 0 - by
+    f.deliver(XfWide(w.s, w.e + by, w.hi, w.lo), 0, 64)
+
+
+def xf_xtract(f: XfFpu) -> None:
+    f.c1(False)
+    if f.st_empty(0) or not f.st_empty(7):
+        if not f.st_empty(0):
+            f.c1(True)
+        if not f.raised(XF_IE | XF_SF):
+            f.put(0, xv_indefinite())
+            f.push(xv_indefinite())
+        return
+    a: XfVal = f.get(0)
+    k: int = xv_kind(a)
+    first: XfVal = a
+    second: XfVal = a
+    if k >= XK_QNAN:
+        first = xf_nan_or_bad(f, a, a)
+        second = first
+        if k != XK_QNAN and (f.cw & 1) == 0:
+            return
+    elif k == XK_ZERO:
+        if f.raised(XF_ZE):
+            return
+        first = xv_inf(1)
+    elif k == XK_INF:
+        first = xv_inf(0)
+    else:
+        if k == XK_DENORMAL:
+            if f.raised(XF_DE):
+                return
+        w: XfWide = xv_wide(a)
+        first = xv_from_wide(xw_int(w.e))
+        second = XfVal(xv_sign(a) * 32768 + 16383, w.hi)
+    f.put(0, first)
+    f.push(second)
+
+
+def xf_prem(f: XfFpu, nearest: bool) -> None:
+    """FPREM and FPREM1."""
+    if f.st_empty(0) or f.st_empty(1):
+        f.c2(False)
+        if not f.underflow():
+            f.put(0, xv_indefinite())
+        return
+    a: XfVal = f.get(0)
+    b: XfVal = f.get(1)
+    ka: int = xv_kind(a)
+    kb: int = xv_kind(b)
+    f.sw = f.sw & ~(XF_C1 | XF_C2)
+    if xf_special(a, b):
+        r: XfVal = xf_nan_or_bad(f, a, b)
+        if not xf_blocked(f, XF_IE):
+            f.put(0, r)
+        return
+    if ka == XK_INF or kb == XK_ZERO:
+        if not f.raised(XF_IE):
+            f.put(0, xv_indefinite())
+        return
+    if xv_denormal(a) or xv_denormal(b):
+        if f.raised(XF_DE):
+            return
+    f.sw = f.sw & ~(XF_C0 | XF_C1 | XF_C2 | XF_C3)
+    if ka == XK_ZERO:
+        return
+    x: XfWide = xv_wide(a)
+    if kb == XK_INF:
+        f.repack(0)
+        return
+    y: XfWide = xv_wide(b)
+    d: int = x.e - y.e
+    if d < 0:
+        if nearest and d == -1 and xf_below(y.hi, x.hi):
+            # |b|/2 < |a| < |b|: the quotient is 1.
+            m: u64 = y.hi.wrapping_sub(x.hi.wrapping_sub(y.hi))
+            f.deliver_exact(xw_norm(x.s ^ 1, x.e, m, u64(0)))
+            f.sw = f.sw | XF_C1
+        else:
+            f.deliver_exact(x)
+        return
+    partial: bool = d >= 64
+    n: int = d
+    if partial:
+        n = 32 + (d & 31)
+    rem: u64 = x.hi
+    q: u64 = u64(0)
+    i: int = 0
+    carry: bool = False
+    while i <= n:
+        q = xf_shl(q, 1)
+        if carry or not xf_below(rem, y.hi):
+            rem = rem.wrapping_sub(y.hi)
+            q = q | u64(1)
+        if i < n:
+            carry = xf_bit63(rem)
+            rem = xf_shl(rem, 1)
+        i += 1
+    s: int = x.s
+    if nearest and not partial:
+        other: u64 = y.hi.wrapping_sub(rem)
+        if xf_below(other, rem) or (rem == other and (q & u64(1)) != u64(0)):
+            rem = other
+            s = s ^ 1
+            q = q.wrapping_add(u64(1))
+    w: XfWide = xw_norm(s, y.e + d - n, rem, u64(0))
+    if xw_is_zero(w):
+        w = xw_zero(x.s)
+    f.deliver_exact(w)
+    if partial:
+        f.sw = f.sw | XF_C2
+    else:
+        if (q & u64(1)) != u64(0):
+            f.sw = f.sw | XF_C1
+        if (q & u64(2)) != u64(0):
+            f.sw = f.sw | XF_C3
+        if (q & u64(4)) != u64(0):
+            f.sw = f.sw | XF_C0
+
+
+# ---------------------------------------------------------------- transcendental functions
+
+def xw_pi() -> XfWide:
+    return XfWide(0, 1, xf_u(3373259426, 560513588), xf_u(3301335691, 2161908945))
+
+
+def xw_ln_2() -> XfWide:
+    return XfWide(0, -1, xf_u(2977044471, 3520035243), xf_u(3387143064, 66254511))
+
+
+def xw_log2_e() -> XfWide:
+    return XfWide(0, 0, xf_u(3098164009, 1545072827), xf_u(3196583632, 1763524233))
+
+
+def xw_log2_10() -> XfWide:
+    return XfWide(0, 1, xf_u(3566893131, 3441134334), xf_u(1227618047, 1303370572))
+
+
+def xw_log10_2() -> XfWide:
+    return XfWide(0, -2, xf_u(2585827972, 4224710552), xf_u(2408143276, 192713080))
+
+
+def xw_small(term: XfWide, total: XfWide) -> bool:
+    return xw_is_zero(term) or term.e < total.e - 130
+
+
+def xw_expm1(y: XfWide) -> XfWide:
+    term: XfWide = y
+    total: XfWide = y
+    n: int = 2
+    while not xw_small(term, total) and n < 60:
+        term = xw_divn(xw_mul(term, y), n)
+        total = xw_add(total, term)
+        n += 1
+    return total
+
+
+def xw_odd_series(z: XfWide, z2: XfWide) -> XfWide:
+    """z + z*z2/3 + z*z2^2/5 + ..."""
+    power: XfWide = z
+    term: XfWide = z
+    total: XfWide = z
+    n: int = 3
+    while not xw_small(term, total) and n < 200:
+        power = xw_mul(power, z2)
+        term = xw_divn(power, n)
+        total = xw_add(total, term)
+        n += 2
+    return total
+
+
+def xw_log_ratio(z: XfWide) -> XfWide:
+    """log2((1+z)/(1-z))."""
+    s: XfWide = xw_odd_series(z, xw_mul(z, z))
+    if not xw_is_zero(s):
+        s = XfWide(s.s, s.e + 1, s.hi, s.lo)
+    return xw_mul(s, xw_log2_e())
+
+
+def xw_log2(x: XfWide) -> XfWide:
+    """log2 of a positive value."""
+    k: int = x.e
+    m: XfWide = XfWide(0, 0, x.hi, x.lo)
+    if xf_below(xf_u(3037000499, 4192101508), x.hi):
+        m.e = -1
+        k += 1
+    one: XfWide = xw_pow2(0, 0)
+    z: XfWide = xw_div(xw_sub(m, one), xw_add(m, one))
+    return xw_add(xw_int(k), xw_log_ratio(z))
+
+
+def xw_atan(y: XfWide, x: XfWide) -> XfWide:
+    """atan(y / x) for 0 < y, 0 < x, in (0, pi/2)."""
+    swapped: bool = xw_less(x, y)
+    r: XfWide = xw_div(x, y) if swapped else xw_div(y, x)
+    one: XfWide = xw_pow2(0, 0)
+    shifted: bool = not xw_less(r, XfWide(0, -2, xf_u(3560000000, 0), u64(0)))
+    if shifted:
+        r = xw_div(xw_sub(r, one), xw_add(r, one))
+    a: XfWide = xw_zero(0)
+    if not xw_is_zero(r):
+        a = xw_odd_series(r, xw_neg(xw_mul(r, r)))
+    pi: XfWide = xw_pi()
+    if shifted:
+        a = xw_add(XfWide(0, -1, pi.hi, pi.lo), a)
+    if swapped:
+        a = xw_sub(XfWide(0, 0, pi.hi, pi.lo), a)
+    return a
+
+
+def xw_sine(r: XfWide, cosine: bool) -> XfWide:
+    """sin or cos of |r| <= pi/4."""
+    r2: XfWide = xw_neg(xw_mul(r, r))
+    term: XfWide = xw_pow2(0, 0) if cosine else r
+    total: XfWide = term
+    n: int = 1 if cosine else 2
+    while not xw_small(term, total) and n < 80:
+        term = xw_divn(xw_mul(term, r2), n * (n + 1))
+        total = xw_add(total, term)
+        n += 2
+    return total
+
+
+class XfTrig:
+    sin: XfWide
+    cos: XfWide
+
+    def __init__(self, sin: XfWide, cos: XfWide) -> None:
+        self.sin = sin
+        self.cos = cos
+
+
+def xf_trig(x: XfWide) -> XfTrig:
+    """sin and cos of 0 < |x| < 2^63, reduced modulo the hardware's 66-bit pi/2."""
+    quadrant: int = 0
+    r: XfWide = XfWide(0, x.e, x.hi, x.lo)
+    if x.e >= -1:
+        # pi/2 = (3 : 243F6A8885A308D3) * 2^-65; divide |x| * 2^65 by it bit by bit.
+        ph: u64 = u64(3)
+        pl: u64 = xf_u(608135816, 2242054355)
+        rh: u64 = u64(0)
+        rl: u64 = u64(0)
+        q: int = 0
+        bits: int = x.e + 2 + 64
+        i: int = 0
+        while i < bits:
+            bit: u64 = u64(0)
+            if i < 64:
+                bit = xf_shr(x.hi, 63 - i) & u64(1)
+            rh = xf_shl(rh, 1) | xf_shr(rl, 63)
+            rl = xf_shl(rl, 1) | bit
+            q = (q * 2) & 7
+            if xf_below(ph, rh) or (rh == ph and not xf_below(rl, pl)):
+                borrow: u64 = u64(1) if xf_below(rl, pl) else u64(0)
+                rl = rl.wrapping_sub(pl)
+                rh = rh.wrapping_sub(ph).wrapping_sub(borrow)
+                q = q | 1
+            i += 1
+        negative: int = 0
+        dh: u64 = xf_shl(rh, 1) | xf_shr(rl, 63)
+        dl: u64 = xf_shl(rl, 1)
+        if xf_below(ph, dh) or (dh == ph and xf_below(pl, dl)):
+            borrow2: u64 = u64(1) if xf_below(pl, rl) else u64(0)
+            nl: u64 = pl.wrapping_sub(rl)
+            rh = ph.wrapping_sub(rh).wrapping_sub(borrow2)
+            rl = nl
+            negative = 1
+            q = q + 1
+        quadrant = q & 3
+        r = xw_norm(negative, 127 - 65, rh, rl)
+    s: XfWide = xw_zero(0)
+    c: XfWide = xw_pow2(0, 0)
+    if not xw_is_zero(r):
+        s = xw_sine(r, False)
+        c = xw_sine(r, True)
+    if quadrant == 1:
+        t: XfWide = s
+        s = c
+        c = xw_neg(t)
+    elif quadrant == 2:
+        s = xw_neg(s)
+        c = xw_neg(c)
+    elif quadrant == 3:
+        t2: XfWide = s
+        s = xw_neg(c)
+        c = t2
+    if x.s == 1:
+        s = xw_neg(s)
+    return XfTrig(s, c)
+
+
+def xf_inexact(w: XfWide) -> XfWide:
+    """A transcendental result is never exact."""
+    return XfWide(w.s, w.e, w.hi, w.lo | u64(1))
+
+
+def xf_trig_op(f: XfFpu, b: int) -> None:
+    """FPTAN (F2), FSINCOS (FB), FSIN (FE), FCOS (FF)."""
+    pushes: bool = b == 0xF2 or b == 0xFB
+    f.c1(False)
+    if f.st_empty(0) or (pushes and not f.st_empty(7)):
+        if not f.st_empty(0):
+            f.c1(True)
+        if not f.raised(XF_IE | XF_SF):
+            f.put(0, xv_indefinite())
+            if pushes:
+                f.push(xv_indefinite())
+        f.c2(False)
+        return
+    f.c2(False)
+    a: XfVal = f.get(0)
+    k: int = xv_kind(a)
+    if k >= XK_INF:
+        r: XfVal = xv_indefinite()
+        if k == XK_INF:
+            f.c2(False)
+            if f.raised(XF_IE):
+                return
+        else:
+            r = xf_nan_or_bad(f, a, a)
+            if k != XK_QNAN and (f.cw & 1) == 0:
+                return
+        f.c2(False)
+        f.put(0, r)
+        if pushes:
+            f.push(r)
+        return
+    if k == XK_DENORMAL:
+        if f.raised(XF_DE):
+            return
+    if k == XK_ZERO:
+        f.c2(False)
+        if b == 0xF2:
+            f.push(xv_one())
+        elif b == 0xFB:
+            f.push(xv_one())
+        elif b == 0xFF:
+            f.put(0, xv_one())
+        return
+    x: XfWide = xv_wide(a)
+    if x.e >= 63:
+        f.c2(True)
+        return
+    f.c2(False)
+    if x.e < -68:
+        # sin(x) = tan(x) = x and cos(x) = 1 in any rounding mode.
+        if b == 0xFF:
+            f.sw = f.sw | XF_PE
+            f.put(0, xv_one())
+            return
+        f.deliver_tiny(x, 0)
+        if b != 0xFE:
+            f.push(xv_one())
+        return
+    t: XfTrig = xf_trig(x)
+    if b == 0xFE:
+        f.deliver(xf_inexact(t.sin), 0, 64)
+    elif b == 0xFF:
+        f.deliver(xf_inexact(t.cos), 0, 64)
+    elif b == 0xF2:
+        f.deliver(xf_inexact(xw_div(t.sin, t.cos)), 0, 64)
+        f.push(xv_one())
+    else:
+        f.deliver(xf_inexact(t.sin), 0, 64)
+        up: int = f.sw & XF_C1
+        f.push(xv_one())
+        f.deliver(xf_inexact(t.cos), 0, 64)
+        f.sw = (f.sw & ~XF_C1) | up
+
+
+def xf_2xm1(f: XfFpu) -> None:
+    f.c1(False)
+    if f.st_empty(0):
+        if not f.underflow():
+            f.put(0, xv_indefinite())
+        return
+    a: XfVal = f.get(0)
+    k: int = xv_kind(a)
+    if k >= XK_QNAN:
+        r: XfVal = xf_nan_or_bad(f, a, a)
+        if not (k != XK_QNAN and (f.cw & 1) == 0):
+            f.put(0, r)
+        return
+    if k == XK_ZERO:
+        return
+    if k == XK_INF:
+        if xv_sign(a) == 1:
+            f.put(0, XfVal(49151, xf_top()))
+        return
+    if k == XK_DENORMAL:
+        if f.raised(XF_DE):
+            return
+    x: XfWide = xv_wide(a)
+    # Outside [-1, +1] the result is undefined; the operand is left as it is.
+    if x.e > 0 or (x.e == 0 and x.hi != xf_top()):
+        return
+    if x.e == 0:
+        f.sw = f.sw | XF_PE
+        f.put(0, XfVal(49150, xf_top()) if x.s == 1 else xv_one())
+        return
+    f.deliver(xf_inexact(xw_expm1(xw_mul(x, xw_ln_2()))), 0, 64)
+
+
+def xf_fyl2x(f: XfFpu, plus_one: bool) -> None:
+    """FYL2X and FYL2XP1: ST1 = ST1 * log2(ST0 [+ 1]), pop."""
+    f.c1(False)
+    if f.st_empty(0) or f.st_empty(1):
+        if not f.underflow():
+            f.put(1, xv_indefinite())
+            f.pop()
+        return
+    a: XfVal = f.get(0)
+    b: XfVal = f.get(1)
+    ka: int = xv_kind(a)
+    kb: int = xv_kind(b)
+    sa: int = xv_sign(a)
+    sb: int = xv_sign(b)
+    if xf_special(a, b):
+        r: XfVal = xf_nan_or_bad(f, a, b)
+        if not xf_blocked(f, XF_IE):
+            f.put(1, r)
+            f.pop()
+        return
+    one: XfWide = xw_pow2(0, 0)
+    x: XfWide = xw_zero(sa)
+    if ka != XK_INF and ka != XK_ZERO:
+        x = xv_wide(a)
+    # The sign of the logarithm: 1 negative, 0 positive; `unit` when it is zero, `huge` infinite.
+    invalid: bool = False
+    zero_log: bool = False
+    inf_log: bool = False
+    pole: bool = False
+    lsign: int = 0
+    if plus_one:
+        lsign = sa
+        if ka == XK_ZERO:
+            zero_log = True
+        elif ka == XK_INF:
+            inf_log = True
+            invalid = sa == 1
+        elif sa == 1 and x.e >= 0:
+            invalid = True
+    else:
+        if ka == XK_ZERO:
+            inf_log = True
+            pole = True
+            lsign = 1
+        elif sa == 1:
+            invalid = True
+        elif ka == XK_INF:
+            inf_log = True
+        elif x.e == 0 and x.hi == xf_top():
+            zero_log = True
+        else:
+            lsign = 1 if x.e < 0 else 0
+    if invalid or (zero_log and kb == XK_INF) or (inf_log and kb == XK_ZERO):
+        if not f.raised(XF_IE):
+            f.put(1, xv_indefinite())
+            f.pop()
+        return
+    if pole and kb != XK_INF:
+        if f.raised(XF_ZE):
+            return
+    elif xv_denormal(a) or xv_denormal(b):
+        if f.raised(XF_DE):
+            return
+    if inf_log or kb == XK_INF:
+        f.put(1, xv_inf(sb ^ lsign))
+        f.pop()
+        return
+    if zero_log or kb == XK_ZERO:
+        f.put(1, xv_zero(sb ^ lsign))
+        f.pop()
+        return
+    log: XfWide = xw_zero(0)
+    exact: bool = False
+    if not plus_one:
+        log = xw_log2(x)
+        exact = x.hi == xf_top()
+    elif x.e < -1:
+        log = xw_log_ratio(xw_div(x, xw_add(xw_pow2(0, 1), x)))
+    else:
+        log = xw_log2(xw_add(one, x))
+    w: XfWide = xw_mul(xv_wide(b), log)
+    if not exact:
+        w = xf_inexact(w)
+    else:
+        # The hardware behaves as if log2(2^k) were a hair above k: seen with directed rounding.
+        w = xw_add(w, xw_pow2(sb, w.e - 126))
+    f.deliver(w, 1, 64)
+    # Reported inexact even for a power of two, so a tiny result underflows too.
+    f.sw = f.sw | XF_PE
+    if (f.get(1).se & 32767) == 0:
+        f.sw = f.sw | XF_UE
+    f.pop()
+
+
+def xf_fpatan(f: XfFpu) -> None:
+    f.c1(False)
+    if f.st_empty(0) or f.st_empty(1):
+        if not f.underflow():
+            f.put(1, xv_indefinite())
+            f.pop()
+        return
+    a: XfVal = f.get(0)
+    b: XfVal = f.get(1)
+    ka: int = xv_kind(a)
+    kb: int = xv_kind(b)
+    sa: int = xv_sign(a)
+    sb: int = xv_sign(b)
+    if xf_special(a, b):
+        r: XfVal = xf_nan_or_bad(f, a, b)
+        if not xf_blocked(f, XF_IE):
+            f.put(1, r)
+            f.pop()
+        return
+    if xv_denormal(a) or xv_denormal(b):
+        if f.raised(XF_DE):
+            return
+    pi: XfWide = xw_pi()
+    w: XfWide = xw_zero(0)
+    zero: bool = False
+    if kb == XK_INF:
+        if ka == XK_INF:
+            w = XfWide(0, -1, pi.hi, pi.lo)
+            if sa == 1:
+                w = xw_sub(pi, w)
+        else:
+            w = XfWide(0, 0, pi.hi, pi.lo)
+    elif kb == XK_ZERO or ka == XK_INF:
+        if sa == 1:
+            w = pi
+        else:
+            zero = True
+    elif ka == XK_ZERO:
+        w = XfWide(0, 0, pi.hi, pi.lo)
+    else:
+        y: XfWide = xv_wide(b)
+        x: XfWide = xv_wide(a)
+        y.s = 0
+        x.s = 0
+        if sa == 0:
+            ratio: XfWide = xw_div(y, x)
+            if ratio.e < -68:
+                # The hardware takes atan(q) = q here, also when q is rounded into the denormals.
+                ratio.s = sb
+                f.deliver(ratio, 1, 64)
+                f.sw = f.sw | XF_PE
+                if (f.get(1).se & 32767) == 0:
+                    f.sw = f.sw | XF_UE
+                f.pop()
+                return
+        w = xw_atan(y, x)
+        if sa == 1:
+            w = xw_sub(pi, w)
+    if zero:
+        f.put(1, xv_zero(sb))
+    else:
+        f.deliver(xf_inexact(XfWide(sb, w.e, w.hi, w.lo)), 1, 64)
+    f.pop()
+
+
+# ---------------------------------------------------------------- decoding
+
+def xf_d9(f: XfFpu, b: int) -> bool:
+    i: int = b & 7
+    if b <= 0xC7:
+        have: bool = not f.st_empty(i)
+        f.load(f.get(i), have)
+    elif b <= 0xCF:
+        f.c1(False)
+        if f.st_empty(0) or f.st_empty(i):
+            if f.underflow():
+                return True
+            if f.st_empty(0):
+                f.put(0, xv_indefinite())
+            if f.st_empty(i):
+                f.put(i, xv_indefinite())
+        a: XfVal = f.get(0)
+        f.put(0, f.get(i))
+        f.put(i, a)
+    elif b == 0xD0:
+        pass
+    elif b == 0xE0 or b == 0xE1:
+        f.c1(False)
+        if f.st_empty(0):
+            if not f.underflow():
+                f.put(0, xv_indefinite())
+            return True
+        v: XfVal = f.get(0)
+        if b == 0xE0:
+            v.se = v.se ^ 32768
+        else:
+            v.se = v.se & 32767
+        f.put(0, v)
+    elif b == 0xE4:
+        xf_fcom(f, xv_zero(0), True, False, 0)
+    elif b == 0xE5:
+        xf_fxam(f)
+    elif b >= 0xE8 and b <= 0xEE:
+        xf_constant(f, b)
+    elif b == 0xF0:
+        xf_2xm1(f)
+    elif b == 0xF1:
+        xf_fyl2x(f, False)
+    elif b == 0xF3:
+        xf_fpatan(f)
+    elif b == 0xF4:
+        xf_xtract(f)
+    elif b == 0xF5:
+        xf_prem(f, True)
+    elif b == 0xF6:
+        f.top = (f.top - 1) & 7
+        f.c1(False)
+    elif b == 0xF7:
+        f.top = (f.top + 1) & 7
+        f.c1(False)
+    elif b == 0xF8:
+        xf_prem(f, False)
+    elif b == 0xF9:
+        xf_fyl2x(f, True)
+    elif b == 0xFA:
+        xf_sqrt(f)
+    elif b == 0xFC:
+        xf_rndint(f)
+    elif b == 0xFD:
+        xf_scale(f)
+    elif b >= 0xF2:
+        xf_trig_op(f, b)
+    else:
+        return False
+    return True
+
+
+def xf_register(f: XfFpu, op: int, b: int) -> bool:
+    i: int = b & 7
+    g: int = (b >> 3) & 7
+    have: bool = not f.st_empty(i)
+    if op == 0xD8:
+        if g == 2 or g == 3:
+            xf_fcom(f, f.get(i), have, False, g - 2)
+        else:
+            xf_arith(f, g, 0, f.get(i), have, False)
+    elif op == 0xD9:
+        return xf_d9(f, b)
+    elif op == 0xDA or (op == 0xDB and b <= 0xDF):
+        if b == 0xE9:
+            xf_fcom(f, f.get(1), not f.st_empty(1), True, 2)
+            return True
+        if b > 0xDF:
+            return False
+        flags: int = mem.read_u64(f.s + SOFT_FLAGS)
+        cond: bool = False
+        if g == 0:
+            cond = (flags & 1) != 0
+        elif g == 1:
+            cond = (flags & 64) != 0
+        elif g == 2:
+            cond = (flags & 65) != 0
+        else:
+            cond = (flags & 4) != 0
+        if op == 0xDB:
+            cond = not cond
+        if f.st_empty(0) or not have:
+            if not f.underflow():
+                f.put(0, xv_indefinite())
+        elif cond:
+            f.put(0, f.get(i))
+    elif op == 0xDB:
+        if b < 0xE8 or b > 0xF7:
+            return False
+        xf_fcomi(f, f.get(i), have, b <= 0xEF, 0)
+    elif op == 0xDC or op == 0xDE:
+        if op == 0xDE and b == 0xD9:
+            xf_fcom(f, f.get(1), not f.st_empty(1), False, 2)
+            return True
+        if g == 2 or g == 3:
+            return False
+        if g >= 4:
+            g = g ^ 1
+        src: XfVal = f.get(0)
+        xf_arith(f, g, i, src, not f.st_empty(0), op == 0xDE)
+    elif op == 0xDD:
+        if b <= 0xC7:
+            f.c1(False)
+            f.free(i)
+        elif b >= 0xD0 and b <= 0xDF:
+            f.c1(False)
+            v: XfVal = xv_indefinite()
+            if f.st_empty(0):
+                if f.underflow():
+                    return True
+            else:
+                v = f.get(0)
+            f.put(i, v)
+            if b >= 0xD8:
+                f.pop()
+        elif b >= 0xE0 and b <= 0xEF:
+            xf_fcom(f, f.get(i), have, True, 1 if b >= 0xE8 else 0)
+        else:
+            return False
+    else:
+        if b < 0xE8 or b > 0xF7:
+            return False
+        xf_fcomi(f, f.get(i), have, b <= 0xEF, 1)
+    return True
+
+
+def xf_memory(f: XfFpu, op: int, g: int) -> bool:
+    at: int = f.s + SOFT_SRC
+    if op == 0xD8 or op == 0xDA or op == 0xDC or op == 0xDE:
+        v: XfVal = xv_zero(0)
+        if op == 0xD8:
+            v = xv_from_float(u64(mem.read_u32(at)), 8, 23)
+        elif op == 0xDC:
+            v = xv_from_float(xf_read64(at), 11, 52)
+        else:
+            n: int = mem.read_u32(at) if op == 0xDA else mem.read_u16(at)
+            top: int = 2147483648 if op == 0xDA else 32768
+            if n >= top:
+                n -= 2 * top
+            v = xv_from_wide(xw_int(n))
+        if g == 2 or g == 3:
+            xf_fcom(f, v, True, False, g - 2)
+        else:
+            xf_arith(f, g, 0, v, True, False)
+    elif (op == 0xD9 or op == 0xDD) and g == 0:
+        m: XfVal = xv_from_float(u64(mem.read_u32(at)), 8, 23) if op == 0xD9 else xv_from_float(xf_read64(at), 11, 52)
+        f.c1(False)
+        if f.st_empty(7):
+            if xv_kind(m) == XK_SNAN:
+                if f.raised(XF_IE):
+                    return True
+                m = xv_quiet(m)
+            elif m.den:
+                f.sw = f.sw | XF_DE
+        f.load(m, True)
+    elif (op == 0xD9 or op == 0xDD) and (g == 2 or g == 3):
+        xf_store_float(f, 4 if op == 0xD9 else 8, g == 3)
+    elif op == 0xDB:
+        if g == 0:
+            n2: int = mem.read_u32(at)
+            if n2 >= 2147483648:
+                n2 -= 4294967296
+            f.load(xv_from_wide(xw_int(n2)), True)
+        elif g == 2 or g == 3:
+            xf_store_int(f, 4, g == 3)
+        elif g == 5:
+            f.load(XfVal(mem.read_u16(at + 8), xf_read64(at)), True)
+        elif g == 7:
+            f.c1(False)
+            out: XfVal = xv_indefinite()
+            if f.st_empty(0):
+                if f.underflow():
+                    return True
+            else:
+                out = f.get(0)
+            xf_write64(at, out.sig)
+            mem.write_u16(at + 8, out.se)
+            f.pop()
+        else:
+            return False
+    elif op == 0xDF:
+        if g == 0:
+            n3: int = mem.read_u16(at)
+            if n3 >= 32768:
+                n3 -= 65536
+            f.load(xv_from_wide(xw_int(n3)), True)
+        elif g == 2 or g == 3:
+            xf_store_int(f, 2, g == 3)
+        elif g == 4:
+            f.load(xf_load_bcd(f.s), True)
+        elif g == 5:
+            raw: u64 = xf_read64(at)
+            neg: int = int(xf_shr(raw, 63))
+            if neg == 1:
+                raw = u64(0).wrapping_sub(raw)
+            f.load(xv_from_wide(xw_u64(neg, raw)), True)
+        elif g == 6:
+            xf_store_bcd(f)
+        elif g == 7:
+            xf_store_int(f, 8, True)
+        else:
+            return False
+    else:
+        return False
+    return True
+
+
+def soft_x87(op: int, modrm: int, s: int) -> bool:
+    """Execute the template (op, modrm) on the scratch block `s`. False, leaving `s` alone, when it
+    is not one of the templates."""
+    if op < 0xD8 or op > 0xDF:
+        return False
+    f: XfFpu = XfFpu(s)
+    if modrm >= 0xC0:
+        if op == 0xDF and modrm == 0xE0:
+            f.commit()
+            status: int = mem.read_u16(s + SOFT_IMG + 4)
+            mem.write_u16(s + SOFT_GPR, status)
+            return True
+        if not xf_register(f, op, modrm):
+            return False
+    elif (modrm >> 6) != 1 or not xf_memory(f, op, (modrm >> 3) & 7):
+        return False
+    f.commit()
+    return True

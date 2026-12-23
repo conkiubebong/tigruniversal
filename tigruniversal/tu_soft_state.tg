@@ -1,0 +1,90 @@
+"""Shared state of the software FP/SIMD backend, for hosts that cannot execute x86 (ADR "FP/SIMD").
+
+The software backend replaces one host stub: it takes the same template (see `x_body` in
+tu_fp_stub) and works on the same scratch block, so both can be compared bit for bit on x86.
+"""
+import mem
+
+# The scratch layout of tu_fp_stub.
+SOFT_DST: int = 0      # xmm0 in/out (16 bytes)
+SOFT_SRC: int = 16     # xmm1 in, and the memory operand (16 bytes)
+SOFT_GPR: int = 32     # rax in/out
+SOFT_FLAGS: int = 40   # rflags in/out
+SOFT_MXCSR: int = 48   # guest MXCSR with all exceptions masked; flags are accumulated into it
+SOFT_IMG: int = 64     # FSAVE image (108 bytes): control +0, status +4, tags +8, ST0.. at +28
+
+
+def soft_mm_address(s: int, n: int) -> int:
+    """MMn inside the FSAVE image, whose registers are stored in stack order."""
+    top: int = (mem.read_u16(s + SOFT_IMG + 4) >> 11) & 7
+    return s + SOFT_IMG + 28 + 10 * ((n - top) & 7)
+
+
+def soft_mm_read(s: int, n: int) -> int:
+    return mem.read_u64(soft_mm_address(s, n))
+
+
+def soft_img_reserved(s: int) -> None:
+    """FNSAVE stores the reserved halves of the control, status, tag and last data words as ones;
+    every software x87 or MMX operation must leave them so."""
+    for at in [2, 6, 10, 26]:
+        mem.write_u16(s + SOFT_IMG + at, 65535)
+
+
+def soft_tags(s: int) -> None:
+    """FNSAVE derives the tag of every register that is not empty (3) from its contents:
+    0 normal, 1 zero, 2 anything else. Call after changing registers, tags or TOP."""
+    img: int = s + SOFT_IMG
+    tags: int = mem.read_u16(img + 8)
+    top: int = (mem.read_u16(img + 4) >> 11) & 7
+    out: int = 0
+    i: int = 0
+    while i < 8:
+        tag: int = (tags >> (2 * i)) & 3
+        if tag != 3:
+            at: int = img + 28 + 10 * ((i - top) & 7)
+            low: int = mem.read_u64(at)
+            exponent: int = mem.read_u16(at + 8) & 32767
+            if exponent == 32767:
+                tag = 2
+            elif exponent == 0:
+                tag = 1 if low == 0 else 2
+            else:
+                tag = 0 if low < 0 else 2
+        out = out | (tag << (2 * i))
+        i += 1
+    mem.write_u16(img + 8, out)
+
+
+def soft_mm_enter(s: int) -> None:
+    """What every MMX instruction but EMMS does first: TOP = 0 (registers keep their physical
+    place) and all tags valid."""
+    img: int = s + SOFT_IMG
+    status: int = mem.read_u16(img + 4)
+    top: int = (status >> 11) & 7
+    if top != 0:
+        regs: list[int] = []
+        i: int = 0
+        while i < 8:
+            regs.append(mem.read_u64(img + 28 + 10 * i))
+            regs.append(mem.read_u16(img + 28 + 10 * i + 8))
+            i += 1
+        i = 0
+        while i < 8:
+            # Physical register i was at stack position (i - top).
+            at: int = (i - top) & 7
+            mem.write_u64(img + 28 + 10 * i, regs[2 * at])
+            mem.write_u16(img + 28 + 10 * i + 8, regs[2 * at + 1])
+            i += 1
+    mem.write_u16(img + 4, status & ~(7 << 11))
+    mem.write_u16(img + 8, 0)
+    soft_img_reserved(s)
+    soft_tags(s)
+
+
+def soft_mm_write(s: int, n: int, value: int) -> None:
+    """MMn = value; its upper 16 bits become all ones. Call after `soft_mm_enter`."""
+    at: int = soft_mm_address(s, n)
+    mem.write_u64(at, value)
+    mem.write_u16(at + 8, 65535)
+    soft_tags(s)
