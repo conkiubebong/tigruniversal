@@ -1,0 +1,508 @@
+"""The printf conversions of msvcrt.dll for a Windows guest.
+
+Floating point follows that library, not C99: 17 significant digits at most, halves rounded away
+from zero, three exponent digits. A `va_list` on Win64 is a pointer to 8-byte slots.
+"""
+import mem
+
+from tigruniversal.tu_win_core import TuWin, tw_read, tw_strlen, tw_wcslen, tw_get_bytes, tw_stop, TW_EXIT_UNSUPPORTED
+from tigruniversal.tu_win_k32 import tw_units_utf8, tw_get_units
+
+# The most one conversion may pad to.
+TW_WIDTH_MAX: int = 1048576
+
+
+class TwSpec:
+    left: bool
+    plus: bool
+    space: bool
+    alt: bool
+    zero: bool
+    width: int
+    precision: int
+    # Bytes of an integer argument; 0 means the default.
+    size: int
+    wide: bool
+
+    def __init__(self) -> None:
+        self.left = False
+        self.plus = False
+        self.space = False
+        self.alt = False
+        self.zero = False
+        self.width = 0
+        self.precision = -1
+        self.size = 0
+        self.wide = False
+
+
+def tw_text_bytes(out: list[u8], text: str) -> None:
+    for c in text:
+        out.append(u8(ord(c)))
+
+
+def tw_pad(out: list[u8], fill: int, count: int) -> None:
+    i: int = 0
+    while i < count:
+        out.append(u8(fill))
+        i += 1
+
+
+def tw_field(out: list[u8], spec: TwSpec, prefix: str, body: list[u8], zeros_allowed: bool) -> None:
+    """`prefix` (sign, 0x) and `body` padded to the width."""
+    room: int = spec.width - len(prefix) - len(body)
+    if spec.left:
+        tw_text_bytes(out, prefix)
+        for b in body:
+            out.append(b)
+        tw_pad(out, 32, room)
+        return
+    if spec.zero and zeros_allowed:
+        tw_text_bytes(out, prefix)
+        tw_pad(out, 48, room)
+    else:
+        tw_pad(out, 32, room)
+        tw_text_bytes(out, prefix)
+    for c in body:
+        out.append(c)
+
+
+def tw_digits(value: int, base: int, upper: bool) -> list[u8]:
+    """The digits of an unsigned 64-bit pattern."""
+    table: str = "0123456789abcdef"
+    if upper:
+        table = "0123456789ABCDEF"
+    reverse: list[int] = []
+    v: u64 = i64(value).cast_unsigned()
+    b: u64 = i64(base).cast_unsigned()
+    while True:
+        d: u64 = v % b
+        reverse.append(int(d.cast_signed()))
+        v = v // b
+        if v == u64(0):
+            break
+    out: list[u8] = []
+    i: int = len(reverse) - 1
+    while i >= 0:
+        out.append(u8(ord(table[reverse[i]])))
+        i -= 1
+    return out
+
+
+def tw_integer(out: list[u8], spec: TwSpec, conversion: str, raw: int) -> None:
+    size: int = spec.size
+    if size == 0:
+        size = 4
+    signed: bool = conversion == "d" or conversion == "i"
+    value: int = raw
+    if size < 8:
+        limit: int = 1 << (8 * size)
+        value = raw & (limit - 1)
+        if signed and value >= limit // 2:
+            value -= limit
+    prefix: str = ""
+    magnitude: int = value
+    if signed:
+        if value < 0:
+            prefix = "-"
+            magnitude = int(u64(0).wrapping_sub(i64(value).cast_unsigned()).cast_signed())
+        elif spec.plus:
+            prefix = "+"
+        elif spec.space:
+            prefix = " "
+    base: int = 10
+    if conversion == "o":
+        base = 8
+    elif conversion == "x" or conversion == "X":
+        base = 16
+    body: list[u8] = tw_digits(magnitude, base, conversion == "X")
+    if spec.precision == 0 and magnitude == 0:
+        body = []
+    if spec.precision > len(body):
+        wide: list[u8] = []
+        tw_pad(wide, 48, spec.precision - len(body))
+        for b in body:
+            wide.append(b)
+        body = wide
+    if spec.alt and magnitude != 0:
+        if conversion == "x":
+            prefix = "0x"
+        elif conversion == "X":
+            prefix = "0X"
+    if spec.alt and conversion == "o" and (len(body) == 0 or int(body[0]) != 48):
+        prefix = "0"
+    tw_field(out, spec, prefix, body, spec.precision < 0)
+
+
+# ------------------------------------------------------------ floating point ---
+
+def tw_big_mul(digits: list[int], factor: int) -> None:
+    """`digits` are base 10^9, least significant first."""
+    carry: int = 0
+    i: int = 0
+    while i < len(digits):
+        v: int = digits[i] * factor + carry
+        digits[i] = v % 1000000000
+        carry = v // 1000000000
+        i += 1
+    while carry > 0:
+        digits.append(carry % 1000000000)
+        carry = carry // 1000000000
+
+
+class TwDecimal:
+    """0.d1 d2 d3 ... times 10^point; no digits means zero."""
+
+    digits: list[int]
+    point: int
+
+    def __init__(self) -> None:
+        self.digits = []
+        self.point = 1
+
+
+def tw_round(d: TwDecimal, keep: int) -> None:
+    """Keep `keep` significant digits, halves away from zero."""
+    if keep >= len(d.digits):
+        return
+    if keep < 0:
+        while len(d.digits) > 0:
+            d.digits.pop()
+        d.point = 1
+        return
+    up: bool = d.digits[keep] >= 5
+    while len(d.digits) > keep:
+        d.digits.pop()
+    if up:
+        i: int = keep - 1
+        while i >= 0 and d.digits[i] == 9:
+            d.digits.pop()
+            i -= 1
+        if i >= 0:
+            d.digits[i] += 1
+        else:
+            d.digits.append(1)
+            d.point += 1
+    if len(d.digits) == 0:
+        d.point = 1
+
+
+def tw_decimal(bits: int) -> TwDecimal:
+    """The exact value of a finite double (without its sign), then cut to 17 digits."""
+    exponent: int = (bits >> 52) & 2047
+    mantissa: int = bits & 4503599627370495
+    out: TwDecimal = TwDecimal()
+    if exponent == 0 and mantissa == 0:
+        return out
+    if exponent == 0:
+        exponent = 1
+    else:
+        mantissa += 4503599627370496
+    e: int = exponent - 1075
+    big: list[int] = [mantissa % 1000000000, mantissa // 1000000000]
+    while len(big) > 1 and big[len(big) - 1] == 0:
+        big.pop()
+    shift: int = 0
+    i: int = 0
+    if e >= 0:
+        while i < e:
+            tw_big_mul(big, 2)
+            i += 1
+    else:
+        while i < -e:
+            tw_big_mul(big, 5)
+            i += 1
+        shift = -e
+    text: list[int] = []
+    k: int = len(big) - 1
+    while k >= 0:
+        scale: int = 100000000
+        while scale > 0:
+            digit: int = big[k] // scale % 10
+            if len(text) > 0 or digit != 0:
+                text.append(digit)
+            scale = scale // 10
+        k -= 1
+    out.point = len(text) - shift
+    while len(text) > 0 and text[len(text) - 1] == 0:
+        text.pop()
+    out.digits = text
+    tw_round(out, 17)
+    return out
+
+
+def tw_digit(d: TwDecimal, i: int) -> int:
+    if i >= 0 and i < len(d.digits):
+        return 48 + d.digits[i]
+    return 48
+
+
+def tw_fixed(body: list[u8], d: TwDecimal, precision: int, alt: bool) -> None:
+    """%f of `d`, already rounded."""
+    if d.point <= 0 or len(d.digits) == 0:
+        body.append(u8(48))
+    else:
+        i: int = 0
+        while i < d.point:
+            body.append(u8(tw_digit(d, i)))
+            i += 1
+    if precision > 0 or alt:
+        body.append(u8(46))
+    k: int = 0
+    while k < precision:
+        at: int = d.point + k
+        if len(d.digits) == 0:
+            at = -1
+        body.append(u8(tw_digit(d, at)))
+        k += 1
+
+
+def tw_scientific(body: list[u8], d: TwDecimal, precision: int, alt: bool, upper: bool) -> None:
+    """%e of `d`, already rounded."""
+    body.append(u8(tw_digit(d, 0)))
+    if precision > 0 or alt:
+        body.append(u8(46))
+    k: int = 0
+    while k < precision:
+        body.append(u8(tw_digit(d, 1 + k)))
+        k += 1
+    exponent: int = d.point - 1
+    if len(d.digits) == 0:
+        exponent = 0
+    body.append(u8(69 if upper else 101))
+    if exponent < 0:
+        body.append(u8(45))
+        exponent = -exponent
+    else:
+        body.append(u8(43))
+    body.append(u8(48 + exponent // 100))
+    body.append(u8(48 + exponent // 10 % 10))
+    body.append(u8(48 + exponent % 10))
+
+
+def tw_trim_zeros(body: list[u8]) -> list[u8]:
+    """%g: drop trailing zeros of the fraction, and then a bare decimal point."""
+    mark: int = -1
+    dot: int = -1
+    i: int = 0
+    while i < len(body):
+        c: int = int(body[i])
+        if c == 46:
+            dot = i
+        if (c == 101 or c == 69) and mark < 0:
+            mark = i
+        i += 1
+    if dot < 0:
+        return body
+    end: int = len(body)
+    if mark >= 0:
+        end = mark
+    last: int = end
+    while last > dot + 1 and int(body[last - 1]) == 48:
+        last -= 1
+    if last == dot + 1:
+        last = dot
+    out: list[u8] = []
+    k: int = 0
+    while k < last:
+        out.append(body[k])
+        k += 1
+    k = end
+    while k < len(body):
+        out.append(body[k])
+        k += 1
+    return out
+
+
+def tw_float(out: list[u8], spec: TwSpec, conversion: str, bits: int) -> None:
+    negative: bool = bits < 0
+    prefix: str = ""
+    if negative:
+        prefix = "-"
+    elif spec.plus:
+        prefix = "+"
+    elif spec.space:
+        prefix = " "
+    precision: int = spec.precision
+    if precision < 0:
+        precision = 6
+    precision = min(precision, 1100)
+    upper: bool = conversion == "E" or conversion == "G"
+    body: list[u8] = []
+    if ((bits >> 52) & 2047) == 2047:
+        # The names msvcrt.dll prints.
+        text: str = "1.#INF"
+        if (bits & 4503599627370495) != 0:
+            text = "1.#QNAN"
+            if negative and (bits & 4503599627370495) == 2251799813685248:
+                text = "1.#IND"
+        tw_text_bytes(body, text)
+        while len(body) < precision + 2:
+            body.append(u8(48))
+        tw_field(out, spec, prefix, body, False)
+        return
+    d: TwDecimal = tw_decimal(bits)
+    if conversion == "f" or conversion == "F":
+        tw_round(d, d.point + precision)
+        tw_fixed(body, d, precision, spec.alt)
+    elif conversion == "e" or conversion == "E":
+        tw_round(d, precision + 1)
+        tw_scientific(body, d, precision, spec.alt, upper)
+    else:
+        significant: int = precision
+        if significant == 0:
+            significant = 1
+        tw_round(d, significant)
+        x: int = d.point - 1
+        # msvcrt.dll takes the exponent of zero to be -1 here.
+        if len(d.digits) == 0:
+            x = -1
+        if x >= -4 and x < significant:
+            tw_fixed(body, d, significant - 1 - x, spec.alt)
+        else:
+            tw_scientific(body, d, significant - 1, spec.alt, upper)
+        if not spec.alt:
+            body = tw_trim_zeros(body)
+    tw_field(out, spec, prefix, body, True)
+
+
+# ------------------------------------------------------------------- format ---
+
+def tw_string_body(w: TuWin, spec: TwSpec, at: int) -> list[u8]:
+    body: list[u8] = []
+    if at == 0:
+        tw_text_bytes(body, "(null)")
+        if spec.precision >= 0:
+            while len(body) > spec.precision:
+                body.pop()
+        return body
+    if spec.wide:
+        count: int = 0
+        if spec.precision < 0:
+            count = tw_wcslen(w, at)
+        else:
+            while count < spec.precision and tw_read(w, at + 2 * count, 2) != 0:
+                count += 1
+        tw_units_utf8(tw_get_units(w, at, count), body)
+        return body
+    n: int = 0
+    if spec.precision < 0:
+        n = tw_strlen(w, at)
+    else:
+        # With a precision the string need not be terminated.
+        while n < spec.precision and tw_read(w, at + n, 1) != 0:
+            n += 1
+    return tw_get_bytes(w, at, n)
+
+
+def tw_format(w: TuWin, fmt: int, va: int) -> list[u8]:
+    """The output of printf for the format at guest address `fmt` and the arguments at `va`."""
+    out: list[u8] = []
+    text: list[u8] = tw_get_bytes(w, fmt, tw_strlen(w, fmt))
+    n: int = len(text)
+    next_arg: int = va
+    i: int = 0
+    while i < n and not w.exited:
+        c: int = int(text[i])
+        i += 1
+        if c != 37:
+            out.append(u8(c))
+            continue
+        spec: TwSpec = TwSpec()
+        while i < n:
+            f: int = int(text[i])
+            if f == 45:
+                spec.left = True
+            elif f == 43:
+                spec.plus = True
+            elif f == 32:
+                spec.space = True
+            elif f == 35:
+                spec.alt = True
+            elif f == 48:
+                spec.zero = True
+            else:
+                break
+            i += 1
+        if i < n and int(text[i]) == 42:
+            i += 1
+            spec.width = tw_read(w, next_arg, 4)
+            next_arg += 8
+            if spec.width >= 2147483648:
+                spec.width = 4294967296 - spec.width
+                spec.left = True
+        else:
+            while i < n and int(text[i]) >= 48 and int(text[i]) <= 57:
+                spec.width = min(spec.width * 10 + int(text[i]) - 48, TW_WIDTH_MAX)
+                i += 1
+        spec.width = min(spec.width, TW_WIDTH_MAX)
+        if i < n and int(text[i]) == 46:
+            i += 1
+            spec.precision = 0
+            if i < n and int(text[i]) == 42:
+                i += 1
+                spec.precision = tw_read(w, next_arg, 4)
+                next_arg += 8
+                if spec.precision >= 2147483648:
+                    spec.precision = -1
+            else:
+                while i < n and int(text[i]) >= 48 and int(text[i]) <= 57:
+                    spec.precision = min(spec.precision * 10 + int(text[i]) - 48, TW_WIDTH_MAX)
+                    i += 1
+            spec.precision = min(spec.precision, TW_WIDTH_MAX)
+        while i < n:
+            m: int = int(text[i])
+            if m == 104:          # h, hh
+                spec.size = 1 if spec.size == 2 else 2
+            elif m == 108:        # l is 32 bits, ll is 64
+                spec.size = 8 if spec.wide else 4
+                spec.wide = True
+            elif m == 73:         # I, I32, I64
+                spec.size = 8
+                if i + 2 < n and int(text[i + 1]) == 54 and int(text[i + 2]) == 52:
+                    i += 2
+                elif i + 2 < n and int(text[i + 1]) == 51 and int(text[i + 2]) == 50:
+                    spec.size = 4
+                    i += 2
+            elif m == 106 or m == 122 or m == 116:    # j z t
+                spec.size = 8
+            elif m == 119:        # w
+                spec.wide = True
+            elif m != 76:         # L: long double is a double here
+                break
+            i += 1
+        if i >= n:
+            break
+        conversion: str = chr(int(text[i]))
+        i += 1
+        if conversion == "%":
+            out.append(u8(37))
+            continue
+        value: int = tw_read(w, next_arg, 8)
+        next_arg += 8
+        if conversion == "d" or conversion == "i" or conversion == "u" or conversion == "o" or conversion == "x" or conversion == "X":
+            tw_integer(out, spec, conversion, value)
+        elif conversion == "p":
+            body: list[u8] = tw_digits(value, 16, True)
+            full: list[u8] = []
+            tw_pad(full, 48, 16 - len(body))
+            for b in body:
+                full.append(b)
+            tw_field(out, spec, "", full, False)
+        elif conversion == "c" or conversion == "C":
+            one: list[u8] = []
+            if spec.wide or conversion == "C":
+                units: list[u16] = [u16(value & 65535)]
+                tw_units_utf8(units, one)
+            else:
+                one.append(u8(value & 255))
+            tw_field(out, spec, "", one, True)
+        elif conversion == "s" or conversion == "S":
+            if conversion == "S":
+                spec.wide = True
+            tw_field(out, spec, "", tw_string_body(w, spec, value), True)
+        elif conversion == "f" or conversion == "F" or conversion == "e" or conversion == "E" or conversion == "g" or conversion == "G":
+            tw_float(out, spec, conversion, value)
+        else:
+            tw_stop(w, TW_EXIT_UNSUPPORTED, "unsupported printf conversion %" + conversion)
+    return out
