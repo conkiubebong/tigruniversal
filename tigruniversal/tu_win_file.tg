@@ -1,0 +1,502 @@
+"""Windows paths and file objects of a Windows guest, over the mount-only `TuVfs`.
+
+A Windows path maps to the same guest tree as Linux guests use: the only drive is C:, backslashes
+are slashes, and `--mount /data=DIR` shows DIR as the directory data of C:. Names are case
+sensitive.
+Functions set the guest's last-error code and return -1 (or False) on failure.
+"""
+import mem
+
+from tigruniversal.tu_types import TU_PROT_R, TU_PROT_W
+from tigruniversal.tu_gmem import tu_span, tu_accessible
+from tigruniversal.tu_vfs import TuNode, tu_components, tu_join, tu_has_prefix
+from tigruniversal.tu_host import host_stream_read, host_stream_write, host_stream_seek, host_fs_open, host_fs_fstat, host_fs_pread, host_fs_pwrite, host_fs_truncate
+from tigruniversal.tu_host_api import TU_HOST_EPIPE, TU_HOST_O_READ, TU_HOST_O_WRITE, TU_HOST_O_CREATE, TU_HOST_O_EXCL, TU_HOST_O_TRUNC, TU_NODE_DIR, TU_NODE_FILE, TuHostStat, TuHostDirent
+from tigruniversal.tu_win_core import TuWin, TwHandle, TW_H_STREAM, TW_H_FILE, TW_H_NUL, TW_H_FIND, TW_H_DIR, tw_handle_add, tw_handle_close, tw_host_ptr, tw_set_error, tw_fault, TW_ERROR_FILE_NOT_FOUND, TW_ERROR_PATH_NOT_FOUND, TW_ERROR_ACCESS_DENIED, TW_ERROR_INVALID_HANDLE, TW_ERROR_NOT_ENOUGH_MEMORY, TW_ERROR_GEN_FAILURE, TW_ERROR_FILE_EXISTS, TW_ERROR_INVALID_PARAMETER, TW_ERROR_BROKEN_PIPE, TW_ERROR_DISK_FULL, TW_ERROR_NEGATIVE_SEEK, TW_ERROR_DIR_NOT_EMPTY, TW_ERROR_ALREADY_EXISTS, TW_ERROR_FILENAME_EXCED_RANGE
+
+TW_ERROR_INVALID_NAME: int = 123
+TW_ERROR_NOT_SAME_DEVICE: int = 17
+TW_ERROR_SHARING_VIOLATION: int = 32
+# Largest file the guest may produce, as for Linux guests.
+TW_FILE_MAX: int = 1073741824
+
+TW_CREATE_NEW: int = 1
+TW_CREATE_ALWAYS: int = 2
+TW_OPEN_EXISTING: int = 3
+TW_OPEN_ALWAYS: int = 4
+TW_TRUNCATE_EXISTING: int = 5
+
+TW_ATTR_READONLY: int = 1
+TW_ATTR_DIRECTORY: int = 16
+TW_ATTR_ARCHIVE: int = 32
+TW_ATTR_INVALID: int = 4294967295
+
+
+def tw_win_error(errno: int) -> int:
+    """A negative errno of `TuVfs` as a Windows error code."""
+    if errno == -2:
+        return TW_ERROR_FILE_NOT_FOUND
+    if errno == -13 or errno == -21 or errno == -30 or errno == -1:
+        return TW_ERROR_ACCESS_DENIED
+    if errno == -17:
+        return TW_ERROR_ALREADY_EXISTS
+    if errno == -20:
+        return TW_ERROR_PATH_NOT_FOUND
+    if errno == -22:
+        return TW_ERROR_INVALID_PARAMETER
+    if errno == -28:
+        return TW_ERROR_DISK_FULL
+    if errno == -39:
+        return TW_ERROR_DIR_NOT_EMPTY
+    if errno == -16:
+        return TW_ERROR_SHARING_VIOLATION
+    if errno == -36:
+        return TW_ERROR_FILENAME_EXCED_RANGE
+    if errno == -18:
+        return TW_ERROR_NOT_SAME_DEVICE
+    return TW_ERROR_GEN_FAILURE
+
+
+def tw_fail(w: TuWin, code: int) -> int:
+    tw_set_error(w, code)
+    return -1
+
+
+def tw_guest_path(w: TuWin, path: str) -> str:
+    """The path in the guest tree, or "" (with the last error set) when it names nothing there."""
+    p: str = path
+    if p.startswith("\\\\?\\"):
+        p = p[4:len(p)]
+    p = p.replace("\\", "/")
+    if p.startswith("//") or p == "":
+        tw_set_error(w, TW_ERROR_PATH_NOT_FOUND)
+        return ""
+    if len(p) >= 2 and p[1] == ":":
+        if p[0] != "C" and p[0] != "c":
+            tw_set_error(w, TW_ERROR_PATH_NOT_FOUND)
+            return ""
+        p = p[2:len(p)]
+        if p == "":
+            p = "."
+    return p
+
+
+def tw_resolve(w: TuWin, path: str) -> TuNode:
+    """Like `TuVfs.resolve` for a Windows path; `err` non-zero also sets the last error."""
+    p: str = tw_guest_path(w, path)
+    if p == "":
+        bad: TuNode = TuNode()
+        bad.err = -2
+        return bad
+    n: TuNode = w.vfs.resolve(w.cwd, p)
+    if n.err != 0:
+        # A missing or wrong directory on the way is "path not found" in Windows.
+        if n.err == -2 or n.err == -20:
+            tw_set_error(w, TW_ERROR_PATH_NOT_FOUND)
+        else:
+            tw_set_error(w, tw_win_error(n.err))
+    return n
+
+
+def tw_device_of(path: str) -> int:
+    """1 for NUL, 2 for console input, 3 for console output, else 0."""
+    p: str = path.replace("\\", "/")
+    at: int = p.rfind("/")
+    name: str = p[at + 1:len(p)].upper()
+    if name.endswith(":"):
+        name = name[0:len(name) - 1]
+    if name == "NUL":
+        return 1
+    if name == "CONIN$":
+        return 2
+    if name == "CONOUT$" or name == "CON":
+        return 3
+    return 0
+
+
+def tw_open(w: TuWin, path: str, readable: bool, writable: bool, disposition: int, backup: bool, delete_on_close: bool) -> int:
+    """A file handle, or -1."""
+    device: int = tw_device_of(path)
+    if device != 0:
+        h: TwHandle = TwHandle(TW_H_NUL if device == 1 else TW_H_STREAM)
+        h.stream = 0 if device == 2 else 1
+        h.readable = readable
+        h.writable = writable
+        value: int = tw_handle_add(w, h)
+        if value == 0:
+            return tw_fail(w, TW_ERROR_NOT_ENOUGH_MEMORY)
+        tw_set_error(w, 0)
+        return value
+    if disposition < TW_CREATE_NEW or disposition > TW_TRUNCATE_EXISTING:
+        return tw_fail(w, TW_ERROR_INVALID_PARAMETER)
+    n: TuNode = tw_resolve(w, path)
+    if n.err != 0:
+        return -1
+    f: TwHandle = TwHandle(TW_H_FILE)
+    f.readable = readable
+    f.writable = writable
+    f.delete_on_close = delete_on_close
+    f.mount = n.mount
+    f.rel = n.rel
+    if n.exists and n.stat.kind == TU_NODE_DIR:
+        if not backup or disposition == TW_CREATE_NEW:
+            return tw_fail(w, TW_ERROR_ACCESS_DENIED)
+        f.kind = TW_H_DIR
+        f.rel = n.parts
+        value2: int = tw_handle_add(w, f)
+        if value2 == 0:
+            return tw_fail(w, TW_ERROR_NOT_ENOUGH_MEMORY)
+        tw_set_error(w, 0)
+        return value2
+    if n.device != 0:
+        f.kind = TW_H_NUL
+        value3: int = tw_handle_add(w, f)
+        if value3 == 0:
+            return tw_fail(w, TW_ERROR_NOT_ENOUGH_MEMORY)
+        return value3
+    if n.exists and n.stat.kind != TU_NODE_FILE:
+        return tw_fail(w, TW_ERROR_ACCESS_DENIED)
+    if n.exists and disposition == TW_CREATE_NEW:
+        return tw_fail(w, TW_ERROR_FILE_EXISTS)
+    if not n.exists and (disposition == TW_OPEN_EXISTING or disposition == TW_TRUNCATE_EXISTING):
+        return tw_fail(w, TW_ERROR_FILE_NOT_FOUND)
+    create: bool = not n.exists
+    truncate: bool = n.exists and (disposition == TW_CREATE_ALWAYS or disposition == TW_TRUNCATE_EXISTING)
+    if (writable or create or truncate or delete_on_close) and not w.vfs.writable(n):
+        return tw_fail(w, TW_ERROR_ACCESS_DENIED)
+    if n.mount < 0:
+        return tw_fail(w, TW_ERROR_ACCESS_DENIED)
+    if n.bad_name:
+        return tw_fail(w, TW_ERROR_INVALID_NAME)
+    flags: int = TU_HOST_O_READ
+    if writable or create or truncate:
+        flags = flags | TU_HOST_O_WRITE
+    if create:
+        flags = flags | TU_HOST_O_CREATE | TU_HOST_O_EXCL
+    if truncate:
+        flags = flags | TU_HOST_O_TRUNC
+    token: int = host_fs_open(w.vfs.mounts[n.mount].root, n.rel, flags)
+    if token < 0:
+        return tw_fail(w, TW_ERROR_ACCESS_DENIED)
+    f.host = token
+    value4: int = tw_handle_add(w, f)
+    if value4 == 0:
+        return tw_fail(w, TW_ERROR_NOT_ENOUGH_MEMORY)
+    if not create and (disposition == TW_CREATE_ALWAYS or disposition == TW_OPEN_ALWAYS):
+        tw_set_error(w, TW_ERROR_ALREADY_EXISTS)
+    else:
+        tw_set_error(w, 0)
+    return value4
+
+
+def tw_stat_handle(w: TuWin, slot: int, out: TuHostStat) -> bool:
+    h: TwHandle = w.handles[slot]
+    if h.kind != TW_H_FILE:
+        return False
+    return host_fs_fstat(h.host, out) >= 0
+
+
+def tw_file_size(w: TuWin, slot: int) -> int:
+    st: TuHostStat = TuHostStat()
+    if not tw_stat_handle(w, slot, st):
+        return tw_fail(w, TW_ERROR_INVALID_HANDLE)
+    return st.size
+
+
+def tw_close(w: TuWin, slot: int) -> None:
+    h: TwHandle = w.handles[slot]
+    doomed: bool = h.delete_on_close and h.kind == TW_H_FILE
+    mount: int = h.mount
+    rel: list[str] = h.rel
+    tw_handle_close(w, slot)
+    if doomed:
+        parts: list[str] = []
+        for c in w.vfs.mounts[mount].parts:
+            parts.append(c)
+        for c2 in rel:
+            parts.append(c2)
+        w.vfs.remove(w.vfs.lookup(parts), False)
+
+
+def tw_io_read(w: TuWin, slot: int, block: int, count: int) -> int:
+    """Bytes read into the host block `block`, 0 at end of file, or -1."""
+    h: TwHandle = w.handles[slot]
+    if h.kind == TW_H_NUL:
+        return 0
+    if h.kind == TW_H_STREAM:
+        if not h.readable:
+            return tw_fail(w, TW_ERROR_ACCESS_DENIED)
+        got: int = host_stream_read(h.stream, block, count)
+        if got < 0:
+            return tw_fail(w, TW_ERROR_GEN_FAILURE)
+        return got
+    if h.kind != TW_H_FILE:
+        return tw_fail(w, TW_ERROR_INVALID_HANDLE)
+    if not h.readable:
+        return tw_fail(w, TW_ERROR_ACCESS_DENIED)
+    n: int = host_fs_pread(h.host, block, count, h.pos)
+    if n < 0:
+        return tw_fail(w, TW_ERROR_GEN_FAILURE)
+    h.pos += n
+    return n
+
+
+def tw_io_write(w: TuWin, slot: int, block: int, count: int) -> int:
+    """All of the host block `block`, or -1."""
+    h: TwHandle = w.handles[slot]
+    if h.kind == TW_H_NUL:
+        return count
+    if h.kind == TW_H_STREAM:
+        if not h.writable:
+            return tw_fail(w, TW_ERROR_ACCESS_DENIED)
+        done: int = 0
+        while done < count:
+            put: int = host_stream_write(h.stream, block + done, count - done)
+            if put == TU_HOST_EPIPE:
+                return tw_fail(w, TW_ERROR_BROKEN_PIPE)
+            if put <= 0:
+                return tw_fail(w, TW_ERROR_GEN_FAILURE)
+            done += put
+        return count
+    if h.kind != TW_H_FILE:
+        return tw_fail(w, TW_ERROR_INVALID_HANDLE)
+    if not h.writable:
+        return tw_fail(w, TW_ERROR_ACCESS_DENIED)
+    if h.append:
+        st: TuHostStat = TuHostStat()
+        if host_fs_fstat(h.host, st) < 0:
+            return tw_fail(w, TW_ERROR_GEN_FAILURE)
+        h.pos = st.size
+    if h.pos > TW_FILE_MAX - count:
+        return tw_fail(w, TW_ERROR_DISK_FULL)
+    written: int = 0
+    while written < count:
+        k: int = host_fs_pwrite(h.host, block + written, count - written, h.pos + written)
+        if k <= 0:
+            return tw_fail(w, TW_ERROR_DISK_FULL)
+        written += k
+    h.pos += count
+    return count
+
+
+def tw_seek(w: TuWin, slot: int, offset: int, whence: int) -> int:
+    """The new position, or -1."""
+    h: TwHandle = w.handles[slot]
+    if h.kind == TW_H_NUL:
+        return 0
+    if h.kind == TW_H_STREAM:
+        at: int = host_stream_seek(h.stream, offset, whence)
+        if at < 0:
+            return tw_fail(w, TW_ERROR_INVALID_PARAMETER)
+        return at
+    if h.kind != TW_H_FILE or whence < 0 or whence > 2:
+        return tw_fail(w, TW_ERROR_INVALID_PARAMETER)
+    base: int = 0
+    if whence == 1:
+        base = h.pos
+    elif whence == 2:
+        base = tw_file_size(w, slot)
+        if base < 0:
+            return -1
+    if offset < -base:
+        return tw_fail(w, TW_ERROR_NEGATIVE_SEEK)
+    if offset > TW_FILE_MAX - base:
+        return tw_fail(w, TW_ERROR_INVALID_PARAMETER)
+    h.pos = base + offset
+    return h.pos
+
+
+def tw_set_end(w: TuWin, slot: int) -> bool:
+    h: TwHandle = w.handles[slot]
+    if h.kind != TW_H_FILE or not h.writable:
+        tw_set_error(w, TW_ERROR_ACCESS_DENIED)
+        return False
+    if host_fs_truncate(h.host, h.pos) < 0:
+        tw_set_error(w, TW_ERROR_GEN_FAILURE)
+        return False
+    return True
+
+
+def tw_attributes(w: TuWin, path: str) -> int:
+    """File attributes, or TW_ATTR_INVALID with the last error set."""
+    if tw_device_of(path) != 0:
+        return TW_ATTR_ARCHIVE
+    n: TuNode = tw_resolve(w, path)
+    if n.err != 0:
+        return TW_ATTR_INVALID
+    if not n.exists:
+        tw_set_error(w, TW_ERROR_FILE_NOT_FOUND)
+        return TW_ATTR_INVALID
+    if n.stat.kind == TU_NODE_DIR:
+        return TW_ATTR_DIRECTORY
+    return TW_ATTR_ARCHIVE
+
+
+def tw_done(w: TuWin, result: int) -> bool:
+    if result < 0:
+        tw_set_error(w, tw_win_error(result))
+        return False
+    return True
+
+
+def tw_delete(w: TuWin, path: str) -> bool:
+    n: TuNode = tw_resolve(w, path)
+    if n.err != 0:
+        return False
+    if n.exists and n.stat.kind == TU_NODE_DIR:
+        tw_set_error(w, TW_ERROR_ACCESS_DENIED)
+        return False
+    return tw_done(w, w.vfs.remove(n, False))
+
+
+def tw_rmdir(w: TuWin, path: str) -> bool:
+    n: TuNode = tw_resolve(w, path)
+    if n.err != 0:
+        return False
+    if n.exists and n.stat.kind != TU_NODE_DIR:
+        tw_set_error(w, 267)
+        return False
+    return tw_done(w, w.vfs.remove(n, True))
+
+
+def tw_mkdir(w: TuWin, path: str) -> bool:
+    n: TuNode = tw_resolve(w, path)
+    if n.err != 0:
+        return False
+    return tw_done(w, w.vfs.mkdir(n))
+
+
+def tw_rename(w: TuWin, source: str, target: str, replace: bool) -> bool:
+    a: TuNode = tw_resolve(w, source)
+    if a.err != 0:
+        return False
+    if not a.exists:
+        tw_set_error(w, TW_ERROR_FILE_NOT_FOUND)
+        return False
+    b: TuNode = tw_resolve(w, target)
+    if b.err != 0:
+        return False
+    return tw_done(w, w.vfs.rename(a, b, not replace))
+
+
+def tw_chdir(w: TuWin, path: str) -> bool:
+    n: TuNode = tw_resolve(w, path)
+    if n.err != 0:
+        return False
+    if not n.exists or n.stat.kind != TU_NODE_DIR:
+        tw_set_error(w, 267)
+        return False
+    w.cwd = n.parts
+    return True
+
+
+def tw_full_path(w: TuWin, path: str) -> str:
+    """`path` made absolute as Windows does: by text alone, without looking at any file."""
+    p: str = path.replace("\\", "/")
+    parts: list[str] = []
+    rest: str = p
+    if len(p) >= 2 and p[1] == ":":
+        rest = p[2:len(p)]
+    if not rest.startswith("/"):
+        for c in w.cwd:
+            parts.append(c)
+    for c2 in rest.split("/"):
+        if c2 == "" or c2 == ".":
+            continue
+        if c2 == "..":
+            if len(parts) > 0:
+                parts.pop()
+            continue
+        parts.append(c2)
+    drive: str = "C:"
+    if len(p) >= 2 and p[1] == ":":
+        drive = p[0:2]
+    out: str = drive + "\\" + "\\".join(parts)
+    if rest.endswith("/") and len(parts) > 0:
+        out = out + "\\"
+    return out
+
+
+def tw_wild_match(pattern: str, name: str) -> bool:
+    """`*` and `?` without regard to case."""
+    p: str = pattern.upper()
+    s: str = name.upper()
+    if p == "*.*" or p == "*":
+        return True
+    i: int = 0
+    j: int = 0
+    star: int = -1
+    mark: int = 0
+    while j < len(s):
+        if i < len(p) and (p[i] == "?" or p[i] == s[j]) and p[i] != "*":
+            i += 1
+            j += 1
+        elif i < len(p) and p[i] == "*":
+            star = i
+            mark = j
+            i += 1
+        elif star >= 0:
+            i = star + 1
+            mark += 1
+            j = mark
+        else:
+            return False
+    while i < len(p) and p[i] == "*":
+        i += 1
+    return i == len(p)
+
+
+def tw_find_open(w: TuWin, path: str) -> int:
+    """A search handle whose entries match the last component of `path`, or -1."""
+    p: str = path.replace("\\", "/")
+    at: int = p.rfind("/")
+    directory: str = "."
+    pattern: str = p
+    if at >= 0:
+        directory = p[0:at + 1]
+        pattern = p[at + 1:len(p)]
+    elif len(p) >= 2 and p[1] == ":":
+        directory = p[0:2]
+        pattern = p[2:len(p)]
+    if pattern == "":
+        return tw_fail(w, TW_ERROR_FILE_NOT_FOUND)
+    n: TuNode = tw_resolve(w, directory)
+    if n.err != 0:
+        return -1
+    if not n.exists or n.stat.kind != TU_NODE_DIR:
+        return tw_fail(w, TW_ERROR_PATH_NOT_FOUND)
+    found: list[TuHostDirent] = []
+    if w.vfs.list(n, found) < 0:
+        return tw_fail(w, TW_ERROR_ACCESS_DENIED)
+    h: TwHandle = TwHandle(TW_H_FIND)
+    for e in found:
+        # The root has no "." and ".." entries in Windows.
+        if len(n.parts) == 0 and (e.name == "." or e.name == ".."):
+            continue
+        if not tw_wild_match(pattern, e.name):
+            continue
+        size: int = 0
+        when: int = 0
+        if e.name != "." and e.name != "..":
+            parts: list[str] = []
+            for c in n.parts:
+                parts.append(c)
+            parts.append(e.name)
+            child: TuNode = w.vfs.lookup(parts)
+            if child.exists and child.stat.kind != TU_NODE_DIR:
+                size = child.stat.size
+            when = child.stat.mtime
+        h.entries.append(e)
+        h.sizes.append(size)
+        h.times.append(when)
+    if len(h.entries) == 0:
+        return tw_fail(w, TW_ERROR_FILE_NOT_FOUND)
+    value: int = tw_handle_add(w, h)
+    if value == 0:
+        return tw_fail(w, TW_ERROR_NOT_ENOUGH_MEMORY)
+    return value
+
+
+def tw_filetime(ns: int) -> int:
+    """Nanoseconds since 1970 as a FILETIME."""
+    return ns // 100 + 116444736000000000
