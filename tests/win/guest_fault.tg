@@ -1,0 +1,20 @@
+"""How a Tigr program dies: its runtime's trap and vectored exception handler must work."""
+import mem
+import sys
+
+which: str = sys.argv[len(sys.argv) - 1]
+print("start " + which)
+if which == "index":
+    values: list[int] = [1, 2, 3]
+    n: int = 5
+    print(values[n])
+if which == "raise":
+    raise RuntimeError("not caught")
+if which == "null":
+    print(mem.read_u64(16))
+if which == "recurse":
+    def deeper(k: int) -> int:
+        return deeper(k + 1) + 1
+
+    print(deeper(0))
+print("end")

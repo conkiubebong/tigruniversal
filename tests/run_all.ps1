@@ -61,6 +61,11 @@ foreach ($name in 'sse', 'vec', 'libc', 'misc', 'x87') {
     }}
 $out = & .\work\bin\test_mcp.exe work\bin\tigruniversal-mcp.exe work\bin\test_mcp_stubworker.exe
 Show-Result 'mcp' ($LASTEXITCODE -eq 0) ($out | Select-Object -Last 1)
+foreach ($engine in 'interp', 'dbt') {
+    $out = & powershell -NoProfile -ExecutionPolicy Bypass -File tests\win\run_win.ps1 -Exe work\bin\tigruniversal.exe -Engine $engine
+    Show-Result "windows guests $engine" ($LASTEXITCODE -eq 0) ($out | Select-Object -Last 1)
+    if ($LASTEXITCODE -ne 0) { $out | Where-Object { $_ -match '^FAIL' } | Select-Object -First 15 }
+}
 
 "failed: $script:bad"
 exit $(if ($script:bad) { 1 } else { 0 })

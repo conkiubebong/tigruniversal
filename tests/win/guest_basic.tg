@@ -1,0 +1,67 @@
+"""A Tigr program for windows-x64: run_win.ps1 compares native and tigruniversal output."""
+import fs
+import mem
+import sys
+
+
+class Person:
+    name: str
+    age: int
+
+    def __init__(self, name: str, age: int) -> None:
+        self.name = name
+        self.age = age
+
+
+people: list[Person] = []
+i: int = 0
+while i < 3000:
+    people.append(Person("p" + str(i), (i * 37) % 101))
+    i += 1
+ages: dict[str, int] = {}
+for p in people:
+    ages[p.name] = p.age
+total: int = 0
+for q in people:
+    total += ages[q.name]
+print("total " + str(total))
+
+x: float = 0.0
+k: int = 1
+while k < 1000:
+    x += 1.0 / float(k)
+    k += 1
+print(x)
+print("xin chào ✓")
+
+try:
+    raise ValueError("boom")
+except ValueError as e:
+    print("caught " + str(e))
+try:
+    print(1 // 0)
+except ZeroDivisionError as e2:
+    print("caught " + str(e2))
+
+# Raw memory: large blocks go through the heap's page path.
+block: int = mem.alloc(3000000)
+mem.fill(block, 7, 3000000)
+print(mem.read_u64(block + 2999992))
+mem.free(block)
+
+# Files: the run mounts the working directory as the root.
+fs.write_text("out.txt", "line1\nline2\n")
+print(fs.read_text("out.txt").strip())
+print(fs.exists("out.txt"))
+print(fs.exists("nothing.txt"))
+data: list[int] = fs.read_bytes("out.txt")
+print(len(data))
+for name in fs.list_dir("."):
+    if name == "out.txt":
+        print("listed")
+fs.remove("out.txt")
+print(fs.exists("out.txt"))
+
+args: list[str] = sys.argv[1:len(sys.argv)]
+print(args)
+sys.exit(5)

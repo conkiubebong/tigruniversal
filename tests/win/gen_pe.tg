@@ -1,0 +1,311 @@
+"""Hand assembled Windows x64 programs for tests\\win\\run_win.ps1: no toolchain is needed.
+
+Usage: gen_pe <output directory>
+
+Every image: headers (file 0, 1 KiB), .text at RVA 4096, .idata at 8192, .data at 12288 and
+.reloc at 16384, each 1 KiB in the file.
+"""
+import fs
+import sys
+
+BASE: int = 5368709120
+TEXT: int = 4096
+IDATA: int = 8192
+DATA: int = 12288
+RELOC: int = 16384
+SECTION: int = 1024
+
+
+def put(image: list[int], at: int, width: int, value: int) -> None:
+    i: int = 0
+    while i < width:
+        image[at + i] = (value >> (8 * i)) & 255
+        i += 1
+
+
+def text(image: list[int], at: int, value: str) -> None:
+    i: int = 0
+    for c in value:
+        image[at + i] = ord(c)
+        i += 1
+
+
+class Program:
+    """`code` of .text; imports are (dll, name) pairs, each with an 8 byte IAT slot."""
+
+    code: list[int]
+    dlls: list[str]
+    names: list[str]
+    data: list[int]
+    relocs: list[int]
+    base: int
+
+    def __init__(self) -> None:
+        self.code = []
+        self.dlls = []
+        self.names = []
+        self.data = []
+        self.relocs = []
+        self.base = BASE
+
+    def add(self, dll: str, name: str) -> int:
+        """Index of an import."""
+        self.dlls.append(dll)
+        self.names.append(name)
+        return len(self.names) - 1
+
+    def emit(self, values: list[int]) -> None:
+        for v in values:
+            self.code.append(v)
+
+    def emit32(self, value: int) -> None:
+        i: int = 0
+        while i < 4:
+            self.code.append((value >> (8 * i)) & 255)
+            i += 1
+
+    def rel(self, target: int) -> None:
+        """The 32-bit displacement to RVA `target`, last part of an instruction."""
+        self.emit32(target - (TEXT + len(self.code) + 4))
+
+    def slot(self, index: int) -> int:
+        """RVA of the IAT slot of import `index`: one library per import, slot and terminator."""
+        return IDATA + 512 + 16 * index
+
+    def call(self, index: int) -> None:
+        # call [rip + slot]
+        self.emit([255, 21])
+        self.rel(self.slot(index))
+
+    def prologue(self) -> None:
+        # sub rsp, 56: aligned calls, home space and a fifth argument.
+        self.emit([72, 131, 236, 56])
+
+    def exit(self, index: int, status: int) -> None:
+        # mov ecx, status; call ExitProcess; int3
+        self.emit([185])
+        self.emit32(status)
+        self.call(index)
+        self.emit([204])
+
+    def write(self, std: int, write: int, at: int, count: int) -> None:
+        """WriteFile(GetStdHandle(stdout), RVA `at`, count, &written, NULL)."""
+        # mov ecx, -11; call GetStdHandle; mov rcx, rax
+        self.emit([185, 245, 255, 255, 255])
+        self.call(std)
+        self.emit([72, 137, 193])
+        # lea rdx, [at]; mov r8d, count; lea r9, [data + 512]; mov qword [rsp+32], 0
+        self.emit([72, 141, 21])
+        self.rel(at)
+        self.emit([65, 184])
+        self.emit32(count)
+        self.emit([76, 141, 13])
+        self.rel(DATA + 512)
+        self.emit([72, 199, 68, 36, 32, 0, 0, 0, 0])
+        self.call(write)
+
+    def image(self) -> list[int]:
+        out: list[int] = []
+        i: int = 0
+        while i < 1024 + 4 * SECTION:
+            out.append(0)
+            i += 1
+        text(out, 0, "MZ")
+        put(out, 60, 4, 64)
+        text(out, 64, "PE")
+        put(out, 68, 2, 34404)
+        put(out, 70, 2, 4)
+        put(out, 84, 2, 240)
+        put(out, 86, 2, 34)
+        opt: int = 88
+        put(out, opt, 2, 523)
+        put(out, opt + 4, 4, SECTION)
+        put(out, opt + 16, 4, TEXT)
+        put(out, opt + 20, 4, TEXT)
+        put(out, opt + 24, 8, self.base)
+        put(out, opt + 32, 4, 4096)
+        put(out, opt + 36, 4, 512)
+        put(out, opt + 40, 2, 6)
+        put(out, opt + 48, 2, 6)
+        put(out, opt + 56, 4, 20480)
+        put(out, opt + 60, 4, 1024)
+        put(out, opt + 68, 2, 3)
+        # NX compatible, dynamic base.
+        put(out, opt + 70, 2, 320)
+        put(out, opt + 72, 8, 1048576)
+        put(out, opt + 80, 8, 65536)
+        put(out, opt + 88, 8, 1048576)
+        put(out, opt + 96, 8, 4096)
+        put(out, opt + 108, 4, 16)
+        count: int = len(self.names)
+        if count > 0:
+            put(out, opt + 112 + 8, 4, IDATA)
+            put(out, opt + 112 + 12, 4, 20 * (count + 1))
+            put(out, opt + 112 + 8 * 12, 4, IDATA + 512)
+            put(out, opt + 112 + 8 * 12 + 4, 4, 16 * count)
+        if len(self.relocs) > 0:
+            put(out, opt + 112 + 8 * 5, 4, RELOC)
+            put(out, opt + 112 + 8 * 5 + 4, 4, 8 + 2 * len(self.relocs))
+        sections: list[str] = [".text", ".idata", ".data", ".reloc"]
+        flags: list[int] = [1610612768, 3221225536, 3221225536, 1107296320]
+        s: int = 0
+        while s < 4:
+            h: int = opt + 240 + 40 * s
+            text(out, h, sections[s])
+            put(out, h + 8, 4, SECTION)
+            put(out, h + 12, 4, TEXT + 4096 * s)
+            put(out, h + 16, 4, SECTION)
+            put(out, h + 20, 4, 1024 + SECTION * s)
+            put(out, h + 36, 4, flags[s])
+            s += 1
+        i = 0
+        while i < len(self.code):
+            out[1024 + i] = self.code[i]
+            i += 1
+        # .idata: descriptors at 0, lookup tables at 256, the IAT at 512, names from 640.
+        start: int = 1024 + SECTION
+        names_at: int = 640
+        k: int = 0
+        while k < count:
+            descriptor: int = start + 20 * k
+            put(out, descriptor, 4, IDATA + 256 + 16 * k)
+            put(out, descriptor + 16, 4, IDATA + 512 + 16 * k)
+            put(out, descriptor + 12, 4, IDATA + names_at)
+            text(out, start + names_at, self.dlls[k])
+            names_at += len(self.dlls[k]) // 2 * 2 + 2
+            put(out, start + 256 + 16 * k, 8, IDATA + names_at)
+            put(out, start + 512 + 16 * k, 8, IDATA + names_at)
+            text(out, start + names_at + 2, self.names[k])
+            names_at += 2 + len(self.names[k]) // 2 * 2 + 2
+            k += 1
+        i = 0
+        while i < len(self.data):
+            out[1024 + 2 * SECTION + i] = self.data[i]
+            i += 1
+        if len(self.relocs) > 0:
+            at: int = 1024 + 3 * SECTION
+            put(out, at, 4, DATA)
+            put(out, at + 4, 4, 8 + 2 * len(self.relocs))
+            j: int = 0
+            while j < len(self.relocs):
+                put(out, at + 8 + 2 * j, 2, 40960 + self.relocs[j])
+                j += 1
+        return out
+
+
+def ascii_bytes(value: str) -> list[int]:
+    out: list[int] = []
+    for c in value:
+        out.append(ord(c))
+    return out
+
+
+def save(directory: str, name: str, p: Program) -> None:
+    fs.write_bytes(directory + "/" + name + ".exe", p.image())
+
+
+def build(directory: str) -> None:
+    hello: Program = Program()
+    quit: int = hello.add("KERNEL32.dll", "ExitProcess")
+    std: int = hello.add("KERNEL32.dll", "GetStdHandle")
+    write: int = hello.add("KERNEL32.dll", "WriteFile")
+    hello.data = ascii_bytes("hello from a hand made PE\n")
+    hello.prologue()
+    hello.write(std, write, DATA, len(hello.data))
+    hello.exit(quit, 42)
+    save(directory, "hello", hello)
+
+    # The entry point returns: no import at all.
+    ret: Program = Program()
+    ret.emit([184, 7, 0, 0, 0, 195])
+    save(directory, "ret", ret)
+
+    # A pointer in .data needs relocating: the preferred base collides with the runtime's heap.
+    moved: Program = Program()
+    moved.base = 1099511627776
+    q2: int = moved.add("KERNEL32.dll", "ExitProcess")
+    s2: int = moved.add("KERNEL32.dll", "GetStdHandle")
+    w2: int = moved.add("KERNEL32.dll", "WriteFile")
+    moved.data = []
+    i: int = 0
+    while i < 8:
+        moved.data.append(((moved.base + DATA + 16) >> (8 * i)) & 255)
+        i += 1
+    while len(moved.data) < 16:
+        moved.data.append(0)
+    for c in ascii_bytes("relocated\n"):
+        moved.data.append(c)
+    moved.relocs = [0]
+    moved.prologue()
+    # mov ecx, -11; call GetStdHandle; mov rcx, rax; mov rdx, [data]
+    moved.emit([185, 245, 255, 255, 255])
+    moved.call(s2)
+    moved.emit([72, 137, 193, 72, 139, 21])
+    moved.rel(DATA)
+    moved.emit([65, 184, 10, 0, 0, 0, 76, 141, 13])
+    moved.rel(DATA + 512)
+    moved.emit([72, 199, 68, 36, 32, 0, 0, 0, 0])
+    moved.call(w2)
+    moved.exit(q2, 0)
+    save(directory, "relocate", moved)
+
+    # An import that is never called does no harm; one that is called stops the program.
+    unused: Program = Program()
+    q3: int = unused.add("KERNEL32.dll", "ExitProcess")
+    unused.add("USER32.dll", "MessageBoxA")
+    unused.prologue()
+    unused.exit(q3, 0)
+    save(directory, "unused_import", unused)
+
+    missing: Program = Program()
+    missing.add("KERNEL32.dll", "ExitProcess")
+    box: int = missing.add("USER32.dll", "MessageBoxA")
+    missing.prologue()
+    missing.call(box)
+    missing.exit(0, 0)
+    save(directory, "unimplemented_dll", missing)
+
+    thread: Program = Program()
+    thread.add("KERNEL32.dll", "ExitProcess")
+    create: int = thread.add("KERNEL32.dll", "CreateThread")
+    thread.prologue()
+    thread.call(create)
+    thread.exit(0, 0)
+    save(directory, "unimplemented_function", thread)
+
+    # Reading an imported variable the runtime does not have.
+    variable: Program = Program()
+    variable.add("KERNEL32.dll", "ExitProcess")
+    unknown: int = variable.add("msvcrt.dll", "_no_such_variable")
+    variable.prologue()
+    # mov rax, [slot]; mov ecx, [rax]
+    variable.emit([72, 139, 5])
+    variable.rel(variable.slot(unknown))
+    variable.emit([139, 8])
+    variable.exit(0, 0)
+    save(directory, "unimplemented_variable", variable)
+
+    raw: Program = Program()
+    # mov eax, 1; syscall
+    raw.emit([184, 1, 0, 0, 0, 15, 5])
+    save(directory, "raw_syscall", raw)
+
+    avx: Program = Program()
+    # vzeroupper: an instruction the interpreter does not have.
+    avx.emit([197, 248, 119, 195])
+    save(directory, "unsupported_instruction", avx)
+
+    null_write: Program = Program()
+    # mov dword [0], 1
+    null_write.emit([199, 4, 37, 0, 0, 0, 0, 1, 0, 0, 0, 195])
+    save(directory, "null_write", null_write)
+
+    spin: Program = Program()
+    spin.emit([235, 254])
+    save(directory, "spin", spin)
+
+
+if len(sys.argv) < 2:
+    print("usage: gen_pe <output directory>")
+    sys.exit(2)
+build(sys.argv[len(sys.argv) - 1])
