@@ -342,9 +342,9 @@ def tu_sandbox_start(spec: TuSandboxSpec) -> int:
     for m in spec.mounts:
         hosts.append(m[m.find("=") + 1:len(m)])
     _close_inherited()
-    error: str = _limits(spec)
+    error: str = ""
     # No new privileges: required by both filters.
-    if error == "" and tu_slx_syscall(157, 38, 1, 0, 0, 0) != 0:
+    if tu_slx_syscall(157, 38, 1, 0, 0, 0) != 0:
         error = _failed("no_new_privs")
     if error == "":
         error = _landlock(spec, hosts)
@@ -352,6 +352,9 @@ def tu_sandbox_start(spec: TuSandboxSpec) -> int:
         error = _seccomp(spec)
     if error == "":
         error = _verify(spec, hosts)
+    # Last, so that a small limit cannot make the setup itself fail.
+    if error == "":
+        error = _limits(spec)
     if error == "":
         return -1
     raw: list[u8] = ("tu: " + error + "\n").encode_utf8z()
