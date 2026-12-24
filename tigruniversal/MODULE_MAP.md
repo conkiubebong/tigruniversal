@@ -11,6 +11,7 @@
 | Guest calls into listed host DLL functions | `tu_ffi_load`, `tu_ffi_run_guest` | `tu_ffi*.tg` |
 | Parse and map PE32+ and Mach-O 64 files | `tu_pe_parse`, `tu_macho_parse` | `tu_pe*.tg`, `tu_macho*.tg` |
 | Run a loaded process (exit code of the guest) | `tu_run_guest` | `tu_linux.tg` |
+| Confine the runtime with the operating system | `tu_sandbox_start`, `TuSandboxSpec` | `tu_sandbox*.tg`, `*/tu_sandbox_*.tg`, `windows/tu_broker.tg` |
 | Parse ELF64 headers and segments | `tu_elf_parse`, `TuElf` | `tu_elf64.tg` |
 | Execute x86-64 instructions (integer, MMX, SSE, SSE2, x87) | `tu_step`, `tu_run`, `TuCpu` | `tu_interp.tg` |
 | Guest address space with page permissions | `TuMem` | `tu_gmem.tg` |

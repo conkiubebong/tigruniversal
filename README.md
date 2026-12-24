@@ -18,7 +18,7 @@ Build: `daomai build cli\main.tg -o tigruniversal.exe --path . --release` (DaoMa
 - Threads and sockets: pthread programs run, but all guest threads share one host thread (no multi-core speedup). TCP and UDP over IPv4/IPv6, epoll, select, eventfd and socketpair; networking is off unless `run --net`.
 - Not yet: SSE3/AVX (so programs built for x86-64-v3 do not run), running Windows or macOS programs, Linux ARM64 and Android hosts.
 - Linux and macOS hosts run the interpreter only, without FFI or the MCP server ([tigruniversal/docs/PORTING.md](tigruniversal/docs/PORTING.md)). What each host passes: [tigruniversal/docs/CROSS_MATRIX.md](tigruniversal/docs/CROSS_MATRIX.md).
-- Only the MCP worker is sandboxed ([tigruniversal/docs/SANDBOX.md](tigruniversal/docs/SANDBOX.md)); the command line tool is not. Run trusted programs only.
+- `run --sandbox` confines the runtime itself with the operating system (files outside `--mount`, network without `--net`, new processes, memory); it is off by default. Tested on Windows and Linux, not yet on macOS. What it does not protect: [tigruniversal/docs/SANDBOX.md](tigruniversal/docs/SANDBOX.md). It is no VM: do not run deliberately hostile programs.
 - Build and test: [tigruniversal/docs/TESTING.md](tigruniversal/docs/TESTING.md). Design: [tigruniversal/docs/INTERFACES.md](tigruniversal/docs/INTERFACES.md).
 
 Start with AGENTS.md, then tigruniversal/docs/ARCHITECTURE.md and tests/MATRIX.md. Implement Windows x64 host / Linux x64 guest first; expand only after conformance gates pass. CLI examples are proposed interfaces.

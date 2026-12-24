@@ -17,6 +17,9 @@ daomai build tests\unit\test_mcp.tg -o work\bin\test_mcp.exe @paths --release
 The MCP server's modules (tigruniversal/docs/REUSE.md) are pinned by commit in `mcp/modules.lock.json`. To update
 one, change its commit there; the `mcp` job of `matrix.yml` builds and tests the result.
 
+`tests\unit\test_sandbox.tg` (escape attempts) is one of the unit tests. `run_guests.ps1`, `run_threads_net.ps1` and
+`run_linux_host.ps1` take `-Sandbox` to run their guests with `--sandbox` ([SANDBOX.md](SANDBOX.md)).
+
 ## Fixtures
 
 ```powershell
@@ -59,7 +62,7 @@ work\bin\test_mcp.exe work\bin\tigruniversal-mcp.exe work\bin\test_mcp_stubworke
 ```
 
 Limits of the server:
-- The worker runs in an AppContainer with no capabilities, with job limits set at process creation; nothing runs if that setup fails. Remaining gaps are listed in [SANDBOX.md](SANDBOX.md). The command line tool itself is not sandboxed.
+- The worker runs in an AppContainer with no capabilities, with job limits set at process creation; nothing runs if that setup fails. Remaining gaps are listed in [SANDBOX.md](SANDBOX.md). The command line tool is confined only with `run --sandbox`.
 - Requests run one at a time; there is no cancellation.
 - Only windows-x64 exists; other host profiles return SKIP.
 - `universal_compare` uses the recorded oracle result; it does not start WSL.
