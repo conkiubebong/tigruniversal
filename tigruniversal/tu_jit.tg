@@ -1108,7 +1108,9 @@ class TuJit:
         f: TuInfo = TuInfo()
         op: int = d.op
         f.exits = d.is_mem
-        if op < 0x40:
+        if d.vex or op >= 512:
+            f.ok = False      # VEX and the 0F 38 / 0F 3A maps run in the interpreter
+        elif op < 0x40:
             f.kills = True
             f.reads = (op >> 3) == 2 or (op >> 3) == 3
         elif op == 0x80 or op == 0x81 or op == 0x83:

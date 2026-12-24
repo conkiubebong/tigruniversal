@@ -55,9 +55,10 @@ class TuCpu:
     fault_info: str
     insns: int
     engine: int
-    # FP state: XMMn is xmm[2n] (low), xmm[2n+1] (high); `fpu` is the 108-byte FSAVE image
-    # (x87 and MMX) as 14 little-endian words.
+    # FP state: XMMn is xmm[2n] (low), xmm[2n+1] (high); ymm_hi holds bits 255:128 of YMMn the
+    # same way; `fpu` is the 108-byte FSAVE image (x87 and MMX) as 14 little-endian words.
     xmm: list[int]
+    ymm_hi: list[int]
     mxcsr: int
     fpu: list[int]
 
@@ -66,6 +67,9 @@ class TuCpu:
         self.xmm = []
         for v in other.xmm:
             self.xmm.append(v)
+        self.ymm_hi = []
+        for y in other.ymm_hi:
+            self.ymm_hi.append(y)
         self.fpu = []
         for w in other.fpu:
             self.fpu.append(w)
@@ -73,6 +77,7 @@ class TuCpu:
 
     def __init__(self) -> None:
         self.xmm = [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]
+        self.ymm_hi = [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]
         self.mxcsr = 8064
         # FNINIT: control 037F, status 0, all tags empty (upper halves read as FFFF).
         self.fpu = [-281474976710656 + 4294902655, 4294967295, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]

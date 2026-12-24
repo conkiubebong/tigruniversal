@@ -229,11 +229,8 @@ def si_pack(a: int, b: int, r: int, n: int, w: int, low: int, high: int) -> None
         i += w
 
 
-def si_packed(op: int, n: int) -> bool:
-    """`op` on the operands in SI_A and SI_B (`n` bytes each) into SI_R."""
-    a: int = si_tmp + SI_A
-    b: int = si_tmp + SI_B
-    r: int = si_tmp + SI_R
+def si_packed(op: int, n: int, a: int, b: int, r: int) -> bool:
+    """`op` on the operands at `a` and `b` (`n` bytes each) into `r`, which overlaps neither."""
     i: int = 0
     w: int = si_lane_width(op)
     if w != 0:
@@ -389,7 +386,7 @@ def si_mmx(op: int, modrm: int, imm: int, s: int) -> bool:
         si_select(r, b, 2, imm, 0, 4)
     else:
         si_copy(a, soft_mm_address(s, reg), 8)
-        if not si_packed(op, 8):
+        if not si_packed(op, 8, a, b, r):
             return False
     soft_mm_enter(s)
     si_mm_result(s, reg)
@@ -475,8 +472,8 @@ def si_xmm(pfx: int, op: int, modrm: int, imm: int, s: int) -> bool:
             same = 0xEB
         elif op == 0x57:
             same = 0xEF
-        si_packed(same, 16)
-    elif pfx != 1 or not si_packed(op, 16):
+        si_packed(same, 16, a, b, r)
+    elif pfx != 1 or not si_packed(op, 16, a, b, r):
         return False
     si_copy(dst, r, 16)
     return True

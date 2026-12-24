@@ -1,4 +1,5 @@
-"""x86-64 interpreter (tigruniversal/docs/INTERFACES.md). FP/SIMD instructions are in tu_fp_sse and tu_fp_x87.
+"""x86-64 interpreter (tigruniversal/docs/INTERFACES.md). FP/SIMD instructions are in tu_fp_sse, tu_fp_x87,
+tu_sse4 (SSE3 to SSE4.2), tu_avx (VEX) and tu_bmi.
 
 A faulting instruction leaves registers, flags and memory unchanged, except REP string
 instructions, which keep the architectural progress of the completed iterations. A REP longer
@@ -16,7 +17,9 @@ from tigruniversal.tu_jit import J_MXCSR, J_FS, J_GS, J_REFUND, J_SPENT, J_MISS,
 from tigruniversal.tu_fp_base import x_add, x_sub, x_shl, x_shr, x_rd, x_wr, x_probe, x_fault
 from tigruniversal.tu_fp_sse import tu_sse
 from tigruniversal.tu_fp_x87 import tu_x87, tu_fwait, tu_group_ae
-from tigruniversal.tu_fp_cpuid import tu_cpuid, tu_tsc
+from tigruniversal.tu_fp_cpuid import tu_cpuid, tu_tsc, tu_xgetbv
+from tigruniversal.tu_sse4 import tu_sse3, x_map38, x_map3a
+from tigruniversal.tu_avx import tu_vex
 
 # ---------------------------------------------------------------- 64-bit helpers
 
@@ -777,12 +780,21 @@ def x_cmpxchg_wide(cpu: TuCpu, m: TuMem, d: TuInsn) -> int:
 def x_exec_0f(cpu: TuCpu, m: TuMem, d: TuInsn) -> int:
     op: int = d.op - 256
     w: int = d.width
+    if op == 0x7C or op == 0x7D or op == 0xD0 or (op == 0xF0 and d.rep == 0xF2):
+        return tu_sse3(cpu, m, d)
+    if (op == 0x12 and d.rep != 0) or (op == 0x16 and d.rep == 0xF3):
+        return tu_sse3(cpu, m, d)
     if (op >= 0x10 and op <= 0x17) or (op >= 0x28 and op <= 0x2F) or (op >= 0x50 and op <= 0x7F):
         return tu_sse(cpu, m, d)
     if (op >= 0xC2 and op <= 0xC6) or (op >= 0xD1 and op <= 0xFE):
         return tu_sse(cpu, m, d)
     if op == 0xAE:
         return tu_group_ae(cpu, m, d)
+    if op == 0x01:
+        # Of group 7 only XGETBV (0F 01 D0) is a user instruction here.
+        if d.is_mem or d.p66 or d.rep != 0 or (d.reg & 7) != 2 or (d.rm & 7) != 0:
+            return TU_FAULT_UNDEF
+        return tu_xgetbv(cpu)
     # F2/F3 and 66 select other instructions in this map: accept only the known meanings.
     if d.rep != 0:
         if not (op == 0x1E or op == 0x1F or (op >= 0x80 and op <= 0x8F)):
@@ -887,6 +899,12 @@ def x_exec_0f(cpu: TuCpu, m: TuMem, d: TuInsn) -> int:
 
 def x_exec(cpu: TuCpu, m: TuMem, d: TuInsn) -> int:
     op: int = d.op
+    if d.vex:
+        return tu_vex(cpu, m, d)
+    if op >= 768:
+        return x_map3a(cpu, m, d)
+    if op >= 512:
+        return x_map38(cpu, m, d)
     if op >= 256:
         return x_exec_0f(cpu, m, d)
     w: int = d.width

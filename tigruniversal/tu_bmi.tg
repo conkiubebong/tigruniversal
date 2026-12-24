@@ -1,0 +1,182 @@
+"""BMI1 and BMI2: the VEX-encoded general register instructions (ANDN, BLSR, BLSMSK, BLSI, BZHI,
+PDEP, PEXT, MULX, BEXTR, SHLX, SHRX, SARX, RORX). Flags that the SDM leaves undefined keep their
+values."""
+from tigruniversal.tu_types import TuCpu, TU_OK, TU_FAULT_UNDEF, TU_PROT_R
+from tigruniversal.tu_gmem import TuMem
+from tigruniversal.tu_decode import TuInsn
+from tigruniversal.tu_fp_base import x_add, x_sub, x_shl, x_shr, x_rd, x_fault
+
+B_LOW32: int = 4294967295
+
+
+def b_put(cpu: TuCpu, r: int, wide: bool, v: int) -> None:
+    cpu.regs[r] = v if wide else (v & B_LOW32)
+
+
+def b_result_flags(cpu: TuCpu, v: int, wide: bool, carry: bool) -> None:
+    """ZF and SF of the result, CF as given, OF cleared."""
+    cpu.zf = v == 0
+    cpu.sf = v < 0 if wide else v >= 2147483648
+    cpu.cf = carry
+    cpu.of = False
+
+
+def b_mulhi(a: int, b: int) -> int:
+    """High 64 bits of the unsigned product."""
+    al: int = a & B_LOW32
+    ah: int = x_shr(a, 32)
+    bl: int = b & B_LOW32
+    bh: int = x_shr(b, 32)
+    ll: int = int(i64(al).wrapping_mul(i64(bl)))
+    lh: int = int(i64(al).wrapping_mul(i64(bh)))
+    hl: int = int(i64(ah).wrapping_mul(i64(bl)))
+    mid: int = x_shr(ll, 32) + (lh & B_LOW32) + (hl & B_LOW32)
+    top: int = int(i64(ah).wrapping_mul(i64(bh)))
+    return x_add(x_add(top, x_shr(lh, 32)), x_shr(hl, 32) + x_shr(mid, 32))
+
+
+def b_deposit(source: int, mask: int) -> int:
+    """PDEP: the low bits of `source` to the set positions of `mask`."""
+    out: int = 0
+    rest: int = mask
+    s: int = source
+    while rest != 0:
+        low: int = rest & x_sub(0, rest)
+        if (s & 1) != 0:
+            out = out | low
+        s = s >> 1
+        rest = rest ^ low
+    return out
+
+
+def b_extract(source: int, mask: int) -> int:
+    """PEXT: the bits of `source` at the set positions of `mask`, packed low."""
+    out: int = 0
+    rest: int = mask
+    k: int = 0
+    while rest != 0:
+        low: int = rest & x_sub(0, rest)
+        if (source & low) != 0:
+            out = out | x_shl(1, k)
+        k += 1
+        rest = rest ^ low
+    return out
+
+
+def tu_bmi(cpu: TuCpu, m: TuMem, d: TuInsn) -> int:
+    """VEX map 2 opcodes F2, F3, F5, F6, F7 and map 3 opcode F0."""
+    if d.vl != 0:
+        return TU_FAULT_UNDEF
+    wide: bool = d.width == 8
+    bits: int = 64 if wide else 32
+    pp: int = d.vpp
+    op: int = d.op & 255
+    v: int = 0
+    if d.is_mem:
+        v = x_rd(m, d.ea, d.width, TU_PROT_R)
+        if m.faulted:
+            return x_fault(cpu, m)
+    else:
+        v = cpu.regs[d.rm]
+    if not wide:
+        v = v & B_LOW32
+    other: int = cpu.regs[d.vvvv]
+    if not wide:
+        other = other & B_LOW32
+    out: int = 0
+    if d.vmap == 3:
+        # RORX
+        if pp != 3 or d.vvvv != 0:
+            return TU_FAULT_UNDEF
+        n: int = d.imm & (bits - 1)
+        out = v
+        if n != 0:
+            out = x_shr(v, n) | x_shl(v, bits - n)
+        b_put(cpu, d.reg, wide, out)
+        return TU_OK
+    if op == 0xF2:
+        if pp != 0:
+            return TU_FAULT_UNDEF
+        out = ~other & v
+        if not wide:
+            out = out & B_LOW32
+        b_put(cpu, d.reg, wide, out)
+        b_result_flags(cpu, out, wide, False)
+        return TU_OK
+    if op == 0xF3:
+        g: int = d.reg & 7
+        if pp != 0 or g < 1 or g > 3:
+            return TU_FAULT_UNDEF
+        if g == 1:
+            out = x_sub(v, 1) & v
+        elif g == 2:
+            out = x_sub(v, 1) ^ v
+        else:
+            out = x_sub(0, v) & v
+        if not wide:
+            out = out & B_LOW32
+        b_put(cpu, d.vvvv, wide, out)
+        b_result_flags(cpu, out, wide, v != 0 if g == 3 else v == 0)
+        return TU_OK
+    if op == 0xF5:
+        if pp == 0:
+            index: int = other & 255
+            out = v
+            if index < bits:
+                out = v & x_sub(x_shl(1, index), 1)
+            b_put(cpu, d.reg, wide, out)
+            b_result_flags(cpu, out, wide, index >= bits)
+            return TU_OK
+        if pp == 3:
+            out = b_deposit(other, v)
+        elif pp == 2:
+            out = b_extract(other, v)
+        else:
+            return TU_FAULT_UNDEF
+        b_put(cpu, d.reg, wide, out)
+        return TU_OK
+    if op == 0xF6:
+        # MULX: RDX * r/m, high half to reg, low half to vvvv; reg wins when both name one.
+        if pp != 3:
+            return TU_FAULT_UNDEF
+        a: int = cpu.regs[2]
+        low: int = 0
+        high: int = 0
+        if wide:
+            low = int(i64(a).wrapping_mul(i64(v)))
+            high = b_mulhi(a, v)
+        else:
+            product: int = int(i64(a & B_LOW32).wrapping_mul(i64(v)))
+            low = product & B_LOW32
+            high = x_shr(product, 32)
+        b_put(cpu, d.vvvv, wide, low)
+        b_put(cpu, d.reg, wide, high)
+        return TU_OK
+    if op == 0xF7:
+        if pp == 0:
+            # BEXTR: start and length in bits 7:0 and 15:8 of vvvv.
+            start: int = other & 255
+            length: int = (other >> 8) & 255
+            out = 0
+            if start < bits:
+                out = x_shr(v, start)
+                if length < 64:
+                    out = out & x_sub(x_shl(1, length), 1)
+            b_put(cpu, d.reg, wide, out)
+            cpu.zf = out == 0
+            cpu.cf = False
+            cpu.of = False
+            return TU_OK
+        count: int = other & (bits - 1)
+        if pp == 1:
+            out = x_shl(v, count)
+        elif pp == 3:
+            out = x_shr(v, count)
+        else:
+            signed: int = v
+            if not wide and v >= 2147483648:
+                signed = v - 4294967296
+            out = signed >> count
+        b_put(cpu, d.reg, wide, out)
+        return TU_OK
+    return TU_FAULT_UNDEF
