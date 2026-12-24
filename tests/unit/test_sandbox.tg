@@ -78,7 +78,12 @@ def connects(port: int) -> bool:
     h: int = host_sock_open(TU_SOCK_IP4, TU_SOCK_STREAM)
     if h < 0:
         return False
-    host_sock_connect(h, loopback(port))
+    # A refusal may come at once (Seatbelt: EPERM), and an unconnected socket then polls as
+    # writable with no pending error: only "connected" and "in progress" (-115) go on.
+    begun: int = host_sock_connect(h, loopback(port))
+    if begun != 0 and begun != -115:
+        host_sock_close(h)
+        return False
     ok: bool = False
     tries: int = 0
     while tries < 100 and not ok:

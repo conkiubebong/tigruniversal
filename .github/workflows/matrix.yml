@@ -143,10 +143,26 @@ jobs:
             -v "$PWD:$PWD" --entrypoint /system/bin/sh termux/termux-docker:aarch64
           mv out/android-arm64 out/android-arm64-bin
           chmod -R +x out/android-arm64-bin
+          # The program's standard streams must be of the same kind in the container as here (a
+          # guest can fstat them), and `docker exec -i` alone would make every one a pipe.
+          cat > bionic-run <<'EOF'
+          #!/bin/sh
+          bin=$1; shift
+          in=-i; from=; to=
+          if [ -c /dev/stdin ]; then in=; from=/dev/null; fi
+          if [ -f /dev/stdout ]; then to="$PWD/.bionic-out.$$"; : > "$to"; chmod 666 "$to"; fi
+          docker exec $in -w "$PWD" -e TU_IN="$from" -e TU_OUT="$to" bionic /system/bin/sh -c '
+            if [ -n "$TU_IN" ]; then exec < "$TU_IN"; fi
+            if [ -n "$TU_OUT" ]; then "$0" "$@" > "$TU_OUT"; else exec "$0" "$@"; fi' "$bin" "$@"
+          code=$?
+          if [ -n "$to" ]; then cat "$to"; rm -f "$to"; fi
+          exit $code
+          EOF
+          chmod +x bionic-run
           (cd out/android-arm64-bin && find . -type f) | while read -r f; do
             mkdir -p "$(dirname "out/android-arm64/$f")"
-            printf '#!/bin/sh\nexec docker exec -i -w "$PWD" bionic %s "$@"\n' \
-              "$PWD/out/android-arm64-bin/${f#./}" > "out/android-arm64/$f"
+            printf '#!/bin/sh\nexec "%s/bionic-run" "%s" "$@"\n' \
+              "$PWD" "$PWD/out/android-arm64-bin/${f#./}" > "out/android-arm64/$f"
             chmod +x "out/android-arm64/$f"
           done
           out/android-arm64/tigruniversal run tests/fixtures/hello.elf
