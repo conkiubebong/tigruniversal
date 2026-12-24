@@ -48,6 +48,22 @@ def x_fp_map(size: int) -> int:
 def x_fp_protect(at: int, size: int, prot: int) -> None:
     assert int(x_libc_mprotect(at, size, prot)) == 0
 #else
+#if feature("arm64-host")
+# x86-64 stubs and translated code cannot run on AArch64 (softfp, no JIT), so no executable memory
+# is ever asked for. DaoMai's ARM64 backend has no mem.map either.
+def x_fp_map(size: int) -> int:
+    assert False
+    return 0
+
+
+def x_fp_protect(at: int, size: int, prot: int) -> None:
+    assert False
+
+
+def x_fp_entry() -> list[int]:
+    out: list[int] = []
+    return out
+#else
 def x_fp_map(size: int) -> int:
     return mem.map(size, 3)
 
@@ -80,6 +96,7 @@ def x_fp_entry() -> list[int]:
     """Bytes that move the argument into RCX. Win64: nothing to do."""
     out: list[int] = []
     return out
+#endif
 #endif
 #endif
 

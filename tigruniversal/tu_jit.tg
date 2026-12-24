@@ -54,7 +54,15 @@ J_BLOCK_MAX: int = 64
 
 
 # DaoMai has no indirect foreign calls and no mem.map on macOS: there the interpreter runs
-# everything and the translator is never entered.
+# everything and the translator is never entered. Nor is it on an AArch64 host: it emits x86-64.
+#if feature("arm64-host")
+TU_HAS_JIT: bool = False
+
+
+def x_jit_invoke(code: int, context: int) -> int:
+    assert False
+    return 0
+#else
 #if feature("macos-host")
 TU_HAS_JIT: bool = False
 
@@ -69,6 +77,7 @@ TU_HAS_JIT: bool = True
 @extern("C", indirect=True)
 def x_jit_invoke(code: int, context: int) -> int:
     pass
+#endif
 #endif
 
 
