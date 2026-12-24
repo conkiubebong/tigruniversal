@@ -115,12 +115,18 @@ def tcp(family: int, out: int, back: int) -> None:
             break
         sent += n
     check("send blocks", n, -11)
-    # The send buffer keeps draining into the receiver for a while after the first EAGAIN.
+    # The send buffer keeps draining into the receiver for a while after the first EAGAIN, so
+    # "full" means not writable for 100 ms in a row, not at one instant.
     rounds: int = 0
-    while rounds < 200 and host_sock_poll(client, 4) != 0:
-        n = host_sock_send(client, big, 65536)
-        if n > 0:
-            sent += n
+    quiet: int = 0
+    while rounds < 2000 and quiet < 20:
+        if host_sock_poll(client, 4) != 0:
+            quiet = 0
+            n = host_sock_send(client, big, 65536)
+            if n > 0:
+                sent += n
+        else:
+            quiet += 1
         host_sleep_ms(5)
         rounds += 1
     check("not writable", host_sock_poll(client, 4), 0)
