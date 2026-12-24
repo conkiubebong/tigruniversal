@@ -60,8 +60,10 @@ TU_SA_NODEFER: int = 1073741824
 TU_SA_RESETHAND: int = 2147483648
 # pretcode 8, ucontext 304, siginfo 128.
 TU_FRAME_SIZE: int = 440
-# fpstate: the 512-byte FXSAVE area (cw/sw, MXCSR, XMM), then the x87 image of TuCpu.
-TU_FP_SIZE: int = 624
+# fpstate, in the layout of the kernel's XSAVE frames: the 512-byte FXSAVE area (cw/sw, MXCSR, XMM;
+# FP_XSTATE_MAGIC1 at 464), the XSAVE header at 512, the upper YMM halves at 576 and
+# FP_XSTATE_MAGIC2 at 832; then, private, the x87 image of TuCpu at 840.
+TU_FP_SIZE: int = 952
 
 
 class TuProc:
@@ -1110,8 +1112,20 @@ def tu_save_fp(p: TuProc, addr: int) -> bool:
         words.append(0)
     for v in p.cpu.xmm:
         words.append(v)
+    while len(words) < 58:
+        words.append(0)
+    # sw_reserved: magic1 and extended_size, xfeatures, xstate_size; then the XSAVE header.
+    words.append(1179670611 | (836 << 32))
+    words.append(7)
+    words.append(832)
     while len(words) < 64:
         words.append(0)
+    words.append(7)
+    while len(words) < 72:
+        words.append(0)
+    for y in p.cpu.ymm_hi:
+        words.append(y)
+    words.append(1179670597)
     for w in p.cpu.fpu:
         words.append(w)
     return tu_put_words(p.m, addr, words)
@@ -1126,9 +1140,15 @@ def tu_restore_fp(p: TuProc, addr: int) -> bool:
     while i < len(p.cpu.xmm):
         p.cpu.xmm[i] = words[20 + i]
         i += 1
+    # Without the magic or the XSTATE_BV bit the upper halves return to their initial state.
+    upper: bool = (words[58] & 4294967295) == 1179670611 and (words[64] & 4) != 0
+    i = 0
+    while i < len(p.cpu.ymm_hi):
+        p.cpu.ymm_hi[i] = words[72 + i] if upper else 0
+        i += 1
     i = 0
     while i < len(p.cpu.fpu):
-        p.cpu.fpu[i] = words[64 + i]
+        p.cpu.fpu[i] = words[105 + i]
         i += 1
     return True
 
@@ -1145,8 +1165,8 @@ def tu_enter_handler(p: TuProc, sig: int, code: int, fault_addr: int) -> bool:
     fp_at: int = below - below % 64
     low: int = fp_at - TU_FRAME_SIZE
     frame: int = low - low % 16 - 8
-    # pretcode, uc_flags, uc_link, ss_sp, ss_flags (SS_DISABLE), ss_size.
-    words: list[int] = [p.sig_restorer[sig], 0, 0, 0, 2, 0]
+    # pretcode, uc_flags (UC_FP_XSTATE), uc_link, ss_sp, ss_flags (SS_DISABLE), ss_size.
+    words: list[int] = [p.sig_restorer[sig], 1, 0, 0, 2, 0]
     order: list[int] = tu_context_order()
     for r in order:
         words.append(p.cpu.regs[r])

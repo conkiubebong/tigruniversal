@@ -1022,8 +1022,8 @@ def xf_store_float(f: XfFpu, size: int, pops: bool) -> None:
         f.pop()
 
 
-def xf_store_int(f: XfFpu, size: int, pops: bool) -> None:
-    """FIST/FISTP m16, m32 and m64."""
+def xf_store_int(f: XfFpu, size: int, pops: bool, truncate: bool = False) -> None:
+    """FIST/FISTP m16, m32 and m64; with `truncate`, FISTTP."""
     limit: u64 = xf_shl(u64(1), 8 * size - 1)
     out: u64 = limit
     f.c1(False)
@@ -1036,7 +1036,7 @@ def xf_store_int(f: XfFpu, size: int, pops: bool) -> None:
         bad: bool = k >= XK_INF
         n: XfInt = XfInt()
         if not bad:
-            n = xf_to_int(xv_wide(v), f.rc())
+            n = xf_to_int(xv_wide(v), 3 if truncate else f.rc())
             bad = n.huge or xf_below(limit, n.mag) or (n.mag == limit and xv_sign(v) == 0)
         if bad:
             if f.raised(XF_IE):
@@ -1957,7 +1957,9 @@ def xf_register(f: XfFpu, op: int, b: int) -> bool:
 
 def xf_memory(f: XfFpu, op: int, g: int) -> bool:
     at: int = f.s + SOFT_SRC
-    if op == 0xD8 or op == 0xDA or op == 0xDC or op == 0xDE:
+    if g == 1 and (op == 0xDB or op == 0xDD or op == 0xDF):
+        xf_store_int(f, 4 if op == 0xDB else (8 if op == 0xDD else 2), True, True)
+    elif op == 0xD8 or op == 0xDA or op == 0xDC or op == 0xDE:
         v: XfVal = xv_zero(0)
         if op == 0xD8:
             v = xv_from_float(u64(mem.read_u32(at)), 8, 23)

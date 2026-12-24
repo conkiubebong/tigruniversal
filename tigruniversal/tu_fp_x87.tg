@@ -4,10 +4,10 @@ The guest FPU is a 108-byte FSAVE image in TuCpu; data instructions run on the h
 FRSTOR and FNSAVE, control and environment instructions edit the image."""
 import mem
 
-from tigruniversal.tu_types import TuCpu, TU_OK, TU_FAULT_UNDEF, TU_FAULT_GP, TU_PROT_R
+from tigruniversal.tu_types import TuCpu, TU_OK, TU_FAULT_UNDEF, TU_FAULT_GP, TU_PROT_R, TU_PROT_W
 from tigruniversal.tu_gmem import TuMem
 from tigruniversal.tu_decode import TuInsn
-from tigruniversal.tu_fp_base import x_rd, x_wr, x_fault, x_load_block, x_store_block
+from tigruniversal.tu_fp_base import x_rd, x_wr, x_probe, x_fault, x_load_block, x_store_block
 from tigruniversal.tu_fp_stub import FP_SRC, FP_IMG, FP_BUF, x_scratch, x_stub, x_run
 from tigruniversal.tu_fp_stub import x_flags_in, x_flags_out, x_img_load, x_img_save, x_img_pending, x_img_normalize
 
@@ -35,7 +35,10 @@ def x87_reg_ok(op: int, b: int) -> bool:
 
 def x87_size(op: int, g: int) -> int:
     """Operand bytes of a data instruction with a memory operand, negative for stores, 0 when
-    unsupported. FISTTP (SSE3) is unsupported."""
+    unsupported."""
+    # FISTTP (SSE3): DB /1 (m32), DD /1 (m64), DF /1 (m16).
+    if g == 1 and (op == 0xDB or op == 0xDD or op == 0xDF):
+        return -4 if op == 0xDB else (-8 if op == 0xDD else -2)
     if op == 0xD8 or op == 0xDA:
         return 4
     if op == 0xDC:
@@ -216,7 +219,8 @@ def tu_fwait(cpu: TuCpu, d: TuInsn) -> int:
     return TU_OK
 
 
-def x_fxsave(cpu: TuCpu, m: TuMem, addr: int) -> int:
+def x_fx_image(cpu: TuCpu) -> int:
+    """The 512-byte FXSAVE image of the current state in the scratch block; returns its address."""
     x_img_load(cpu)
     img: int = x_scratch() + FP_IMG
     b: int = x_scratch() + FP_BUF
@@ -241,19 +245,12 @@ def x_fxsave(cpu: TuCpu, m: TuMem, addr: int) -> int:
     while i < 32:
         mem.write_u64(b + 160 + 8 * i, cpu.xmm[i])
         i += 1
-    if not x_store_block(m, addr, 416, b):
-        return x_fault(cpu, m)
-    return TU_OK
+    return b
 
 
-def x_fxrstor(cpu: TuCpu, m: TuMem, addr: int) -> int:
+def x_fx_x87(cpu: TuCpu, b: int) -> None:
+    """Load the x87 state from the FXSAVE image at `b`."""
     img: int = x_scratch() + FP_IMG
-    b: int = x_scratch() + FP_BUF
-    if not x_load_block(m, addr, 416, b):
-        return x_fault(cpu, m)
-    mxcsr: int = mem.read_u32(b + 24)
-    if (mxcsr >> 16) != 0:
-        return TU_FAULT_GP
     x_img_load(cpu)
     mem.write_u16(img, mem.read_u16(b))
     mem.write_u16(img + 4, mem.read_u16(b + 2))
@@ -269,17 +266,127 @@ def x_fxrstor(cpu: TuCpu, m: TuMem, addr: int) -> int:
     while i < 8:
         mem.copy(img + 28 + 10 * i, b + 32 + 16 * i, 10)
         i += 1
-    i = 0
+
+
+def x_fx_xmm(cpu: TuCpu, b: int) -> None:
+    i: int = 0
     while i < 32:
         cpu.xmm[i] = mem.read_u64(b + 160 + 8 * i)
         i += 1
+
+
+def x_fxsave(cpu: TuCpu, m: TuMem, addr: int) -> int:
+    b: int = x_fx_image(cpu)
+    if not x_store_block(m, addr, 416, b):
+        return x_fault(cpu, m)
+    return TU_OK
+
+
+def x_fxrstor(cpu: TuCpu, m: TuMem, addr: int) -> int:
+    b: int = x_scratch() + FP_BUF
+    if not x_load_block(m, addr, 416, b):
+        return x_fault(cpu, m)
+    mxcsr: int = mem.read_u32(b + 24)
+    if (mxcsr >> 16) != 0:
+        return TU_FAULT_GP
+    x_fx_x87(cpu, b)
+    x_fx_xmm(cpu, b)
     cpu.mxcsr = mxcsr
     x_img_normalize(cpu)
     return TU_OK
 
 
+# The standard XSAVE area: the FXSAVE image, the header at 512 (XSTATE_BV first) and the upper
+# halves of the YMM registers at 576. XCR0 is 7: x87 (bit 0), SSE (1), AVX (2).
+
+def x_xsave(cpu: TuCpu, m: TuMem, addr: int) -> int:
+    """XSAVE with the requested-feature bitmap EDX:EAX & XCR0. Components are always saved as in
+    use, so XSTATE_BV gains every requested bit."""
+    want: int = cpu.regs[0] & 7
+    if (addr & 63) != 0:
+        return TU_FAULT_GP
+    old: int = x_rd(m, addr + 512, 8, TU_PROT_R)
+    if m.faulted:
+        return x_fault(cpu, m)
+    end: int = 520
+    if (want & 4) != 0:
+        end = 832
+    if not x_probe(m, addr, end, TU_PROT_W):
+        return x_fault(cpu, m)
+    b: int = x_fx_image(cpu)
+    if (want & 1) != 0:
+        x_store_block(m, addr, 24, b)
+        x_store_block(m, addr + 32, 128, b + 32)
+    if (want & 6) != 0:
+        x_store_block(m, addr + 24, 8, b + 24)
+    if (want & 2) != 0:
+        x_store_block(m, addr + 160, 256, b + 160)
+    if (want & 4) != 0:
+        i: int = 0
+        while i < 32:
+            x_wr(m, addr + 576 + 8 * i, 8, cpu.ymm_hi[i])
+            i += 1
+    x_wr(m, addr + 512, 8, (old & ~want) | want)
+    return TU_OK
+
+
+def x_xrstor(cpu: TuCpu, m: TuMem, addr: int) -> int:
+    """XRSTOR (standard form): requested components are loaded when XSTATE_BV has them and
+    initialized otherwise."""
+    want: int = cpu.regs[0] & 7
+    if (addr & 63) != 0:
+        return TU_FAULT_GP
+    if not x_probe(m, addr, 576, TU_PROT_R):
+        return x_fault(cpu, m)
+    present: int = x_rd(m, addr + 512, 8, TU_PROT_R)
+    if (present & ~7) != 0 or x_rd(m, addr + 520, 8, TU_PROT_R) != 0 or x_rd(m, addr + 528, 8, TU_PROT_R) != 0:
+        return TU_FAULT_GP
+    b: int = x_scratch() + FP_BUF
+    if not x_load_block(m, addr, 416, b):
+        return x_fault(cpu, m)
+    mxcsr: int = mem.read_u32(b + 24)
+    if (want & 6) != 0 and (mxcsr >> 16) != 0:
+        return TU_FAULT_GP
+    upper: list[int] = []
+    i: int = 0
+    while i < 32:
+        v: int = 0
+        if (want & present & 4) != 0:
+            v = x_rd(m, addr + 576 + 8 * i, 8, TU_PROT_R)
+            if m.faulted:
+                return x_fault(cpu, m)
+        upper.append(v)
+        i += 1
+    if (want & 1) != 0:
+        if (present & 1) != 0:
+            x_fx_x87(cpu, b)
+            x_img_normalize(cpu)
+        else:
+            fresh: TuCpu = TuCpu()
+            i = 0
+            while i < 14:
+                cpu.fpu[i] = fresh.fpu[i]
+                i += 1
+    if (want & 2) != 0:
+        if (present & 2) != 0:
+            x_fx_xmm(cpu, b)
+        else:
+            i = 0
+            while i < 32:
+                cpu.xmm[i] = 0
+                i += 1
+    if (want & 4) != 0:
+        i = 0
+        while i < 32:
+            cpu.ymm_hi[i] = upper[i]
+            i += 1
+    if (want & 6) != 0:
+        cpu.mxcsr = mxcsr
+    return TU_OK
+
+
 def tu_group_ae(cpu: TuCpu, m: TuMem, d: TuInsn) -> int:
-    """FXSAVE, FXRSTOR, LDMXCSR, STMXCSR, the fences and CLFLUSH."""
+    """FXSAVE, FXRSTOR, LDMXCSR, STMXCSR, XSAVE, XRSTOR, the fences and CLFLUSH."""
     g: int = d.reg & 7
     if d.rep != 0 or d.p66:
         return TU_FAULT_UNDEF
@@ -304,6 +411,10 @@ def tu_group_ae(cpu: TuCpu, m: TuMem, d: TuInsn) -> int:
         if not x_wr(m, d.ea, 4, cpu.mxcsr):
             return x_fault(cpu, m)
         return TU_OK
+    if g == 4:
+        return x_xsave(cpu, m, d.ea)
+    if g == 5:
+        return x_xrstor(cpu, m, d.ea)
     if g == 7:
         x_rd(m, d.ea, 1, TU_PROT_R)
         if m.faulted:
