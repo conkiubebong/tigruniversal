@@ -1,0 +1,322 @@
+"""The floating-point operations of SSE4.1, AVX, FMA and F16C that SSE2 has no instruction for,
+in integer arithmetic and bit-exact with x86: fused multiply-add, the 32 compare predicates,
+ROUNDPS/PD/SS/SD and the binary16 conversions. Used on every host.
+
+`s` is a block whose 32-bit word at +48 accumulates MXCSR exception flags (as in tu_soft_float);
+`mx` is the guest MXCSR, all exceptions taken as masked.
+"""
+import mem
+
+from tigruniversal.tu_soft_float import sf_raise, sf_mbits, sf_bias, sf_mag, sf_neg, sf_signed, sf_inf
+from tigruniversal.tu_soft_float import sf_quiet_bit, sf_default_nan, sf_is_nan, sf_is_snan, sf_is_denormal
+from tigruniversal.tu_soft_float import sf_daz, sf_exp, sf_sig, sf_shr_sticky, sf_increment, sf_round_pack
+from tigruniversal.tu_soft_float import sf_key, sf_from_int
+
+V3_IE: int = 1
+V3_DE: int = 2
+V3_OE: int = 8
+V3_UE: int = 16
+V3_PE: int = 32
+
+
+# ---------------------------------------------------------------- 128-bit magnitudes
+
+class SfWide:
+    """An unsigned 128-bit magnitude as two 64-bit patterns."""
+
+    hi: int
+    lo: int
+
+    def __init__(self) -> None:
+        self.hi = 0
+        self.lo = 0
+
+    def shl(self, n: int) -> None:
+        """0 <= n < 128; bits above 127 are lost."""
+        if n == 0:
+            return
+        if n >= 64:
+            self.hi = int(i64(self.lo).wrapping_shl(n - 64))
+            self.lo = 0
+            return
+        self.hi = int(i64(self.hi).wrapping_shl(n)) | v3_shr(self.lo, 64 - n)
+        self.lo = int(i64(self.lo).wrapping_shl(n))
+
+    def shr_sticky(self, n: int) -> None:
+        """Right shift by n >= 0, with every lost bit ORed into bit 0."""
+        if n <= 0:
+            return
+        lost: bool = False
+        if n >= 128:
+            lost = self.hi != 0 or self.lo != 0
+            self.hi = 0
+            self.lo = 0
+        elif n >= 64:
+            lost = self.lo != 0 or int(i64(v3_shr(self.hi, n - 64)).wrapping_shl(n - 64)) != self.hi
+            self.lo = v3_shr(self.hi, n - 64)
+            self.hi = 0
+        else:
+            lost = int(i64(self.lo).wrapping_shl(64 - n)) != 0
+            self.lo = v3_shr(self.lo, n) | int(i64(self.hi).wrapping_shl(64 - n))
+            self.hi = v3_shr(self.hi, n)
+        if lost:
+            self.lo = self.lo | 1
+
+
+def v3_shr(a: int, n: int) -> int:
+    if n == 0:
+        return a
+    return (a >> n) & (9223372036854775807 >> (n - 1))
+
+
+def v3_ult(a: int, b: int) -> bool:
+    low: int = -9223372036854775807 - 1
+    return (a ^ low) < (b ^ low)
+
+
+def v3_top_bit(x: int) -> int:
+    """Index of the highest set bit of a non-zero 64-bit pattern."""
+    if x < 0:
+        return 63
+    n: int = 0
+    v: int = x
+    step: int = 32
+    while step > 0:
+        if (v >> step) != 0:
+            v = v >> step
+            n += step
+        step = step >> 1
+    return n
+
+
+v3_p: SfWide = SfWide()
+v3_c: SfWide = SfWide()
+
+
+def v3_product(x: int, y: int, out: SfWide) -> None:
+    """Product of two significands of at most 53 bits."""
+    xh: int = x >> 26
+    xl: int = x & 67108863
+    yh: int = y >> 26
+    yl: int = y & 67108863
+    low: int = xl * yl
+    mid: int = xl * yh + xh * yl + (low >> 26)
+    high: int = xh * yh + (mid >> 26)
+    mid = mid & 67108863
+    low = low & 67108863
+    out.lo = low | (mid << 26) | int(i64(high & 4095).wrapping_shl(52))
+    out.hi = high >> 12
+
+
+# ---------------------------------------------------------------- fused multiply-add
+
+def sf_fma(x0: int, y0: int, z0: int, neg_p: bool, neg_z: bool, dbl: bool, mx: int, s: int) -> int:
+    """(+-x*y) +- z with one rounding. NaNs propagate with priority x, y, z and are never negated."""
+    x: int = sf_daz(x0, dbl, mx)
+    y: int = sf_daz(y0, dbl, mx)
+    z: int = sf_daz(z0, dbl, mx)
+    if sf_is_nan(x, dbl) or sf_is_nan(y, dbl) or sf_is_nan(z, dbl):
+        if sf_is_snan(x, dbl) or sf_is_snan(y, dbl) or sf_is_snan(z, dbl):
+            sf_raise(s, V3_IE)
+        if sf_is_nan(x, dbl):
+            return x | sf_quiet_bit(dbl)
+        if sf_is_nan(y, dbl):
+            return y | sf_quiet_bit(dbl)
+        return z | sf_quiet_bit(dbl)
+    am: int = sf_mag(x, dbl)
+    bm: int = sf_mag(y, dbl)
+    cm: int = sf_mag(z, dbl)
+    inf: int = sf_inf(dbl)
+    if (am == inf and bm == 0) or (bm == inf and am == 0):
+        sf_raise(s, V3_IE)
+        return sf_default_nan(dbl)
+    pneg: bool = (sf_neg(x, dbl) != sf_neg(y, dbl)) != neg_p
+    cneg: bool = sf_neg(z, dbl) != neg_z
+    pinf: bool = am == inf or bm == inf
+    if pinf and cm == inf and pneg != cneg:
+        sf_raise(s, V3_IE)
+        return sf_default_nan(dbl)
+    if sf_is_denormal(x, dbl) or sf_is_denormal(y, dbl) or sf_is_denormal(z, dbl):
+        sf_raise(s, V3_DE)
+    if pinf:
+        return sf_signed(pneg, inf, dbl)
+    if cm == inf:
+        return sf_signed(cneg, inf, dbl)
+    down: bool = ((mx >> 13) & 3) == 1
+    mbits: int = sf_mbits(dbl)
+    if am == 0 or bm == 0:
+        if cm == 0:
+            return sf_signed(pneg if pneg == cneg else down, 0, dbl)
+        return sf_round_pack(cneg, sf_exp(cm, dbl), sf_sig(cm, dbl) << (61 - mbits), dbl, mx, s)
+    # Both terms as X * 2^(e - bias - 124), X with its leading bit at 124.
+    pe: int = sf_exp(am, dbl) + sf_exp(bm, dbl) - sf_bias(dbl)
+    p: SfWide = v3_p
+    v3_product(sf_sig(am, dbl), sf_sig(bm, dbl), p)
+    lead: int = 2 * mbits
+    top: int = v3_top_bit(p.hi) + 64 if p.hi != 0 else v3_top_bit(p.lo)
+    if top > lead:
+        lead = top
+        pe += 1
+    p.shl(124 - lead)
+    e: int = pe
+    neg: bool = pneg
+    hi: int = p.hi
+    lo: int = p.lo
+    if cm != 0:
+        c: SfWide = v3_c
+        c.hi = 0
+        c.lo = sf_sig(cm, dbl)
+        c.shl(124 - mbits)
+        ce: int = sf_exp(cm, dbl)
+        if pe > ce:
+            c.shr_sticky(pe - ce)
+        else:
+            p.shr_sticky(ce - pe)
+            e = ce
+        # Both high words are below 2^62, so they compare as signed values.
+        if pneg == cneg:
+            lo = int(i64(p.lo).wrapping_add(i64(c.lo)))
+            hi = p.hi + c.hi + (1 if v3_ult(lo, p.lo) else 0)
+        elif p.hi > c.hi or (p.hi == c.hi and not v3_ult(p.lo, c.lo)):
+            lo = int(i64(p.lo).wrapping_sub(i64(c.lo)))
+            hi = p.hi - c.hi - (1 if v3_ult(p.lo, c.lo) else 0)
+        else:
+            lo = int(i64(c.lo).wrapping_sub(i64(p.lo)))
+            hi = c.hi - p.hi - (1 if v3_ult(c.lo, p.lo) else 0)
+            neg = cneg
+        if hi == 0 and lo == 0:
+            return sf_signed(down, 0, dbl)
+    high: int = v3_top_bit(hi) + 64 if hi != 0 else v3_top_bit(lo)
+    p.hi = hi
+    p.lo = lo
+    if high > 61:
+        p.shr_sticky(high - 61)
+    else:
+        p.shl(61 - high)
+    return sf_round_pack(neg, e + high - 124, p.lo, dbl, mx, s)
+
+
+# ---------------------------------------------------------------- compare
+
+def sf_predicate(a0: int, b0: int, pred: int, dbl: bool, mx: int, s: int) -> bool:
+    """The 32 predicates of VCMPPS/PD/SS/SD."""
+    a: int = sf_daz(a0, dbl, mx)
+    b: int = sf_daz(b0, dbl, mx)
+    low: int = pred & 3
+    signaling: bool = (low == 1 or low == 2) != (pred >= 16)
+    # Which of less (1), equal (2), greater (4) and unordered (8) make predicates 0..15 true.
+    table: list[int] = [2, 1, 3, 8, 13, 14, 12, 7, 10, 9, 11, 0, 5, 6, 4, 15]
+    relation: int = 8
+    if sf_is_nan(a, dbl) or sf_is_nan(b, dbl):
+        if signaling or sf_is_snan(a, dbl) or sf_is_snan(b, dbl):
+            sf_raise(s, V3_IE)
+    else:
+        if sf_is_denormal(a, dbl) or sf_is_denormal(b, dbl):
+            sf_raise(s, V3_DE)
+        ka: int = sf_key(a, dbl)
+        kb: int = sf_key(b, dbl)
+        relation = 1 if ka < kb else (2 if ka == kb else 4)
+    return (table[pred & 15] & relation) != 0
+
+
+# ---------------------------------------------------------------- rounding to integral
+
+def sf_round_integral(x0: int, imm: int, dbl: bool, mx: int, s: int) -> int:
+    """ROUNDSS/SD: imm bit 2 takes the mode from MXCSR, bit 3 suppresses the precision flag."""
+    x: int = sf_daz(x0, dbl, mx)
+    m: int = sf_mag(x, dbl)
+    if m > sf_inf(dbl):
+        if sf_is_snan(x, dbl):
+            sf_raise(s, V3_IE)
+        return x | sf_quiet_bit(dbl)
+    if m == 0 or m == sf_inf(dbl):
+        return x
+    mbits: int = sf_mbits(dbl)
+    e: int = sf_exp(m, dbl) - sf_bias(dbl)
+    if e >= mbits:
+        return x
+    neg: bool = sf_neg(x, dbl)
+    rc: int = (mx >> 13) & 3
+    if (imm & 4) == 0:
+        rc = imm & 3
+    v: int = sf_shr_sticky(sf_sig(m, dbl) << 2, mbits - e)
+    whole: int = v >> 2
+    rest: int = v & 3
+    if rc == 0:
+        if rest == 3 or (rest == 2 and (whole & 1) != 0):
+            whole += 1
+    elif (rc == 1 and neg) or (rc == 2 and not neg):
+        if rest != 0:
+            whole += 1
+    if rest != 0 and (imm & 8) == 0:
+        sf_raise(s, V3_PE)
+    if whole == 0:
+        return sf_signed(neg, 0, dbl)
+    return sf_signed(neg, sf_from_int(whole, dbl, 8064, s), dbl)
+
+
+# ---------------------------------------------------------------- binary16
+
+def sf_from_half(h: int, s: int) -> int:
+    """VCVTPH2PS of one lane. DAZ does not apply to binary16 inputs."""
+    sign: int = (h & 32768) << 16
+    e: int = (h >> 10) & 31
+    f: int = h & 1023
+    if e == 31:
+        if f == 0:
+            return sign | 2139095040
+        if (f & 512) == 0:
+            sf_raise(s, V3_IE)
+        return sign | 2143289344 | (f << 13)
+    if e == 0:
+        if f == 0:
+            return sign
+        e = 1
+        while f < 1024:
+            f = f << 1
+            e -= 1
+        f = f & 1023
+    return sign | ((e - 15 + 127) << 23) | (f << 13)
+
+
+def sf_to_half(x0: int, imm: int, mx: int, s: int) -> int:
+    """VCVTPS2PH of one lane: imm bit 2 takes the rounding mode from MXCSR; FTZ does not apply."""
+    x: int = sf_daz(x0, False, mx)
+    neg: bool = sf_neg(x, False)
+    sign: int = 32768 if neg else 0
+    m: int = x & 2147483647
+    if m >= 2139095040:
+        if m == 2139095040:
+            return sign | 31744
+        if sf_is_snan(x, False):
+            sf_raise(s, V3_IE)
+        return sign | 32256 | ((m >> 13) & 1023)
+    if m == 0:
+        return sign
+    if m < 8388608:
+        sf_raise(s, V3_DE)
+    rc: int = (mx >> 13) & 3
+    if (imm & 4) == 0:
+        rc = imm & 3
+    e: int = sf_exp(m, False) - 127 + 15
+    v: int = sf_sig(m, False) << 38          # leading bit at 61
+    rs: int = 51
+    mask: int = (1 << rs) - 1
+    inc: int = sf_increment(neg, rs, rc)
+    tiny: bool = False
+    if e <= 0:
+        tiny = e < 0 or v < 4611686018427387904 - inc
+        v = sf_shr_sticky(v, 1 - e)
+        e = 1
+    rest: int = v & mask
+    r: int = (v + inc) >> rs
+    if rc == 0 and rest == (1 << (rs - 1)):
+        r = r & -2
+    if rest != 0:
+        sf_raise(s, V3_UE | V3_PE if tiny else V3_PE)
+    if e >= 31 or (e == 30 and r >= 2048):
+        sf_raise(s, V3_OE | V3_PE)
+        if rc == 0 or (rc == 1 and neg) or (rc == 2 and not neg):
+            return sign | 31744
+        return sign | 31743
+    return sign | (((e - 1) << 10) + r)

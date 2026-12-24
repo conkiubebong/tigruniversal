@@ -1,0 +1,128 @@
+"""PCMPESTRM, PCMPESTRI, PCMPISTRM and PCMPISTRI (SSE4.2): the aggregation of the SDM, on two
+16-byte operands at host addresses."""
+import mem
+
+from tigruniversal.tu_soft_int import si_get, si_signed
+
+
+def st_length(at: int, n: int, w: int) -> int:
+    """Implicit length: the elements before the first null one."""
+    i: int = 0
+    while i < n and si_get(at + i * w, w) != 0:
+        i += 1
+    return i
+
+
+def st_clamp_length(v: int, wide: bool, n: int) -> int:
+    """Explicit length: the absolute value of EAX/EDX (RAX/RDX with REX.W), at most n."""
+    x: int = v
+    if not wide:
+        x = v & 4294967295
+        if x >= 2147483648:
+            x -= 4294967296
+    if x < -n or x > n:
+        return n
+    return -x if x < 0 else x
+
+
+def st_result(a: int, b: int, la: int, lb: int, imm: int) -> int:
+    """IntRes2: bit j is the result for element j of `b`. `a` is the first operand with `la`
+    valid elements, `b` the second with `lb`."""
+    w: int = 2 if (imm & 1) != 0 else 1
+    n: int = 16 // w
+    signed: bool = (imm & 2) != 0
+    x: list[int] = []
+    y: list[int] = []
+    i: int = 0
+    while i < n:
+        u: int = si_get(a + i * w, w)
+        v: int = si_get(b + i * w, w)
+        if signed:
+            u = si_signed(u, w)
+            v = si_signed(v, w)
+        x.append(u)
+        y.append(v)
+        i += 1
+    mode: int = (imm >> 2) & 3
+    out: int = 0
+    j: int = 0
+    while j < n:
+        hit: bool = False
+        if mode == 0:
+            # equal any
+            k: int = 0
+            while j < lb and k < la:
+                if x[k] == y[j]:
+                    hit = True
+                    break
+                k += 1
+        elif mode == 1:
+            # ranges: pairs of a are (lower, upper)
+            k2: int = 0
+            while j < lb and k2 + 1 < la:
+                if y[j] >= x[k2] and y[j] <= x[k2 + 1]:
+                    hit = True
+                    break
+                k2 += 2
+        elif mode == 2:
+            # equal each: two invalid elements are equal
+            if j < la and j < lb:
+                hit = x[j] == y[j]
+            else:
+                hit = j >= la and j >= lb
+        else:
+            # equal ordered: substring search; past the end of a everything matches
+            hit = True
+            k3: int = 0
+            while j + k3 < n:
+                if k3 >= la:
+                    break
+                if j + k3 >= lb or x[k3] != y[j + k3]:
+                    hit = False
+                    break
+                k3 += 1
+        if hit:
+            out = out | (1 << j)
+        j += 1
+    all: int = (1 << n) - 1
+    if (imm & 16) != 0:
+        if (imm & 32) != 0:
+            out = out ^ (all >> (n - lb))
+        else:
+            out = out ^ all
+    return out
+
+
+def st_index(result: int, imm: int) -> int:
+    """ECX of PCMPxSTRI: the lowest (or, with imm bit 6, highest) set bit, else the element count."""
+    n: int = 8 if (imm & 1) != 0 else 16
+    if result == 0:
+        return n
+    i: int = 0
+    if (imm & 64) != 0:
+        i = n - 1
+        while ((result >> i) & 1) == 0:
+            i -= 1
+    else:
+        while ((result >> i) & 1) == 0:
+            i += 1
+    return i
+
+
+def st_mask(result: int, imm: int, out: int) -> None:
+    """XMM0 of PCMPxSTRM into the 16 bytes at `out`: a bit mask, or with imm bit 6 one mask per
+    element."""
+    mem.write_u64(out, 0)
+    mem.write_u64(out + 8, 0)
+    if (imm & 64) == 0:
+        mem.write_u16(out, result)
+        return
+    w: int = 2 if (imm & 1) != 0 else 1
+    i: int = 0
+    while i * w < 16:
+        if ((result >> i) & 1) != 0:
+            if w == 1:
+                mem.write_u8(out + i, 255)
+            else:
+                mem.write_u16(out + 2 * i, 65535)
+        i += 1

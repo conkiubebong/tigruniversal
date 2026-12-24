@@ -1,0 +1,329 @@
+"""Integer operations of SSSE3, SSE4.1, SSE4.2 and AVX2 on one vector lane, in Tigr.
+
+Every function reads its operands at the host addresses `a` (first source) and `b` (second source)
+and writes `r`, which must not overlap them. `n` is 16, or 8 for the MMX forms of SSSE3. The SSE2
+operations are in tu_soft_int."""
+import mem
+
+from tigruniversal.tu_soft_int import si_get, si_put, si_signed, si_clamp, si_copy
+
+SV_MIN64: int = -9223372036854775807 - 1
+
+
+def sv_fill(r: int, n: int) -> None:
+    i: int = 0
+    while i < n:
+        mem.write_u64(r + i, 0)
+        i += 8
+
+
+# ---------------------------------------------------------------- SSSE3
+
+def sv_pshufb(a: int, b: int, r: int, n: int) -> None:
+    i: int = 0
+    while i < n:
+        sel: int = mem.read_u8(b + i)
+        v: int = 0
+        if sel < 128:
+            v = mem.read_u8(a + (sel & (n - 1)))
+        mem.write_u8(r + i, v)
+        i += 1
+
+
+def sv_horizontal(a: int, b: int, r: int, n: int, w: int, subtract: bool, saturate: bool) -> None:
+    """PHADD/PHSUB: pairs of a, then pairs of b."""
+    half: int = n >> 1
+    i: int = 0
+    while i < n:
+        src: int = a
+        at: int = 2 * i
+        if i >= half:
+            src = b
+            at = 2 * (i - half)
+        x: int = si_signed(si_get(src + at, w), w)
+        y: int = si_signed(si_get(src + at + w, w), w)
+        v: int = x - y if subtract else x + y
+        if saturate:
+            v = si_clamp(v, -32768, 32767)
+        si_put(r + i, w, v)
+        i += w
+
+
+def sv_pmaddubsw(a: int, b: int, r: int, n: int) -> None:
+    """Unsigned bytes of a times signed bytes of b, adjacent products added with saturation."""
+    i: int = 0
+    while i < n:
+        x: int = mem.read_u8(a + i) * si_signed(mem.read_u8(b + i), 1)
+        y: int = mem.read_u8(a + i + 1) * si_signed(mem.read_u8(b + i + 1), 1)
+        si_put(r + i, 2, si_clamp(x + y, -32768, 32767))
+        i += 2
+
+
+def sv_psign(a: int, b: int, r: int, n: int, w: int) -> None:
+    i: int = 0
+    while i < n:
+        s: int = si_signed(si_get(b + i, w), w)
+        v: int = si_get(a + i, w)
+        if s < 0:
+            v = -v
+        elif s == 0:
+            v = 0
+        si_put(r + i, w, v)
+        i += w
+
+
+def sv_pmulhrsw(a: int, b: int, r: int, n: int) -> None:
+    i: int = 0
+    while i < n:
+        p: int = si_signed(mem.read_u16(a + i), 2) * si_signed(mem.read_u16(b + i), 2)
+        si_put(r + i, 2, ((p >> 14) + 1) >> 1)
+        i += 2
+
+
+def sv_pabs(b: int, r: int, n: int, w: int) -> None:
+    i: int = 0
+    while i < n:
+        v: int = si_signed(si_get(b + i, w), w)
+        si_put(r + i, w, -v if v < 0 else v)
+        i += w
+
+
+def sv_palignr(a: int, b: int, r: int, n: int, imm: int) -> None:
+    """The 2n bytes a:b (b low) shifted right by imm bytes."""
+    i: int = 0
+    while i < n:
+        at: int = i + imm
+        v: int = 0
+        if at < n:
+            v = mem.read_u8(b + at)
+        elif at < 2 * n:
+            v = mem.read_u8(a + at - n)
+        mem.write_u8(r + i, v)
+        i += 1
+
+
+# ---------------------------------------------------------------- SSE4
+
+def sv_extend(b: int, r: int, n: int, from_w: int, to_w: int, signed: bool) -> None:
+    """PMOVSX/PMOVZX: the low n / to_w elements of b."""
+    i: int = 0
+    count: int = n // to_w
+    while i < count:
+        v: int = si_get(b + i * from_w, from_w)
+        if signed:
+            v = si_signed(v, from_w)
+        if to_w == 8:
+            mem.write_u64(r + 8 * i, v)
+        else:
+            si_put(r + i * to_w, to_w, v)
+        i += 1
+
+
+def sv_minmax(a: int, b: int, r: int, n: int, w: int, signed: bool, is_max: bool) -> None:
+    i: int = 0
+    while i < n:
+        x: int = si_get(a + i, w)
+        y: int = si_get(b + i, w)
+        cx: int = x
+        cy: int = y
+        if signed:
+            cx = si_signed(x, w)
+            cy = si_signed(y, w)
+        if (cx > cy) == is_max:
+            si_put(r + i, w, x)
+        else:
+            si_put(r + i, w, y)
+        i += w
+
+
+def sv_pmulld(a: int, b: int, r: int, n: int) -> None:
+    i: int = 0
+    while i < n:
+        x: int = mem.read_u32(a + i)
+        y: int = mem.read_u32(b + i)
+        si_put(r + i, 4, int(i64(x).wrapping_mul(i64(y))))
+        i += 4
+
+
+def sv_pmuldq(a: int, b: int, r: int, n: int) -> None:
+    i: int = 0
+    while i < n:
+        x: int = si_signed(mem.read_u32(a + i), 4)
+        y: int = si_signed(mem.read_u32(b + i), 4)
+        mem.write_u64(r + i, int(i64(x).wrapping_mul(i64(y))))
+        i += 8
+
+
+def sv_packusdw(a: int, b: int, r: int, n: int) -> None:
+    i: int = 0
+    while i < n:
+        si_put(r + (i >> 1), 2, si_clamp(si_signed(mem.read_u32(a + i), 4), 0, 65535))
+        si_put(r + (n >> 1) + (i >> 1), 2, si_clamp(si_signed(mem.read_u32(b + i), 4), 0, 65535))
+        i += 4
+
+
+def sv_compare64(a: int, b: int, r: int, n: int, greater: bool) -> None:
+    i: int = 0
+    while i < n:
+        x: int = mem.read_u64(a + i)
+        y: int = mem.read_u64(b + i)
+        hit: bool = x > y if greater else x == y
+        mem.write_u64(r + i, -1 if hit else 0)
+        i += 8
+
+
+def sv_phminposuw(b: int, r: int) -> None:
+    best: int = 65536
+    index: int = 0
+    i: int = 0
+    while i < 8:
+        v: int = mem.read_u16(b + 2 * i)
+        if v < best:
+            best = v
+            index = i
+        i += 1
+    sv_fill(r, 16)
+    mem.write_u16(r, best)
+    mem.write_u16(r + 2, index)
+
+
+def sv_mpsadbw(a: int, b: int, r: int, imm: int) -> None:
+    """imm bit 2 is the offset of the sliding block in a, bits 1:0 the block of b."""
+    first: int = 4 * ((imm >> 2) & 1)
+    second: int = 4 * (imm & 3)
+    i: int = 0
+    while i < 8:
+        total: int = 0
+        k: int = 0
+        while k < 4:
+            d: int = mem.read_u8(a + first + i + k) - mem.read_u8(b + second + k)
+            total += d if d >= 0 else -d
+            k += 1
+        mem.write_u16(r + 2 * i, total)
+        i += 1
+
+
+def sv_blend_imm(a: int, b: int, r: int, n: int, w: int, imm: int) -> None:
+    """Element i comes from b when imm bit i is set."""
+    i: int = 0
+    while i * w < n:
+        si_copy(r + i * w, (b if ((imm >> i) & 1) != 0 else a) + i * w, w)
+        i += 1
+
+
+def sv_blend_mask(a: int, b: int, mask: int, r: int, n: int, w: int) -> None:
+    """Element i comes from b when the sign bit of element i of `mask` is set."""
+    i: int = 0
+    while i < n:
+        take: bool = mem.read_u8(mask + i + w - 1) >= 128
+        si_copy(r + i, (b if take else a) + i, w)
+        i += w
+
+
+# ---------------------------------------------------------------- AVX2
+
+def sv_shift_variable(a: int, b: int, r: int, n: int, w: int, kind: int) -> None:
+    """VPSLLV/VPSRLV/VPSRAV: kind 2 logical right, 4 arithmetic right, 6 left; every element of b
+    is an unsigned count."""
+    bits: int = 8 * w
+    i: int = 0
+    while i < n:
+        if w == 4:
+            count: int = mem.read_u32(b + i)
+            v: int = mem.read_u32(a + i)
+            out: int = 0
+            if kind == 4:
+                out = si_signed(v, 4) >> (count if count < bits else bits - 1)
+            elif count < bits:
+                out = (v << count) if kind == 6 else (v >> count)
+            si_put(r + i, 4, out)
+        else:
+            count2: int = mem.read_u64(b + i)
+            x: int = mem.read_u64(a + i)
+            out2: int = 0
+            if count2 >= 0 and count2 < 64:
+                if kind == 6:
+                    out2 = int(i64(x).wrapping_shl(count2))
+                elif count2 == 0:
+                    out2 = x
+                else:
+                    out2 = (x >> count2) & (9223372036854775807 >> (count2 - 1))
+            mem.write_u64(r + i, out2)
+        i += w
+
+
+# ---------------------------------------------------------------- dispatch
+
+def sv_lane_66(vmap: int, op: int, a: int, b: int, r: int, n: int, imm: int) -> bool:
+    """The element-wise and in-lane integer operations of the 0F38 and 0F3A maps (66 prefix, or
+    none for the MMX forms). False when (vmap, op) is not one of them."""
+    if vmap == 3:
+        if op == 0x0F:
+            sv_palignr(a, b, r, n, imm)
+        elif op == 0x0E:
+            sv_blend_imm(a, b, r, n, 2, imm)
+        elif op == 0x0C:
+            sv_blend_imm(a, b, r, n, 4, imm)
+        elif op == 0x0D:
+            sv_blend_imm(a, b, r, n, 8, imm)
+        elif op == 0x02:
+            sv_blend_imm(a, b, r, n, 4, imm)
+        elif op == 0x42:
+            sv_mpsadbw(a, b, r, imm)
+        else:
+            return False
+        return True
+    if vmap != 2:
+        return False
+    if op == 0x00:
+        sv_pshufb(a, b, r, n)
+    elif op >= 0x01 and op <= 0x03:
+        sv_horizontal(a, b, r, n, 4 if op == 0x02 else 2, False, op == 0x03)
+    elif op == 0x04:
+        sv_pmaddubsw(a, b, r, n)
+    elif op >= 0x05 and op <= 0x07:
+        sv_horizontal(a, b, r, n, 4 if op == 0x06 else 2, True, op == 0x07)
+    elif op >= 0x08 and op <= 0x0A:
+        sv_psign(a, b, r, n, 1 << (op - 0x08))
+    elif op == 0x0B:
+        sv_pmulhrsw(a, b, r, n)
+    elif op >= 0x1C and op <= 0x1E:
+        sv_pabs(b, r, n, 1 << (op - 0x1C))
+    elif op == 0x28:
+        sv_pmuldq(a, b, r, n)
+    elif op == 0x29 or op == 0x37:
+        sv_compare64(a, b, r, n, op == 0x37)
+    elif op == 0x2B:
+        sv_packusdw(a, b, r, n)
+    elif op >= 0x38 and op <= 0x3F:
+        # PMINSB, PMINSD, PMINUW, PMINUD, PMAXSB, PMAXSD, PMAXUW, PMAXUD
+        k: int = op & 3
+        w: int = 1 if k == 0 else (4 if k != 2 else 2)
+        sv_minmax(a, b, r, n, w, k < 2, op >= 0x3C)
+    elif op == 0x40:
+        sv_pmulld(a, b, r, n)
+    elif op == 0x41:
+        sv_phminposuw(b, r)
+    else:
+        return False
+    return True
+
+
+def sv_extend_widths(op: int) -> int:
+    """0F38 20..25 and 30..35: source element bytes * 16 + result element bytes, else 0."""
+    k: int = op & 15
+    if (op >> 4) != 2 and (op >> 4) != 3:
+        return 0
+    if k == 0:
+        return 18
+    if k == 1:
+        return 20
+    if k == 2:
+        return 24
+    if k == 3:
+        return 36
+    if k == 4:
+        return 40
+    if k == 5:
+        return 72
+    return 0
