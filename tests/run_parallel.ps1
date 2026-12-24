@@ -11,14 +11,21 @@ param(
     [int]$Workers = 0,
     [int]$CaseTimeoutSec = 300,
     [switch]$Bench,
-    [int[]]$BenchThreads = @(1, 2, 4, 8, 16, 32)
+    [int[]]$BenchThreads = @(1, 2, 4, 8, 16, 32),
+    # The output of tests/ci_oracle.sh: its programs and native output, instead of WSL.
+    [string]$Prebuilt
 )
 $ErrorActionPreference = 'Stop'
 $root = Split-Path $PSScriptRoot -Parent
 $toolRoot = $root
 while ($toolRoot -and -not (Test-Path (Join-Path $toolRoot 'work\musl\musl-gcc'))) { $toolRoot = Split-Path $toolRoot -Parent }
-if (-not (Get-Command wsl.exe -ErrorAction SilentlyContinue)) { Write-Host 'SKIP: WSL is not installed'; exit 3 }
-if (-not $toolRoot) { Write-Host 'SKIP: work\musl\musl-gcc is missing (run tests/guest/setup_musl.sh in WSL)'; exit 3 }
+if ($Prebuilt) {
+    if ($Bench) { Write-Host 'FAIL: -Bench needs WSL'; exit 1 }
+    $Prebuilt = (Resolve-Path $Prebuilt).Path
+} else {
+    if (-not (Get-Command wsl.exe -ErrorAction SilentlyContinue)) { Write-Host 'SKIP: WSL is not installed'; exit 3 }
+    if (-not $toolRoot) { Write-Host 'SKIP: work\musl\musl-gcc is missing (run tests/guest/setup_musl.sh in WSL)'; exit 3 }
+}
 if (-not $Exe) { $Exe = Join-Path $root 'work\bin\tigruniversal.exe' }
 if (-not (Test-Path $Exe)) { Write-Host "FAIL: runtime not built: $Exe"; exit 1 }
 $Exe = (Resolve-Path $Exe).Path
@@ -77,7 +84,7 @@ $cases = @(
     @{ id = 'atomics'; src = 'atomics' }, @{ id = 'order'; src = 'order' }, @{ id = 'maps'; src = 'maps' },
     @{ id = 'process'; src = 'process' }, @{ id = 'sync'; src = 'sync' }, @{ id = 'compute'; src = 'compute'; args = @('8', '16') })
 # x86-64-v3 needs a host CPU with AVX2, FMA and BMI2 for the native oracle (else the case is skipped).
-$v3 = (Invoke-Captured 'wsl.exe' @('-d', $Distro, '--', 'grep', '-qw', 'avx2', '/proc/cpuinfo') 60).code -eq 0
+$v3 = [bool]$Prebuilt -or (Invoke-Captured 'wsl.exe' @('-d', $Distro, '--', 'grep', '-qw', 'avx2', '/proc/cpuinfo') 60).code -eq 0
 if ($v3) { $cases += @{ id = 'avx'; src = 'avx'; flags = @('-march=x86-64-v3') } } else { Write-Host 'SKIP avx: no AVX2 oracle' }
 foreach ($how in 'exit', 'abort', 'segv', 'exec') { $cases += @{ id = "ending-$how"; src = 'ending'; args = @($how) } }
 
@@ -87,11 +94,19 @@ $run = 0
 foreach ($case in $cases) {
     if ($Only -and $case.id -notlike $Only) { continue }
     $run++
-    if (-not $built.ContainsKey($case.src)) { $built[$case.src] = Build-Guest $case.src @($case.flags | Where-Object { $_ }) }
+    if (-not $built.ContainsKey($case.src)) {
+        $built[$case.src] = if ($Prebuilt) { "$Prebuilt\par\$($case.src).elf" } else { Build-Guest $case.src @($case.flags | Where-Object { $_ }) }
+    }
     $elf = $built[$case.src]
     if (-not $elf) { $failed++; continue }
     $arguments = @(); if ($case.args) { $arguments = @($case.args) }
-    $oracle = Invoke-Native $elf $arguments
+    if ($Prebuilt) {
+        $record = "$Prebuilt\par\$($case.id)"
+        if (-not (Test-Path "$record.exit")) { $failed++; Write-Host "FAIL $($case.id) (tests/ci_oracle.sh did not record it)"; continue }
+        $oracle = @{ code = [int](Get-Content "$record.exit"); out = [IO.File]::ReadAllText("$record.out") }
+    } else {
+        $oracle = Invoke-Native $elf $arguments
+    }
     if ($oracle.code -eq 'timeout' -or $oracle.code -eq 99 -or $oracle.code -eq 137 -or $oracle.out -match '(?m)^FAIL ') {
         $failed++; Write-Host "FAIL $($case.id) (native oracle, exit $($oracle.code))`n$($oracle.out)"; continue
     }

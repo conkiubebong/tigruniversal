@@ -27,6 +27,84 @@ jobs:
           name: guests
           path: guests.tar
 
+  # Guests of the suites that otherwise need WSL, built and run natively (tests/ci_oracle.sh).
+  windows-oracle:
+    runs-on: ubuntu-24.04
+    steps:
+      - run: git config --global core.autocrlf false
+      - uses: actions/checkout@v4
+      - name: Build the guest programs and record native Linux output
+        run: |
+          sudo apt-get update -qq && sudo apt-get install -y -qq musl-tools gcc-mingw-w64-x86-64
+          lscpu | grep 'Model name'
+          bash tests/ci_oracle.sh prebuilt
+          tar -cf prebuilt.tar prebuilt
+      - uses: actions/upload-artifact@v4
+        with:
+          name: windows-oracle
+          path: prebuilt.tar
+
+  # Windows and macOS guests, x86-64-v3 and --parallel: they need a Windows host.
+  guests-windows:
+    needs: windows-oracle
+    runs-on: windows-latest
+    timeout-minutes: 30
+    env:
+      GH_TOKEN: ${{ github.token }}
+    steps:
+      - run: git config --global core.autocrlf false
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with:
+          name: windows-oracle
+      - name: Get DaoMai
+        shell: pwsh
+        run: |
+          $dir = Join-Path $env:RUNNER_TEMP 'daomai'
+          New-Item -ItemType Directory $dir | Out-Null
+          gh release download $env:DAOMAI_RELEASE --repo conkiubebong/Tigr --pattern '*-windows-x64-embeddable.zip' --dir $dir
+          Expand-Archive (Get-ChildItem "$dir/*.zip")[0].FullName "$dir/x"
+          "$dir/x" >> $env:GITHUB_PATH
+      - name: Build the runtime
+        shell: powershell
+        run: |
+          tar -xf prebuilt.tar
+          New-Item -ItemType Directory -Force work/bin | Out-Null
+          daomai build cli/main.tg -o work/bin/tigruniversal.exe --path . --release
+          exit $LASTEXITCODE
+      - name: Windows guests
+        if: always()
+        shell: powershell
+        run: |
+          $bad = 0
+          foreach ($engine in 'interp', 'dbt') {
+              ./tests/win/run_win.ps1 -Exe work\bin\tigruniversal.exe -Engine $engine -Prebuilt prebuilt
+              if ($LASTEXITCODE) { $bad = 1 }
+          }
+          exit $bad
+      - name: macOS guests
+        if: always()
+        shell: powershell
+        run: |
+          ./tests/run_macho.ps1 -Exe "$PWD\work\bin\tigruniversal.exe"
+          exit $LASTEXITCODE
+      - name: x86-64-v3 guests
+        if: always()
+        shell: powershell
+        run: |
+          $bad = 0
+          foreach ($engine in 'interp', 'dbt') {
+              ./tests/simd/run.ps1 -Exe work\bin\tigruniversal.exe -Engine $engine -Prebuilt prebuilt
+              if ($LASTEXITCODE) { $bad = 1 }
+          }
+          exit $bad
+      - name: Parallel guest threads
+        if: always()
+        shell: powershell
+        run: |
+          ./tests/run_parallel.ps1 -Exe work\bin\tigruniversal.exe -Prebuilt prebuilt
+          exit $LASTEXITCODE
+
   build:
     runs-on: windows-latest
     env:

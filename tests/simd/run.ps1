@@ -2,15 +2,18 @@ param(
     [string]$Exe = 'work\bin\tigruniversal.exe',
     [string]$Engine = 'interp',
     [string]$Only = '*',
-    [switch]$SoftFp          # -Exe is a --features softfp build: skip the RCP/RSQRT approximations
+    [switch]$SoftFp,         # -Exe is a --features softfp build: skip the RCP/RSQRT approximations
+    [string]$Prebuilt        # the output of tests/ci_oracle.sh, instead of building in WSL
 )
 # Build the x86-64-v2/v3 guests in WSL (the hardware oracle, needs an AVX2/FMA/BMI2 CPU), run each
 # natively and under TigrUniversal and compare the output exactly. Exit 0 = all equal, 3 = SKIP.
 $ErrorActionPreference = 'Continue'
 Set-Location (Split-Path (Split-Path $PSScriptRoot -Parent) -Parent)
-if (-not (Test-Path work\musl\musl-gcc)) { 'SKIP: work\musl\musl-gcc is missing'; exit 3 }
-wsl -d Debian -- sh -c 'grep -qw avx2 /proc/cpuinfo && grep -qw bmi2 /proc/cpuinfo && grep -qw fma /proc/cpuinfo'
-if ($LASTEXITCODE -ne 0) { 'SKIP: no WSL oracle with AVX2, FMA and BMI2'; exit 3 }
+if (-not $Prebuilt) {
+    if (-not (Test-Path work\musl\musl-gcc)) { 'SKIP: work\musl\musl-gcc is missing'; exit 3 }
+    wsl -d Debian -- sh -c 'grep -qw avx2 /proc/cpuinfo && grep -qw bmi2 /proc/cpuinfo && grep -qw fma /proc/cpuinfo'
+    if ($LASTEXITCODE -ne 0) { 'SKIP: no WSL oracle with AVX2, FMA and BMI2'; exit 3 }
+}
 New-Item -ItemType Directory -Force work\simd | Out-Null
 
 $cases = @(
@@ -31,8 +34,15 @@ foreach ($c in $cases) {
     $base = "work\simd\$($c.id)"
     $posix = $base.Replace('\', '/')
     $cc = if ($c.glibc) { 'gcc -static' } else { 'sh work/musl/musl-gcc' }
-    wsl -d Debian --cd (Get-Location).Path -- sh -c "$cc $($c.flags) -Wall -Wno-unused-value tests/simd/$($c.src).c -o $posix -lpthread -lm && ./$posix > $posix.native"
-    if ($LASTEXITCODE -ne 0) { "FAIL $($c.id) (native build or run)"; $failed++; continue }
+    if ($Prebuilt) {
+        $from = "$Prebuilt\simd\$($c.id)"
+        if (-not (Test-Path "$from.native")) { "FAIL $($c.id) (tests/ci_oracle.sh did not record it)"; $failed++; continue }
+        Copy-Item $from $base -Force
+        Copy-Item "$from.native" "$base.native" -Force
+    } else {
+        wsl -d Debian --cd (Get-Location).Path -- sh -c "$cc $($c.flags) -Wall -Wno-unused-value tests/simd/$($c.src).c -o $posix -lpthread -lm && ./$posix > $posix.native"
+        if ($LASTEXITCODE -ne 0) { "FAIL $($c.id) (native build or run)"; $failed++; continue }
+    }
     $sec = (Measure-Command { cmd /c "$Exe run --engine $Engine $base > $base.tu 2> $base.err" }).TotalSeconds
     $code = $LASTEXITCODE
     $same = (Get-FileHash "$base.native").Hash -eq (Get-FileHash "$base.tu").Hash

@@ -1,18 +1,21 @@
 # Windows x64 guests. Programs are built from source into work\win:
 #   pe     hand assembled by gen_pe.tg (no toolchain)
 #   tigr   guest_*.tg, built by daomai for windows-x64
-#   c      *.c, built by x86_64-w64-mingw32-gcc in WSL (skipped when there is none)
+#   c      *.c, built by x86_64-w64-mingw32-gcc in WSL (skipped when there is none), or taken
+#          from -Prebuilt (the output of tests/ci_oracle.sh)
 # Where a case says "native" the program also runs directly on this Windows and stdout (and, where
 # noted, stderr) and the exit code must be identical. Exit 0 = passed, 1 = a failure.
 param(
     [string]$Exe,
     [ValidateSet('interp', 'dbt')][string]$Engine = 'interp',
-    [string]$Distro = 'Debian'
+    [string]$Distro = 'Debian',
+    [string]$Prebuilt
 )
 $ErrorActionPreference = 'Stop'
 $root = Split-Path (Split-Path $PSScriptRoot -Parent) -Parent
 Set-Location $root
 $daomai = "$env:LOCALAPPDATA\Programs\Tigr\SelfHost\daomai.exe"
+if (-not (Test-Path $daomai)) { $daomai = 'daomai' }
 $out = "$root\work\win"
 New-Item -ItemType Directory -Force "$out\pe", "$out\bin", "$out\run" | Out-Null
 
@@ -30,7 +33,10 @@ Build-Tigr tests\win\gen_pe.tg "$out\bin\gen_pe.exe"
 foreach ($n in 'guest_basic', 'guest_fault') { Build-Tigr "tests\win\$n.tg" "$out\bin\$n.exe" }
 
 $haveC = $false
-if (Get-Command wsl.exe -ErrorAction SilentlyContinue) {
+if ($Prebuilt) {
+    Copy-Item "$Prebuilt\win\*.exe" "$out\bin"
+    $haveC = $true
+} elseif (Get-Command wsl.exe -ErrorAction SilentlyContinue) {
     $script = @'
 set -e
 cc=x86_64-w64-mingw32-gcc

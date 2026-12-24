@@ -13,6 +13,7 @@ $ErrorActionPreference = 'Continue'
 try { [Console]::InputEncoding = New-Object Text.UTF8Encoding $false } catch {}
 $root = Split-Path $PSScriptRoot -Parent
 Set-Location $root
+if (-not (Test-Path $Daomai)) { $Daomai = 'daomai' }
 if (-not $Exe) { $Exe = "$root\work\bin\tigruniversal.exe" }
 $dir = "$root\work\macho"
 if (Test-Path $dir) { Remove-Item -Recurse -Force $dir -Confirm:$false }
