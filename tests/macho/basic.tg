@@ -1,0 +1,51 @@
+"""Arguments, containers, strings, floats and exceptions; the exit status is the program's."""
+import sys
+import math
+
+
+class Shape:
+    name: str
+    sides: int
+
+    def __init__(self, name: str, sides: int) -> None:
+        self.name = name
+        self.sides = sides
+
+
+def fail(n: int) -> None:
+    if n > 2:
+        raise ValueError("too big: " + str(n))
+
+
+def main() -> None:
+    args: list[str] = []
+    i: int = 1
+    while i < len(sys.argv):
+        args.append(sys.argv[i])
+        i += 1
+    print(args, len(args))
+    shapes: list[Shape] = [Shape("triangle", 3), Shape("square", 4)]
+    for s in shapes:
+        print(s.name.upper(), s.sides * 180 - 360)
+    counts: dict[str, int] = {}
+    words: list[str] = "a b c b a b".split(" ")
+    for w in words:
+        counts[w] = counts.get(w, 0) + 1
+    print(counts, ",".join(words))
+    xs: list[int] = [5, 2, 9, 1, 5, 6]
+    xs.sort()
+    print(xs, sum(xs), max(xs), xs[::-1])
+    print(3.5 * 2.0, math.sqrt(2.0), 1.0 / 3.0, -7 // 2, -7 % 2, int(2.9))
+    k: int = 0
+    while k < 5:
+        try:
+            fail(k)
+            print("ok", k)
+        except ValueError as e:
+            print("caught", e)
+        k += 1
+    eprint("done")
+    sys.exit(len(args) + 3)
+
+
+main()

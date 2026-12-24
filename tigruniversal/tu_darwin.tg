@@ -106,6 +106,9 @@ def tu_darwin_bind(d: TuDarwin, mh: TuMacho, m: TuMem, fixups: TuFixups) -> None
         if value == 0 and not b.weak:
             if b.name not in missing:
                 missing.append(b.name)
+                # A hostile file could name hundreds of thousands.
+                if len(missing) == 256:
+                    break
             continue
         if value != 0:
             value += b.addend

@@ -1,0 +1,15 @@
+"""Imports functions the libSystem shim does not have: the load must name them."""
+
+
+@extern("C", dll="libSystem.B.dylib", name="socket")
+def c_socket(domain: i32, kind: i32, protocol: i32) -> i32:
+    pass
+
+
+@extern("C", dll="libSystem.B.dylib", name="usleep")
+def c_usleep(microseconds: i32) -> i32:
+    pass
+
+
+c_usleep(i32(1))
+print(int(c_socket(i32(2), i32(1), i32(0))))

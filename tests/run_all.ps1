@@ -43,6 +43,9 @@ foreach ($engine in 'interp', 'dbt') {
     Show-Result "guests $engine" ($LASTEXITCODE -eq 0) ($out | Select-Object -Last 1)
     if ($LASTEXITCODE -ne 0) { $out | Where-Object { $_ -match 'FAIL|DIFF' } | Select-Object -First 15 }
 }
+$out = & powershell -NoProfile -ExecutionPolicy Bypass -File tests\run_macho.ps1
+Show-Result 'macho guest' ($LASTEXITCODE -eq 0) ($out | Select-Object -Last 1)
+if ($LASTEXITCODE -ne 0) { $out | Where-Object { $_ -match 'FAIL' } | Select-Object -First 15 }
 $out = & powershell -NoProfile -ExecutionPolicy Bypass -File tests\ffi\run_ffi.ps1
 Show-Result 'ffi' ($LASTEXITCODE -eq 0) ($out | Select-Object -Last 1)
 foreach ($engine in 'interp', 'dbt') {

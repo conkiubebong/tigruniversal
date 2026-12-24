@@ -1,0 +1,7 @@
+"""An index out of range ends the program with status 70."""
+xs: list[int] = [1, 2, 3]
+print("before")
+i: int = 0
+while i < 5:
+    print(xs[i])
+    i += 1

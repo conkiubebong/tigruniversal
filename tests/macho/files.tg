@@ -1,0 +1,24 @@
+"""Files through the guest VFS: relative paths resolve in the mounted root."""
+import fs
+
+
+def main() -> None:
+    data: list[int] = []
+    i: int = 0
+    while i < 100000:
+        data.append(i * 7 % 251)
+        i += 1
+    print(fs.exists("out.bin"))
+    fs.write_bytes("out.bin", data)
+    back: list[int] = fs.read_bytes("out.bin")
+    total: int = 0
+    for b in back:
+        total += int(b)
+    print(fs.exists("out.bin"), len(back), total)
+    fs.write_bytes("out.bin", [104, 105, 10])
+    print(fs.read_bytes("out.bin"))
+    print(len(fs.read_bytes("input.txt")))
+    print(fs.exists("nothing"))
+
+
+main()

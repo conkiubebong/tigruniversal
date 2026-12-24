@@ -1,0 +1,600 @@
+"""macOS guest: hand-made Mach-O programs run by the interpreter, the refusals, and mutated images.
+Results are read from the guest's data segment after the run."""
+import mem
+
+from tigruniversal.tu_fp_base import x_shl
+from tigruniversal.tu_linux import TuProc
+from tigruniversal.tu_darwin import TuDarwin, tu_darwin_load, tu_darwin_run, tu_darwin_is_image
+
+SIZE: int = 16384
+TEXT: int = 4294967296
+DATA: int = 4294975488
+# Slots of the data segment: imported pointers, strings and results.
+GOT: int = 4294975488
+STR: int = 4294975744
+OUT: int = 4294977536
+
+RAX: int = 0
+RCX: int = 1
+RDX: int = 2
+RBX: int = 3
+RSI: int = 6
+RDI: int = 7
+R8: int = 8
+R9: int = 9
+
+failures: int = 0
+
+
+def check(name: str, ok: bool) -> None:
+    global failures
+    if not ok:
+        print("FAIL " + name)
+        failures += 1
+
+
+class Image:
+    """A Mach-O under construction: header and commands from 0, code from 4096, __DATA at
+    8192 and __LINKEDIT at 12288 in the file."""
+
+    b: int
+    cmds: int
+    end: int
+    at: int
+
+    def __init__(self) -> None:
+        self.b = mem.alloc(SIZE)
+        mem.fill(self.b, 0, SIZE)
+        self.cmds = 0
+        self.end = 32
+        self.at = 4096
+
+    def put(self, at: int, width: int, value: int) -> None:
+        i: int = 0
+        while i < width:
+            mem.write_u8(self.b + at + i, (value >> (8 * i)) & 255)
+            i += 1
+
+    def text(self, at: int, value: str) -> None:
+        i: int = 0
+        for ch in value:
+            self.put(at + i, 1, ord(ch))
+            i += 1
+
+    # --------------------------------------------------------------- code ---
+    def emit(self, code: list[int]) -> None:
+        for v in code:
+            self.put(self.at, 1, v)
+            self.at += 1
+
+    def imm(self, r: int, v: int) -> None:
+        self.emit([72 | (r >> 3), 184 | (r & 7)])
+        self.put(self.at, 8, v)
+        self.at += 8
+
+    def mov(self, to: int, source: int) -> None:
+        self.emit([72 | ((source >> 3) << 2) | (to >> 3), 137, 192 | ((source & 7) << 3) | (to & 7)])
+
+    def deref(self, to: int, base: int) -> None:
+        """mov to, [base] for base registers that need no SIB or displacement."""
+        self.emit([72 | ((to >> 3) << 2) | (base >> 3), 139, ((to & 7) << 3) | (base & 7)])
+
+    def stack(self, to: int, disp: int) -> None:
+        """mov to, [rsp + disp]"""
+        self.emit([72 | ((to >> 3) << 2), 139, 68 | ((to & 7) << 3), 36, disp])
+
+    def load(self, addr: int) -> None:
+        self.emit([72, 161])
+        self.put(self.at, 8, addr)
+        self.at += 8
+
+    def store(self, slot: int) -> None:
+        """mov [OUT + 8 * slot], rax"""
+        self.emit([72, 163])
+        self.put(self.at, 8, OUT + 8 * slot)
+        self.at += 8
+
+    def syscall(self, nr: int) -> None:
+        self.imm(RAX, nr)
+        self.emit([15, 5])
+
+    def bsd(self, nr: int, slot: int) -> None:
+        """A BSD system call: the result goes to `slot` and the carry flag to `slot + 1`."""
+        self.syscall(33554432 + nr)
+        self.store(slot)
+        # setc al; movzx eax, al
+        self.emit([15, 146, 192, 15, 182, 192])
+        self.store(slot + 1)
+
+    def call(self, got: int) -> None:
+        self.load(GOT + 8 * got)
+        self.emit([255, 208])
+
+    # ------------------------------------------------------------ commands ---
+    def command(self, kind: int, size: int) -> int:
+        at: int = self.end
+        self.put(at, 4, kind)
+        self.put(at + 4, 4, size)
+        self.end += size
+        self.cmds += 1
+        return at
+
+    def segment(self, name: str, addr: int, vmsize: int, off: int, filesize: int, prot: int, section: str, flags: int) -> None:
+        size: int = 72
+        if section != "":
+            size = 152
+        at: int = self.command(25, size)
+        self.text(at + 8, name)
+        self.put(at + 24, 8, addr)
+        self.put(at + 32, 8, vmsize)
+        self.put(at + 40, 8, off)
+        self.put(at + 48, 8, filesize)
+        self.put(at + 56, 4, prot)
+        self.put(at + 60, 4, prot)
+        if section != "":
+            self.put(at + 64, 4, 1)
+            self.text(at + 72, section)
+            self.text(at + 88, name)
+            self.put(at + 104, 8, addr)
+            self.put(at + 112, 8, 16)
+            self.put(at + 120, 4, off)
+            self.put(at + 136, 4, flags)
+
+    def segments(self, section: str, flags: int) -> None:
+        self.segment("__PAGEZERO", 0, TEXT, 0, 0, 0, "", 0)
+        self.segment("__TEXT", TEXT, 8192, 0, 8192, 5, "", 0)
+        self.segment("__DATA", DATA, 4096, 8192, 4096, 3, section, flags)
+        self.segment("__LINKEDIT", TEXT + 12288, 4096, 12288, 4096, 1, "", 0)
+
+    def dyld(self, library: str) -> None:
+        at: int = self.command(14, 32)
+        self.put(at + 8, 4, 12)
+        self.text(at + 12, "/usr/lib/dyld")
+        at = self.command(12, 24 + (len(library) + 8) // 8 * 8)
+        self.put(at + 8, 4, 24)
+        self.text(at + 24, library)
+
+    def main(self) -> None:
+        at: int = self.command(2147483688, 24)
+        self.put(at + 8, 8, 4096)
+
+    def thread(self) -> None:
+        at: int = self.command(5, 184)
+        self.put(at + 8, 4, 4)
+        self.put(at + 12, 4, 42)
+        self.put(at + 144, 8, TEXT + 4096)
+
+    def finish(self) -> None:
+        self.put(0, 4, 4277009103)
+        self.put(4, 4, 16777223)
+        self.put(8, 4, 3)
+        self.put(12, 4, 2)
+        self.put(16, 4, self.cmds)
+        self.put(20, 4, self.end - 32)
+        self.put(24, 4, 2097152)
+
+    # ------------------------------------------------------------- binding ---
+    def symbol(self, at: int, name: str, flags: int) -> int:
+        self.put(at, 1, 64 | flags)
+        self.text(at + 1, name)
+        return at + len(name) + 2
+
+    def bind_info(self, names: list[str], lazy: list[str], weak: str) -> None:
+        """LC_DYLD_INFO_ONLY: `names` fill the GOT from slot 0, then `weak` (if any) the next
+        slot; `lazy` go to the slots from 16."""
+        at: int = 12288
+        # ordinal 1, type pointer, segment 2 offset 0.
+        self.put(at, 1, 17)
+        self.put(at + 1, 1, 81)
+        self.put(at + 2, 1, 114)
+        self.put(at + 3, 1, 0)
+        at += 4
+        for name in names:
+            at = self.symbol(at, name, 0)
+            self.put(at, 1, 144)
+            at += 1
+        if weak != "":
+            at = self.symbol(at, weak, 1)
+            self.put(at, 1, 144)
+            at += 1
+        bind_size: int = at + 1 - 12288
+        lazy_at: int = 14336
+        at = lazy_at
+        i: int = 0
+        for name in lazy:
+            self.put(at, 1, 114)
+            # The offset as two ULEB bytes.
+            self.put(at + 1, 1, ((128 + 8 * i) & 127) | 128)
+            self.put(at + 2, 1, (128 + 8 * i) >> 7)
+            self.put(at + 3, 1, 17)
+            at = self.symbol(at + 4, name, 0)
+            self.put(at, 1, 144)
+            self.put(at + 1, 1, 0)
+            at += 2
+            i += 1
+        cmd: int = self.command(2147483682, 48)
+        self.put(cmd + 16, 4, 12288)
+        self.put(cmd + 20, 4, bind_size)
+        self.put(cmd + 32, 4, lazy_at)
+        self.put(cmd + 36, 4, at - lazy_at)
+
+    def chained(self, names: list[str]) -> None:
+        """LC_DYLD_CHAINED_FIXUPS: GOT slots 0.. bind `names`, the slot after them is a
+        rebased pointer to STR."""
+        base: int = 12288
+        count: int = len(names)
+        # Header, then the starts at 32, the imports at 80 and the symbols after them.
+        self.put(base + 4, 4, 32)
+        self.put(base + 8, 4, 80)
+        self.put(base + 12, 4, 80 + 4 * count)
+        self.put(base + 16, 4, count)
+        self.put(base + 20, 4, 1)
+        self.put(base + 32, 4, 4)
+        self.put(base + 32 + 12, 4, 20)
+        seg: int = base + 52
+        self.put(seg, 4, 24)
+        self.put(seg + 4, 2, 4096)
+        self.put(seg + 6, 2, 6)
+        self.put(seg + 8, 8, 8192)
+        self.put(seg + 20, 2, 1)
+        self.put(seg + 22, 2, 0)
+        at: int = 1
+        i: int = 0
+        for name in names:
+            self.put(base + 80 + 4 * i, 4, 1 | (at << 9))
+            self.text(base + 80 + 4 * count + at, name)
+            at += len(name) + 1
+            # bind, next pointer 8 bytes on (2 units of 4).
+            self.put(8192 + 8 * i, 8, (-9223372036854775807 - 1) | x_shl(2, 51) | i)
+            i += 1
+        self.put(8192 + 8 * count, 8, STR - TEXT)
+        cmd: int = self.command(2147483700, 16)
+        self.put(cmd + 8, 4, base)
+        self.put(cmd + 12, 4, 80 + 4 * count + at)
+
+
+class Outcome:
+    error: str
+    code: int
+    out: list[int]
+    got: list[int]
+
+    def __init__(self) -> None:
+        self.error = ""
+        self.code = 0
+        self.out = []
+        self.got = []
+
+
+def run(image: Image, size: int, execute: bool) -> Outcome:
+    image.finish()
+    r: Outcome = Outcome()
+    p: TuProc = TuProc()
+    argv: list[str] = ["/bin/prog", "second"]
+    env: list[str] = ["KEY=value"]
+    d: TuDarwin = tu_darwin_load(p, image.b, size, argv, env, "/bin/prog")
+    r.error = d.error
+    if r.error == "" and execute:
+        r.code = tu_darwin_run(d, p, 1000000)
+        i: int = 0
+        while i < 32:
+            r.out.append(p.m.load(OUT + 8 * i, 8))
+            r.got.append(p.m.load(GOT + 8 * i, 8))
+            i += 1
+    p.fs.release()
+    p.m.release()
+    mem.free(image.b)
+    return r
+
+
+def word(text: str) -> int:
+    """The first 8 bytes of `text` as the guest reads them."""
+    out: int = 0
+    i: int = 0
+    while i < 8 and i < len(text):
+        out = out | x_shl(ord(text[i]), 8 * i)
+        i += 1
+    return out
+
+
+# ----------------------------------------------- static program, LC_UNIXTHREAD ---
+def static_program() -> Image:
+    k: Image = Image()
+    k.segments("", 0)
+    k.thread()
+    k.text(8192 + 256, "/missing")
+    k.text(8192 + 272, "/dev/null")
+    # argc, then the first bytes of argv[1], envp[0] and apple[0].
+    k.stack(RAX, 0)
+    k.store(0)
+    k.stack(RBX, 16)
+    k.deref(RAX, RBX)
+    k.store(1)
+    k.stack(RBX, 32)
+    k.deref(RAX, RBX)
+    k.store(2)
+    k.stack(RBX, 48)
+    k.deref(RAX, RBX)
+    k.store(3)
+    # open("/missing"): ENOENT with the carry flag set.
+    k.imm(RDI, STR)
+    k.imm(RSI, 0)
+    k.bsd(5, 4)
+    # open("/dev/null", O_WRONLY | O_CREAT | O_TRUNC), write 7 bytes, fstat64, close twice.
+    k.imm(RDI, STR + 16)
+    k.imm(RSI, 1537)
+    k.imm(RDX, 420)
+    k.bsd(5, 6)
+    k.mov(RBX, RAX)
+    k.load(OUT + 48)
+    k.mov(RBX, RAX)
+    k.mov(RDI, RBX)
+    k.imm(RSI, STR)
+    k.imm(RDX, 7)
+    k.bsd(4, 8)
+    k.mov(RDI, RBX)
+    k.imm(RSI, STR + 512)
+    k.bsd(339, 10)
+    k.load(STR + 512)
+    k.store(12)
+    k.mov(RDI, RBX)
+    k.bsd(6, 13)
+    k.mov(RDI, RBX)
+    k.bsd(6, 15)
+    # recvmsg is not implemented: ENOSYS (78).
+    k.bsd(27, 17)
+    # mmap(0, 4096, RW, MAP_ANON | MAP_PRIVATE, -1, 0), use it as the gs base.
+    k.imm(RDI, 0)
+    k.imm(RSI, 4096)
+    k.imm(RDX, 3)
+    k.imm(10, 4098)
+    k.imm(R8, -1)
+    k.imm(R9, 0)
+    k.bsd(197, 19)
+    k.load(OUT + 152)
+    k.mov(RBX, RAX)
+    # mov qword [rbx], 0x1234
+    k.emit([72, 199, 3, 52, 18, 0, 0])
+    k.mov(RDI, RBX)
+    k.syscall(50331651)
+    # mov rax, gs:[0]
+    k.emit([101, 72, 139, 4, 37, 0, 0, 0, 0])
+    k.store(21)
+    k.bsd(20, 22)
+    k.imm(RDI, 33)
+    k.syscall(33554433)
+    return k
+
+
+s: Outcome = run(static_program(), SIZE, True)
+check("static loads: " + s.error, s.error == "")
+if s.error == "":
+    check("exit status " + str(s.code), s.code == 33)
+    check("argc", s.out[0] == 2)
+    # "second" and its NUL are the first 7 bytes.
+    check("argv envp apple", (s.out[1] & 72057594037927935) == word("second") and s.out[2] == word("KEY=value") and s.out[3] == word("executable_path="))
+    check("ENOENT and carry " + str(s.out[4]), s.out[4] == 2 and s.out[5] == 1)
+    check("open " + str(s.out[6]), s.out[6] >= 3 and s.out[7] == 0)
+    check("write " + str(s.out[8]), s.out[8] == 7 and s.out[9] == 0)
+    # st_mode (S_IFCHR 0666) and st_nlink in the Darwin layout follow the 4 byte st_dev.
+    check("fstat " + str(s.out[12]), s.out[10] == 0 and s.out[11] == 0 and (s.out[12] >> 32) == 8630 + 65536)
+    check("close then EBADF", s.out[13] == 0 and s.out[14] == 0 and s.out[15] == 9 and s.out[16] == 1)
+    check("ENOSYS " + str(s.out[17]), s.out[17] == 78 and s.out[18] == 1)
+    check("mmap", s.out[19] > 65536 and s.out[20] == 0)
+    check("gs base", s.out[21] == 4660)
+    check("getpid", s.out[22] > 0 and s.out[23] == 0)
+
+
+# ------------------------------------------------- dynamic program, LC_MAIN ---
+def names() -> list[str]:
+    return ["_close", "___error", "_strlen", "_memcpy", "_memset", "_memcmp", "_mmap", "___stack_chk_guard", "_getpid$NOCANCEL"]
+
+
+def dynamic_program() -> Image:
+    k: Image = Image()
+    k.segments("", 0)
+    k.dyld("/usr/lib/libSystem.B.dylib")
+    lazy: list[str] = ["_write", "_exit"]
+    k.bind_info(names(), lazy, "_not_there")
+    k.main()
+    k.text(8192 + 256, "stringy")
+    # main(argc, argv, envp, apple): argc, rsp mod 16, envp[0] and apple[0].
+    k.mov(RAX, RDI)
+    k.store(0)
+    k.mov(RAX, 4)
+    # and rax, 15
+    k.emit([72, 131, 224, 15])
+    k.store(1)
+    k.deref(RBX, RDX)
+    k.deref(RAX, RBX)
+    k.store(2)
+    k.deref(RBX, RCX)
+    k.deref(RAX, RBX)
+    k.store(3)
+    # close(-1) == -1 and errno == EBADF.
+    k.imm(RDI, -1)
+    k.call(0)
+    k.store(4)
+    k.call(1)
+    k.mov(RBX, RAX)
+    k.deref(RAX, RBX)
+    k.store(5)
+    k.imm(RDI, STR)
+    k.call(2)
+    k.store(6)
+    # memcpy(OUT + 8 * 7, STR, 8); memset(OUT + 8 * 8, 'x', 8); memcmp(STR, OUT + 8 * 7, 7).
+    k.imm(RDI, OUT + 56)
+    k.imm(RSI, STR)
+    k.imm(RDX, 8)
+    k.call(3)
+    k.imm(RDI, OUT + 64)
+    k.imm(RSI, 120)
+    k.imm(RDX, 8)
+    k.call(4)
+    k.imm(RDI, STR)
+    k.imm(RSI, OUT + 56)
+    k.imm(RDX, 7)
+    k.call(5)
+    k.store(9)
+    # mmap: the 4th argument is passed in rcx.
+    k.imm(RDI, 0)
+    k.imm(RSI, 4096)
+    k.imm(RDX, 3)
+    k.imm(RCX, 4098)
+    k.imm(R8, -1)
+    k.imm(R9, 0)
+    k.call(6)
+    k.store(10)
+    k.load(GOT + 56)
+    k.mov(RBX, RAX)
+    k.deref(RAX, RBX)
+    k.store(11)
+    k.call(8)
+    k.store(12)
+    k.load(GOT + 72)
+    k.store(13)
+    # write(-1, ..) through a lazy pointer, then return 41 from main.
+    k.imm(RDI, -1)
+    k.call(16)
+    k.store(14)
+    k.imm(RAX, 41)
+    k.emit([195])
+    return k
+
+
+m: Outcome = run(dynamic_program(), SIZE, True)
+check("dynamic loads: " + m.error, m.error == "")
+if m.error == "":
+    check("return from main " + str(m.code), m.code == 41)
+    check("argc and alignment", m.out[0] == 2 and m.out[1] == 8)
+    check("envp and apple of main", m.out[2] == word("KEY=value") and m.out[3] == word("executable_path="))
+    check("errno", m.out[4] == -1 and (m.out[5] & 4294967295) == 9)
+    check("strlen", m.out[6] == 7)
+    check("memcpy memset memcmp", m.out[7] == word("stringy") and m.out[8] == 8680820740569200760 and m.out[9] == 0)
+    check("mmap with the flags in rcx " + str(m.out[10]), m.out[10] > 65536)
+    check("stack guard", m.out[11] != 0 and (m.out[11] & 255) == 0)
+    check("getpid", m.out[12] > 0)
+    check("weak import is null", m.out[13] == 0)
+    check("lazy write fails with -1", m.out[14] == -1)
+
+
+# ----------------------------------------------------------- chained fixups ---
+def chained_program() -> Image:
+    k: Image = Image()
+    k.segments("", 0)
+    k.dyld("/usr/lib/libSystem.B.dylib")
+    imported: list[str] = ["_strlen", "__exit"]
+    k.chained(imported)
+    k.main()
+    k.text(8192 + 256, "chained")
+    k.load(GOT + 16)
+    k.mov(RDI, RAX)
+    k.call(0)
+    k.mov(RDI, RAX)
+    k.call(1)
+    return k
+
+
+c: Outcome = run(chained_program(), SIZE, True)
+check("chained loads: " + c.error, c.error == "")
+if c.error == "":
+    check("chained bind and rebase " + str(c.code), c.code == 7 and c.got[2] == STR)
+
+
+# ----------------------------------------------------------------- refusals ---
+def plain(library: str, imported: str, section: str, flags: int) -> Image:
+    k: Image = Image()
+    k.segments(section, flags)
+    k.dyld(library)
+    wanted: list[str] = ["_write"]
+    if imported != "":
+        wanted.append(imported)
+    lazy: list[str] = []
+    k.bind_info(wanted, lazy, "")
+    k.main()
+    k.emit([195])
+    return k
+
+
+def refused(name: str, image: Image, expected: str) -> None:
+    r: Outcome = run(image, SIZE, False)
+    check(name + ": " + r.error, r.error.find(expected) >= 0)
+
+
+ok: Outcome = run(plain("/usr/lib/libSystem.B.dylib", "", "", 0), SIZE, False)
+check("plain loads: " + ok.error, ok.error == "")
+refused("missing import", plain("/usr/lib/libSystem.B.dylib", "_printf", "", 0), "does not provide (1): _printf")
+refused("other library", plain("/usr/lib/libc++.1.dylib", "", "", 0), "unsupported library /usr/lib/libc++.1.dylib")
+refused("initializers", plain("/usr/lib/libSystem.B.dylib", "", "__mod_init_func", 9), "unsupported section __mod_init_func")
+
+k: Image = plain("/usr/lib/libSystem.B.dylib", "", "", 0)
+k.put(12288, 1, 208)
+refused("threaded binds", k, "unsupported bind opcode 208")
+k = plain("/usr/lib/libSystem.B.dylib", "", "", 0)
+k.put(12288 + 2, 1, 117)
+refused("bind segment", k, "fixup names a missing segment")
+k = chained_program()
+k.put(12288 + 52 + 6, 2, 1)
+refused("chained format", k, "unsupported chained pointer format 1")
+
+k = static_program()
+k.finish()
+k.put(4, 4, 16777228)
+r: Outcome = Outcome()
+p: TuProc = TuProc()
+args: list[str] = ["a"]
+env: list[str] = []
+d: TuDarwin = tu_darwin_load(p, k.b, SIZE, args, env, "a")
+check("arm64: " + d.error, d.error == "ARM64 Mach-O guests are not supported")
+k.put(0, 4, 4277009102)
+check("32 bit is Mach-O", tu_darwin_is_image(k.b, SIZE))
+d = tu_darwin_load(p, k.b, SIZE, args, env, "a")
+check("32 bit refused: " + d.error, d.error != "")
+p.m.release()
+mem.free(k.b)
+
+
+# ----------------------------------------------------------- mutated images ---
+class Rng:
+    s: int
+
+    def __init__(self, seed: int) -> None:
+        self.s = seed
+
+    def below(self, n: int) -> int:
+        self.s = (self.s * 1103515245 + 12345) % 2147483648
+        return (self.s // 65536) % n
+
+
+rng: Rng = Rng(20261224)
+accepted: int = 0
+round_: int = 0
+while round_ < 3000:
+    which: int = rng.below(2)
+    k = dynamic_program()
+    if which == 1:
+        k = chained_program()
+    k.finish()
+    # Load commands, or the fixup data and the data segment.
+    changes: int = 1 + rng.below(6)
+    while changes > 0:
+        at: int = rng.below(k.end)
+        if rng.below(2) == 0:
+            at = 12288 + rng.below(160)
+        if rng.below(8) == 0:
+            at = 8192 + rng.below(32)
+        if rng.below(4) == 0:
+            k.put(at, 4, rng.below(32768) * rng.below(32768))
+        else:
+            k.put(at, 1, rng.below(256))
+        changes -= 1
+    q: TuProc = TuProc()
+    loaded: TuDarwin = tu_darwin_load(q, k.b, SIZE, args, env, "a")
+    if loaded.error == "":
+        accepted += 1
+    q.m.release()
+    mem.free(k.b)
+    round_ += 1
+check("some mutated images still load", accepted > 0 and accepted < 3000)
+
+print("darwin failures " + str(failures))
