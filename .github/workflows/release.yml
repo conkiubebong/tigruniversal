@@ -34,7 +34,7 @@ jobs:
           gh release download v0.2.39 --repo conkiubebong/Tigr --pattern '*-windows-x64-embeddable.zip' --dir $dir
           Expand-Archive (Get-ChildItem "$dir/*.zip")[0].FullName "$dir/x"
           "$dir/x" >> $env:GITHUB_PATH
-      # One Windows runner cross-builds all four. Release code generation for linux-x64 crashes
+      # One Windows runner cross-builds all five. Release code generation for linux-x64 crashes
       # (tigruniversal/docs/PORTING.md), so that one is a debug build.
       - name: Build and attach the executables
         shell: pwsh
@@ -44,6 +44,7 @@ jobs:
               @{ name = "tigruniversal-$env:TAG-linux-x64"; flags = @('--debug', '--target', 'linux-x64', '--features', 'linux-host') }
               @{ name = "tigruniversal-$env:TAG-macos-x64"; flags = @('--release', '--target', 'macos-x64', '--features', 'macos-host') }
               @{ name = "tigruniversal-$env:TAG-macos-arm64"; flags = @('--release', '--target', 'macos-arm64', '--features', 'macos-host,arm64-host,softfp') }
+              @{ name = "tigruniversal-$env:TAG-android-arm64"; flags = @('--release', '--target', 'android-arm64', '--features', 'linux-host,android-host,arm64-host,softfp') }
           )
           foreach ($b in $builds) {
               $name = $b.name
@@ -66,6 +67,7 @@ jobs:
           - { runner: ubuntu-latest, asset: linux-x64, engines: 'interp' }
           - { runner: macos-15-intel, asset: macos-x64, engines: 'interp' }
           - { runner: macos-26, asset: macos-arm64, engines: 'interp' }
+          - { runner: ubuntu-24.04-arm, asset: android-arm64, engines: 'interp' }
     runs-on: ${{ matrix.runner }}
     env:
       GH_TOKEN: ${{ github.token }}
@@ -83,7 +85,14 @@ jobs:
           if command -v sha256sum > /dev/null; then sha256sum -c want; else shasum -a 256 -c want; fi
           chmod +x "$name"
           for engine in ${{ matrix.engines }}; do
-            out=$("./$name" run --engine "$engine" ../tests/fixtures/hello.elf | tr -d '\r')
+            if [ "${{ matrix.asset }}" = android-arm64 ]; then
+              # The runner has no Bionic; this image does (Android 9, API 28).
+              out=$(docker run --rm --security-opt seccomp=unconfined -v "$GITHUB_WORKSPACE:$GITHUB_WORKSPACE" \
+                -w "$PWD" --entrypoint /system/bin/sh termux/termux-docker:aarch64 \
+                -c "./$name run --engine $engine ../tests/fixtures/hello.elf" | tr -d '\r')
+            else
+              out=$("./$name" run --engine "$engine" ../tests/fixtures/hello.elf | tr -d '\r')
+            fi
             [ "$out" = hello ] || { echo "$engine: output '$out'"; exit 1; }
             echo "ok   $engine hello"
           done

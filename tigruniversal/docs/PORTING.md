@@ -2,8 +2,7 @@
 
 Hosts: **windows-x64** (default), **linux-x64**, **macos-x64** (also runs on Apple Silicon through
 Rosetta 2), **macos-arm64** (native) and **android-arm64**. DaoMai cross-compiles all five from
-Windows; CI builds and runs the first four ([CROSS_MATRIX.md](CROSS_MATRIX.md)) and has a job for
-Android that has not run yet. The ARM64 builds need DaoMai 0.2.39 or later. There is no
+Windows; CI builds and runs all five ([CROSS_MATRIX.md](CROSS_MATRIX.md)). The ARM64 builds need DaoMai 0.2.39 or later. There is no
 [Linux ARM64](#linux-arm64) host.
 
 ## android-arm64
@@ -13,8 +12,9 @@ daomai build cli\main.tg -o tigruniversal --path . --release --target android-ar
 ```
 
 For Android 9 (API 28) or later. Interpreter only, without FFI or the MCP server, and `--sandbox` is
-refused (the Linux sandbox is written for x86-64; [SANDBOX.md](SANDBOX.md)). Not tried on a
-device or an Android emulator: see the test results below.
+refused (the Linux sandbox is written for x86-64; [SANDBOX.md](SANDBOX.md)). CI runs it on ARM64
+hardware inside a Bionic container (Android 9, API 28); it was not tried on a device or an Android
+emulator.
 
 - `linux-host` selects the Linux host layer. `android-host` binds it to Bionic
   (`tigruniversal/android/tu_libc_android.tg`): `libc.so`, `__errno`, `realpath`.
@@ -35,8 +35,9 @@ Linux (test oracle only), guest programs as in `tests/run_cross_guests.sh`:
 | musl guests | 39/39 | three needed more than the 120 s limit: `net-tcp_threads` 156 s, `fp-libc` 327 s, `fp-x87` 39 min |
 | glibc guests | 39/39 | `fp-x87` 40 min |
 
-Emulated software floating point is slow. CI allows each program 120 s, which only the run on ARM64
-hardware can show to be enough.
+Emulated software floating point is slow. On the ARM64 CI runner (run 51597151645) all 17 unit
+tests and all 39 guests of each libc passed within the limits.
+
 ## Linux ARM64
 
 Blocked in the compiler: DaoMai 0.2.39 has no such target.

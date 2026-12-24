@@ -14,7 +14,7 @@ tigruniversal run --sandbox [--sandbox-memory MB] [--sandbox-cpu SECONDS] [--net
 **Opt-in.** Without `--sandbox` nothing changes. It is not the default because that would break
 documented uses: `--ffi-manifest` cannot work confined, a Windows sandbox cannot reach services on
 the host's own loopback even with `--net`, Linux needs Landlock and refuses the drvfs/9p drives of
-WSL, the macOS variant has not been run on a Mac, and a start costs more (about 200 ms instead of
+WSL, macOS cannot limit memory, and a start costs more (about 200 ms instead of
 20 ms on the Windows 10 test machine).
 
 **Fail closed.** If any step of the setup fails, nothing of the program runs: `tu: sandbox
@@ -55,8 +55,9 @@ seccomp allow list (all threads). It then probes that a socket, a fork and a fil
 and that what was allowed is readable. Needs Linux 5.13 or later with Landlock enabled.
 
 **macOS** (`macos/tu_sandbox_macos`): `sandbox_init` with a deny-by-default profile, then a probe
-that `/etc/hosts` cannot be read. **Never run on a Mac yet**: it builds for both macOS targets, and
-`tests/unit/test_sandbox.tg` will exercise it in CI.
+that `/etc/hosts` cannot be read. CI runs `tests/unit/test_sandbox.tg` on macOS (Intel, Apple
+Silicon and Rosetta 2; run 51597151645): reading and creating outside the mounts, the read-only
+mount, a link out of a mount, `fork`, a loopback connection and signalling the parent are refused.
 
 ### Not protected
 
@@ -85,7 +86,8 @@ Linux:
 - File systems without stable inodes (9p, as WSL's `/mnt/c`; some network and FUSE ones) cannot
   be allowed: the run is refused.
 
-macOS: all of the above for Linux where it applies, **plus it is untested**; whether the profile
+macOS: all of the above for Linux where it applies. It has had fewer attempts than the other two
+(see above); whether the profile
 stops `TIOCSTI` on an inherited terminal is not known; and there is no memory limit.
 
 ### Tests

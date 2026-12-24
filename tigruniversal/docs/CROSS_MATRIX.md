@@ -1,21 +1,26 @@
 # Cross test matrix
 
-`.github/workflows/matrix.yml`, run 51448335442 (2026-12-24), DaoMai 0.2.39. All hosts get the
+`.github/workflows/matrix.yml`, run 51597151645 (2026-12-24), DaoMai 0.2.39. All hosts get the
 same builds, cross-compiled on Windows. Guest programs are static C programs built with musl and
 with glibc on ubuntu-24.04; their stdout and exit status are compared with what they print there
 natively (`tests/run_cross_guests.sh`).
 
 | Host | Unit tests | musl guests | glibc guests |
 |---|---|---|---|
-| Windows x64, interp | 23/23, one skipped | 39/39 | 39/39 |
+| Windows x64, interp | 25/25, one skipped | 39/39 | 39/39 |
 | Windows x64, dbt | | 39/39 | 39/39 |
-| Linux x64, interp (debug build) | 15/15 | 39/39 | 39/39 |
-| macOS Intel, interp | 15/15 | 38/39 | 38/39 |
-| macOS Apple Silicon (Rosetta 2), interp | 15/15 | 35/39 | 35/39 |
-| macOS 26 Apple Silicon, native, interp | 15/15 | 38/39 | 38/39 |
+| Linux x64, interp (debug build) | 17/17 | 39/39 | 39/39 |
+| Android ARM64, interp (Bionic container) | 17/17 | 39/39 | 39/39 |
+| macOS Intel, interp | 17/17 | 38/39 | 38/39 |
+| macOS Apple Silicon (Rosetta 2), interp | 17/17 | 35/39 | 35/39 |
+| macOS 26 Apple Silicon, native, interp | 17/17 | 38/39 | 38/39 |
 
-The 24 fixtures also run on every host; a failure there fails the job.
+The 24 fixtures also run on every host; a failure there fails the job. The matrix does not run the
+Windows and macOS guest programs, the SIMD suite or `--parallel`: `tests/run_all.ps1` does, on a
+Windows machine.
 
+The Android row runs on ARM64 hardware in the `termux/termux-docker` image (Android 9, API 28),
+not on a device.
 The skipped unit test is `test_soft_x87`: that runner had an AMD CPU, x87 results differ between
 vendors, and the software x87 follows Intel. It passes on an Intel Xeon E5-2686 v4.
 
