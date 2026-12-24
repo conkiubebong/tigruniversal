@@ -15,10 +15,17 @@ natively (`tests/run_cross_guests.sh`).
 | macOS Apple Silicon (Rosetta 2), interp | 17/17 | 35/39 | 35/39 |
 | macOS 26 Apple Silicon, native, interp | 17/17 | 38/39 | 38/39 |
 
-The 24 fixtures also run on every host; a failure there fails the job. The matrix does not run the
-Windows and macOS guest programs, the SIMD suite or `--parallel`: `tests/run_all.ps1` does, on a
-Windows machine.
+The 24 fixtures also run on every host; a failure there fails the job.
 
+The `guests-windows` job (run 51622812137, Windows x64 on an AMD CPU, native output recorded on an
+Intel CPU):
+
+| Suite | Passed |
+|---|---|
+| Windows guests, interp and dbt | 40/40 each |
+| macOS x86-64 guests | 18/18 |
+| x86-64-v3 guests, interp and dbt | 7/7 each, `vexmap` not compared ([TESTING.md](TESTING.md#ci-matrix)) |
+| `--parallel` | 11/11 |
 The Android row runs on ARM64 hardware in the `termux/termux-docker` image (Android 9, API 28),
 not on a device.
 The skipped unit test is `test_soft_x87`: that runner had an AMD CPU, x87 results differ between

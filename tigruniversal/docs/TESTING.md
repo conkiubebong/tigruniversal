@@ -91,14 +91,18 @@ Limits of the server:
 
 ## CI matrix
 
-No CI configuration exists in the repository yet. Intended rows:
+`.github/workflows/matrix.yml` runs on every push to `main`; results are in [CROSS_MATRIX.md](CROSS_MATRIX.md).
 
-| Host | Steps | Today |
-|---|---|---|
-| windows-x64 | build, runner `full`, MCP self-tests | runs locally |
-| windows-x64 + WSL2 | `record_oracle.ps1`, expect no change in outcomes | runs locally |
-| linux-x64, macos, android | none | SKIP |
+| Job | What it runs |
+|---|---|
+| `test (<host>)`, six of them | unit tests, fixtures and static C guests against native Linux output |
+| `mcp` (windows-x64) | builds the MCP server from the pinned modules and runs its self-tests |
+| `windows-oracle`, `guests-windows` | Windows and macOS guests, `tests/simd` and `tests/run_parallel.ps1` on Windows. The first job builds the C programs on Linux and records their native output (`tests/ci_oracle.sh`); the runners read it with `-Prebuilt` |
 
+Runners are a mix of Intel and AMD. When either side of a `-Prebuilt` comparison is not Intel,
+`tests/simd/run.ps1` leaves out DPPS, RCP/RSQRT, a gather that faults half way and all of `vexmap`,
+so run the suite locally on an Intel CPU after changing SIMD code. Not in CI: dynamic guests,
+BusyBox, FFI, the threads and network runners and the sandboxed guest runs (`tests/run_all.ps1`).
 ## Upstream defect: tigr_process timeout
 
 `ProcChild.drain()` reads until both pipes are empty before `pump()` checks the deadline, so a child that writes continuously is not timed out. Measured with `proc_run`, timeout 100 ms, stub printing 400 MB: 320 to 1184 ms elapsed (bounded only because the child stopped). Fix belongs in `tigr_process` (one bounded read per pipe per `pump`). Until then `mcp\mcp_worker.tg` runs its own loop using the private `_drain_one`; `test_mcp` covers it with an endless writer.
