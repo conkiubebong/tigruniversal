@@ -12,6 +12,7 @@ from tigruniversal.tu_pe import TuPe, tu_pe_parse
 from tigruniversal.tu_pe_info import tu_pe_json
 from tigruniversal.tu_macho import TuMacho, TuFat, tu_fat_parse, tu_macho_parse
 from tigruniversal.tu_macho_info import tu_macho_json, tu_fat_json
+from tigruniversal.tu_darwin import tu_darwin_is_image, tu_darwin_main
 #if feature("macos-host")
 #else
 #if feature("linux-host")
@@ -32,7 +33,7 @@ def tu_read_error(status: int, path: str) -> str:
 
 
 def tu_usage() -> int:
-    tu_stderr("usage: tigruniversal inspect <elf|pe|macho> [--json]\n       tigruniversal check <elf>\n       tigruniversal run [--engine interp|dbt] [--net] [--max-insns N] [--env K=V]... [--mount GUEST=HOST]... [--mount-rw GUEST=HOST]... [--ffi-manifest PATH] <elf> [guest args...]\n       tigruniversal test --suite smoke --json\n")
+    tu_stderr("usage: tigruniversal inspect <elf|pe|macho> [--json]\n       tigruniversal check <elf|macho>\n       tigruniversal run [--engine interp|dbt] [--net] [--max-insns N] [--env K=V]... [--mount GUEST=HOST]... [--mount-rw GUEST=HOST]... [--ffi-manifest PATH] <elf|macho> [guest args...]\n       tigruniversal test --suite smoke --json\n")
     return 2
 
 
@@ -192,6 +193,8 @@ def tu_cmd_run(path: str, guest_args: list[str], env: list[str], mounts: list[st
     if not tu_mount_all(p, mounts, writable):
         return 125
     p.cpu.engine = engine
+    if tu_darwin_is_image(f.data, f.size):
+        return tu_darwin_main(p, f.data, f.size, guest_args, env, path, max_insns, execute, manifest)
     tu_load_into(p, f.data, f.size, guest_args, env, path)
     if p.error != "":
         tu_diag(path + ": " + p.error)

@@ -1,0 +1,379 @@
+"""The pointers dyld would fill in, read from a parsed Mach-O loaded at slide 0: the bind opcodes of
+LC_DYLD_INFO, or the chains of LC_DYLD_CHAINED_FIXUPS.
+
+Nothing is resolved here. The result lists the addresses to set: `binds` to imported symbols and,
+for chained fixups, `writes` of pointers into the image itself (the rebase opcodes of LC_DYLD_INFO
+only add the slide, which is 0). Malformed data sets `error`; nothing traps.
+"""
+import mem
+
+from tigruniversal.tu_macho import TuMacho, TuMachSegment, TU_LC_DYLD_INFO, TU_LC_DYLD_INFO_ONLY, TU_LC_DYLD_CHAINED_FIXUPS
+from tigruniversal.tu_elf64 import tu_file_range_ok
+from tigruniversal.tu_fp_base import x_add, x_shl
+
+TU_FIXUP_MAX: int = 262144
+TU_SYMBOL_MAX: int = 1024
+
+
+class TuBind:
+    """The pointer at `addr` gets the address of `name` (from dylib `ordinal`, 1 based) plus
+    `addend`. A `weak` import that is not found becomes 0."""
+
+    addr: int
+    name: str
+    ordinal: int
+    addend: int
+    weak: bool
+
+    def __init__(self, addr: int, name: str, ordinal: int, addend: int, weak: bool) -> None:
+        self.addr = addr
+        self.name = name
+        self.ordinal = ordinal
+        self.addend = addend
+        self.weak = weak
+
+
+class TuFixups:
+    error: str
+    binds: list[TuBind]
+    write_addr: list[int]
+    write_value: list[int]
+
+    def __init__(self) -> None:
+        self.error = ""
+        self.binds = []
+        self.write_addr = []
+        self.write_value = []
+
+
+class TuStream:
+    """A bounded byte stream in the file."""
+
+    at: int
+    end: int
+    bad: bool
+
+    def __init__(self, at: int, end: int) -> None:
+        self.at = at
+        self.end = end
+        self.bad = False
+
+    def byte(self) -> int:
+        if self.at >= self.end:
+            self.bad = True
+            return 0
+        b: int = mem.read_u8(self.at)
+        self.at += 1
+        return b
+
+    def leb(self, signed: bool) -> int:
+        """A ULEB128 or SLEB128 number as a 64-bit pattern."""
+        value: int = 0
+        shift: int = 0
+        b: int = 128
+        while (b & 128) != 0:
+            if shift > 63:
+                self.bad = True
+                return 0
+            b = self.byte()
+            value = value | x_shl(b & 127, shift)
+            shift += 7
+        if signed and shift < 64 and (b & 64) != 0:
+            value = value | x_shl(-1, shift)
+        return value
+
+    def text(self) -> str:
+        """A NUL terminated symbol name of printable ASCII."""
+        raw: list[u8] = []
+        while True:
+            b: int = self.byte()
+            if b == 0:
+                break
+            if b < 33 or b > 126 or len(raw) >= TU_SYMBOL_MAX:
+                self.bad = True
+                return ""
+            raw.append(u8(b))
+        if len(raw) == 0:
+            return ""
+        return raw.decode_utf8()
+
+
+def tu_fixup_bind(mh: TuMacho, out: TuFixups, segment: int, offset: int, name: str, ordinal: int, addend: int, weak: bool) -> None:
+    if segment < 0 or segment >= len(mh.segments):
+        out.error = "fixup names a missing segment"
+        return
+    s: TuMachSegment = mh.segments[segment]
+    if offset < 0 or offset > s.vmsize - 8 or name == "":
+        out.error = "fixup is outside its segment or has no symbol"
+        return
+    if len(out.binds) >= TU_FIXUP_MAX:
+        out.error = "too many fixups"
+        return
+    out.binds.append(TuBind(s.vmaddr + offset, name, ordinal, addend, weak))
+
+
+def tu_bind_stream(mh: TuMacho, out: TuFixups, s: TuStream, lazy: bool) -> None:
+    """The bind opcodes. In the lazy stream DONE only separates the entries."""
+    name: str = ""
+    ordinal: int = 0
+    addend: int = 0
+    weak: bool = False
+    segment: int = -1
+    offset: int = 0
+    kind: int = 1
+    while s.at < s.end and out.error == "" and not s.bad:
+        b: int = s.byte()
+        op: int = b & 240
+        imm: int = b & 15
+        count: int = 0
+        skip: int = 0
+        if op == 0:
+            if not lazy:
+                break
+        elif op == 16:
+            ordinal = imm
+        elif op == 32:
+            ordinal = s.leb(False)
+        elif op == 48:
+            # Special ordinals are negative: self 0, main executable -1, flat -2, weak -3.
+            ordinal = 0
+            if imm != 0:
+                ordinal = imm - 16
+        elif op == 64:
+            weak = (imm & 1) != 0
+            name = s.text()
+        elif op == 80:
+            kind = imm
+        elif op == 96:
+            addend = s.leb(True)
+        elif op == 112:
+            segment = imm
+            offset = s.leb(False)
+        elif op == 128:
+            offset = x_add(offset, s.leb(False))
+        elif op == 144:
+            count = 1
+        elif op == 160:
+            count = 1
+            skip = s.leb(False)
+        elif op == 176:
+            count = 1
+            skip = imm * 8
+        elif op == 192:
+            count = s.leb(False)
+            skip = s.leb(False)
+            if count < 0 or count > TU_FIXUP_MAX:
+                out.error = "too many fixups"
+        else:
+            out.error = "unsupported bind opcode " + str(op)
+        while count > 0 and out.error == "" and not s.bad:
+            if kind != 1:
+                out.error = "unsupported bind type " + str(kind)
+                break
+            tu_fixup_bind(mh, out, segment, offset, name, ordinal, addend, weak)
+            offset = x_add(x_add(offset, 8), skip)
+            count -= 1
+    if s.bad:
+        out.error = "bind opcodes are truncated or malformed"
+
+
+def tu_dyld_info(mh: TuMacho, out: TuFixups, data: int, size: int, cmd: int, cmdsize: int) -> None:
+    if cmdsize < 48:
+        out.error = "dyld info command is too short"
+        return
+    # Binds at 16, weak binds at 24, lazy binds at 32. Weak binds coalesce definitions across
+    # images; with one image its own pointers already name its own definitions.
+    for field in [16, 32]:
+        off: int = mem.read_u32(cmd + field)
+        length: int = mem.read_u32(cmd + field + 4)
+        if length == 0:
+            continue
+        if not tu_file_range_ok(off, length, size):
+            out.error = "bind opcodes are outside the file"
+            return
+        tu_bind_stream(mh, out, TuStream(data + off, data + off + length), field == 32)
+        if out.error != "":
+            return
+
+
+class TuChained:
+    """The import table of chained fixups."""
+
+    names: list[str]
+    ordinals: list[int]
+    weaks: list[bool]
+    addends: list[int]
+
+    def __init__(self) -> None:
+        self.names = []
+        self.ordinals = []
+        self.weaks = []
+        self.addends = []
+
+
+def tu_chained_imports(out: TuFixups, table: TuChained, base: int, size: int) -> None:
+    """The imports of the fixups data at `base` (`size` bytes)."""
+    imports: int = mem.read_u32(base + 8)
+    symbols: int = mem.read_u32(base + 12)
+    count: int = mem.read_u32(base + 16)
+    kind: int = mem.read_u32(base + 20)
+    step: int = 4
+    if kind == 2:
+        step = 8
+    elif kind == 3:
+        step = 16
+    elif kind != 1:
+        out.error = "unsupported chained import format " + str(kind)
+        return
+    if mem.read_u32(base + 24) != 0:
+        out.error = "compressed chained fixup symbols are not supported"
+        return
+    if count > 65536 or imports > size or count * step > size - imports or symbols > size:
+        out.error = "chained imports are outside the fixups"
+        return
+    i: int = 0
+    while i < count:
+        at: int = base + imports + i * step
+        ordinal: int = mem.read_u8(at)
+        weak: bool = False
+        name_at: int = 0
+        addend: int = 0
+        if kind == 3:
+            ordinal = mem.read_u16(at)
+            weak = (mem.read_u8(at + 2) & 1) != 0
+            name_at = mem.read_u32(at + 4)
+            addend = mem.read_i64(at + 8)
+        else:
+            weak = (mem.read_u8(at + 1) & 1) != 0
+            name_at = mem.read_u32(at) >> 9
+            if kind == 2:
+                addend = mem.read_i32(at + 4)
+        # The top values of the ordinal are the special, negative ones.
+        if kind != 3 and ordinal > 240:
+            ordinal -= 256
+        elif kind == 3 and ordinal > 65520:
+            ordinal -= 65536
+        if name_at >= size - symbols:
+            out.error = "chained import name is outside the fixups"
+            return
+        s: TuStream = TuStream(base + symbols + name_at, base + size)
+        name: str = s.text()
+        if s.bad or name == "":
+            out.error = "bad chained import name"
+            return
+        table.names.append(name)
+        table.ordinals.append(ordinal)
+        table.weaks.append(weak)
+        table.addends.append(addend)
+        i += 1
+
+
+def tu_chain(mh: TuMacho, out: TuFixups, table: TuChained, data: int, segment: int, start: int, target_is_offset: bool, image: int) -> None:
+    """One chain of DYLD_CHAINED_PTR_64 pointers, starting `start` bytes into the segment."""
+    s: TuMachSegment = mh.segments[segment]
+    offset: int = start
+    while out.error == "":
+        if offset < 0 or offset > s.filesize - 8:
+            out.error = "fixup chain leaves its segment"
+            return
+        value: int = mem.read_i64(data + s.fileoff + offset)
+        # bind: bit 63; next: bits 51..62 in units of 4 bytes.
+        if value < 0:
+            index: int = value & 16777215
+            if index >= len(table.names):
+                out.error = "fixup chain names a missing import"
+                return
+            addend: int = x_add(table.addends[index], (value >> 24) & 255)
+            tu_fixup_bind(mh, out, segment, offset, table.names[index], table.ordinals[index], addend, table.weaks[index])
+        else:
+            # A rebase: 36 bits of target and the top byte of the pointer.
+            target: int = value & 68719476735
+            if target_is_offset:
+                target += image
+            target = target | x_shl((value >> 36) & 255, 56)
+            if len(out.write_addr) >= TU_FIXUP_MAX:
+                out.error = "too many fixups"
+                return
+            out.write_addr.append(s.vmaddr + offset)
+            out.write_value.append(target)
+        next: int = (value >> 51) & 4095
+        if next == 0:
+            return
+        offset += 4 * next
+
+
+def tu_chained_fixups(mh: TuMacho, out: TuFixups, data: int, size: int, cmd: int, cmdsize: int) -> None:
+    if cmdsize < 16:
+        out.error = "chained fixups command is too short"
+        return
+    off: int = mem.read_u32(cmd + 8)
+    length: int = mem.read_u32(cmd + 12)
+    if length < 28 or not tu_file_range_ok(off, length, size):
+        out.error = "chained fixups are outside the file"
+        return
+    base: int = data + off
+    table: TuChained = TuChained()
+    tu_chained_imports(out, table, base, length)
+    if out.error != "":
+        return
+    # The address of the mach header: the segment that maps the start of the file.
+    image: int = -1
+    for s in mh.segments:
+        if s.fileoff == 0 and s.filesize > 0:
+            image = s.vmaddr
+            break
+    starts: int = mem.read_u32(base + 4)
+    if image < 0 or starts > length - 4:
+        out.error = "bad chained fixups"
+        return
+    count: int = mem.read_u32(base + starts)
+    if count > len(mh.segments) or 4 + 4 * count > length - starts:
+        out.error = "chained fixups list more segments than the image has"
+        return
+    i: int = 0
+    while i < count:
+        info: int = mem.read_u32(base + starts + 4 + 4 * i)
+        if info != 0:
+            if info > length - starts - 22:
+                out.error = "chained segment is outside the fixups"
+                return
+            at: int = base + starts + info
+            page_size: int = mem.read_u16(at + 4)
+            kind: int = mem.read_u16(at + 6)
+            pages: int = mem.read_u16(at + 20)
+            # DYLD_CHAINED_PTR_64 2 (target is an address), PTR_64_OFFSET 6 (offset in the image).
+            if (kind != 2 and kind != 6) or (page_size != 4096 and page_size != 16384):
+                out.error = "unsupported chained pointer format " + str(kind)
+                return
+            if 2 * pages > length - starts - info - 22:
+                out.error = "chained page table is truncated"
+                return
+            page: int = 0
+            while page < pages:
+                start: int = mem.read_u16(at + 22 + 2 * page)
+                if start != 65535:
+                    if start >= page_size:
+                        out.error = "unsupported chain start"
+                        return
+                    tu_chain(mh, out, table, data, i, page * page_size + start, kind == 6, image)
+                    if out.error != "":
+                        return
+                page += 1
+        i += 1
+
+
+def tu_fixups(mh: TuMacho, data: int, size: int) -> TuFixups:
+    """`mh` was parsed from `data`, so its load commands are in bounds."""
+    out: TuFixups = TuFixups()
+    cmd: int = data + 32
+    i: int = 0
+    while i < mh.ncmds and out.error == "":
+        kind: int = mem.read_u32(cmd)
+        cmdsize: int = mem.read_u32(cmd + 4)
+        if kind == TU_LC_DYLD_INFO or kind == TU_LC_DYLD_INFO_ONLY:
+            tu_dyld_info(mh, out, data, size, cmd, cmdsize)
+        elif kind == TU_LC_DYLD_CHAINED_FIXUPS:
+            tu_chained_fixups(mh, out, data, size, cmd, cmdsize)
+        cmd += cmdsize
+        i += 1
+    return out

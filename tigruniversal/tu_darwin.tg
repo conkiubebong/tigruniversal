@@ -1,0 +1,322 @@
+"""macOS x86-64 command line programs: Mach-O loading with the dyld work done here, the initial
+stack, and the run loop (tigruniversal/docs/DARWIN.md).
+
+A program runs on the engine, VFS and host layer of the Linux guest, as one thread of one
+process. Libraries: only the functions of `tu_darwin_shim`; anything else stops the load with a
+list of the missing names. System calls: `tu_darwin_sys`.
+"""
+import mem
+
+from tigruniversal.tu_types import TU_PROT_R, TU_PROT_W, TU_SYSCALL, TU_LIMIT, TU_FAULT_PAGE, TU_FAULT_UNDEF, TU_FAULT_DIVIDE, TU_FAULT_GP, TU_RAX, TU_RCX, TU_RDX, TU_RSP, TU_RSI, TU_RDI, TU_R8, TU_R9, TU_R10
+from tigruniversal.tu_gmem import TuMem, tu_put
+from tigruniversal.tu_interp import tu_run
+from tigruniversal.tu_macho import TuMacho, TuFat, TuFatSlice, TuDylib, tu_fat_parse, tu_fat_pick, tu_macho_parse, TU_CPU_X86_64, TU_CPU_ARM64, TU_MH_EXECUTE, TU_LC_LOAD_WEAK_DYLIB
+from tigruniversal.tu_macho_image import tu_macho_map
+from tigruniversal.tu_linux import TuProc, tu_diag, tu_hex, tu_put_string, TU_ARGS_LIMIT
+from tigruniversal.tu_host import host_random
+from tigruniversal.tu_darwin_fixup import TuFixups, TuBind, tu_fixups
+from tigruniversal.tu_darwin_sys import tu_darwin_call
+from tigruniversal.tu_darwin_shim import TuShim, tu_shim_data, tu_shim_call, TU_SHIM_TEXT
+
+TU_DARWIN_STACK_TOP: int = 140702054875136
+TU_DARWIN_STACK_SIZE: int = 8388608
+TU_DARWIN_STACK_MAX: int = 268435456
+TU_DARWIN_QUANTUM: int = 200000
+
+
+class TuDarwin:
+    """A loaded program. `error` is non-empty when loading failed."""
+
+    error: str
+    shim: TuShim
+
+    def __init__(self) -> None:
+        self.error = ""
+        self.shim = TuShim()
+
+
+def tu_darwin_is_image(data: int, size: int) -> bool:
+    """A Mach-O or universal file, by its magic (32 bit ones too, to reject them clearly)."""
+    if size < 4:
+        return False
+    magic: int = mem.read_u32(data)
+    # MH_MAGIC_64, MH_MAGIC and the big-endian fat magics as read little-endian.
+    return magic == 0xFEEDFACF or magic == 0xFEEDFACE or magic == 0xBEBAFECA or magic == 0xBFBAFECA
+
+
+def tu_darwin_is_system(path: str) -> bool:
+    return path == "/usr/lib/libSystem.B.dylib" or path == "/usr/lib/libSystem.dylib"
+
+
+def tu_darwin_check(mh: TuMacho) -> str:
+    """"" when this program is one the runtime can try to run."""
+    if mh.filetype != TU_MH_EXECUTE:
+        return "not an executable (Mach-O file type " + str(mh.filetype) + ")"
+    if mh.encrypted:
+        return "image is encrypted"
+    # LC_BUILD_VERSION platform 1 is macOS; 0 means the command is absent.
+    if mh.platform != 0 and mh.platform != 1:
+        return "not a macOS program (platform " + str(mh.platform) + ")"
+    if mh.entry == -1:
+        return "no entry point"
+    # LC_DYLD_EXPORTS_TRIE is of no use to an executable.
+    for kind in mh.unknown_required:
+        if kind != 2147483699:
+            return "unsupported load command " + tu_hex(kind)
+    if mh.dylinker != "" and mh.dylinker != "/usr/lib/dyld":
+        return "unsupported dynamic linker " + mh.dylinker
+    if mh.entry_offset >= 0 and mh.dylinker == "":
+        return "LC_MAIN without a dynamic linker"
+    for d in mh.dylibs:
+        if not tu_darwin_is_system(d.path) and d.kind != TU_LC_LOAD_WEAK_DYLIB:
+            return "unsupported library " + d.path + " (only a shim of libSystem is provided)"
+    if len(mh.dylibs) > 0 and not mh.has_dyld_info and not mh.has_chained_fixups:
+        return "classic relocations are not supported (no dyld info and no chained fixups)"
+    for s in mh.segments:
+        for section in s.sections:
+            # Module initializers and terminators, thread local variables, init offsets.
+            kind: int = section.flags & 255
+            if section.size > 0 and (kind == 9 or kind == 10 or kind == 19 or kind == 21 or kind == 22):
+                return "unsupported section " + section.name + " (initializers and thread locals are not run)"
+    return ""
+
+
+def tu_darwin_bind(d: TuDarwin, mh: TuMacho, m: TuMem, fixups: TuFixups) -> None:
+    """Point every imported symbol at the shim and apply the rebased pointers."""
+    cookie: int = mem.alloc(8)
+    mem.fill(cookie, 0, 8)
+    if host_random(cookie, 8) < 0:
+        d.error = "the host has no random source"
+    # The stack guard starts with a zero byte, as on macOS.
+    mem.write_u8(cookie, 0)
+    guard: int = mem.read_i64(cookie)
+    mem.free(cookie)
+    missing: list[str] = []
+    for b in fixups.binds:
+        # Ordinals are 1 based; -2 is a flat namespace lookup. Self (0), the main executable
+        # (-1) and weak coalescing (-3) name definitions this loader does not resolve.
+        provided: bool = b.ordinal == -2
+        if b.ordinal >= 1 and b.ordinal <= len(mh.dylibs):
+            provided = tu_darwin_is_system(mh.dylibs[b.ordinal - 1].path)
+        value: int = 0
+        if provided:
+            value = d.shim.function(m, b.name)
+            if value == 0:
+                value = tu_shim_data(m, b.name, guard)
+        if value == 0 and not b.weak:
+            if b.name not in missing:
+                missing.append(b.name)
+            continue
+        if value != 0:
+            value += b.addend
+        if not tu_put(m, b.addr, 8, value):
+            d.error = "cannot bind " + b.name + " at " + tu_hex(b.addr)
+            return
+    if len(missing) > 0:
+        shown: list[str] = []
+        for name in missing:
+            if len(shown) < 32:
+                shown.append(name)
+        d.error = "functions the libSystem shim does not provide (" + str(len(missing)) + "): " + ", ".join(shown)
+        return
+    i: int = 0
+    while i < len(fixups.write_addr):
+        if not tu_put(m, fixups.write_addr[i], 8, fixups.write_value[i]):
+            d.error = "cannot rebase the pointer at " + tu_hex(fixups.write_addr[i])
+            return
+        i += 1
+
+
+def tu_darwin_stack(d: TuDarwin, p: TuProc, mh: TuMacho, argv: list[str], envp: list[str], execfn: str) -> None:
+    """argc, argv, NULL, envp, NULL, apple, NULL with the strings above. A program with LC_MAIN
+    is entered as `main(argc, argv, envp, apple)` and exits with its result; one with
+    LC_UNIXTHREAD finds argc at the stack pointer."""
+    apple: list[str] = ["executable_path=" + execfn]
+    total: int = 0
+    for list_ in [argv, envp, apple]:
+        for text in list_:
+            total += len(text.encode_utf8z()) + 8
+    if total > TU_ARGS_LIMIT:
+        d.error = "arguments and environment are too large"
+        return
+    size: int = max(TU_DARWIN_STACK_SIZE, min(mh.stack_size, TU_DARWIN_STACK_MAX))
+    size = (size + 4095) // 4096 * 4096
+    if not p.m.map(TU_DARWIN_STACK_TOP - size, size, TU_PROT_R | TU_PROT_W):
+        d.error = "cannot map the stack (does the image overlap it?)"
+        return
+    at: int = TU_DARWIN_STACK_TOP - 8
+    # The addresses of the strings of each vector, last string first.
+    pointers: list[list[int]] = []
+    for list_ in [apple, envp, argv]:
+        found: list[int] = []
+        i: int = len(list_) - 1
+        while i >= 0:
+            at = tu_put_string(p, at, list_[i])
+            found.append(at)
+            i -= 1
+        pointers.append(found)
+    words: list[int] = [len(argv)]
+    k: int = 2
+    while k >= 0:
+        i = len(pointers[k]) - 1
+        while i >= 0:
+            words.append(pointers[k][i])
+            i -= 1
+        words.append(0)
+        k -= 1
+    sp: int = at - at % 16 - 8 * len(words)
+    sp = sp - sp % 16
+    i = 0
+    while i < len(words):
+        p.m.store(sp + 8 * i, 8, words[i])
+        i += 1
+    p.cpu.rip = mh.entry
+    p.cpu.regs[TU_RSP] = sp
+    if mh.entry_offset < 0:
+        return
+    p.cpu.regs[TU_RDI] = len(argv)
+    p.cpu.regs[TU_RSI] = sp + 8
+    p.cpu.regs[TU_RDX] = sp + 8 * (len(argv) + 2)
+    p.cpu.regs[TU_RCX] = sp + 8 * (len(argv) + len(envp) + 3)
+    # The return address leaves rsp + 8 aligned to 16 at entry, as after a call.
+    sp -= 24
+    p.m.store(sp, 8, TU_SHIM_TEXT)
+    p.cpu.regs[TU_RSP] = sp
+
+
+def tu_darwin_load_slice(d: TuDarwin, p: TuProc, data: int, size: int, argv: list[str], envp: list[str], execfn: str) -> None:
+    mh: TuMacho = tu_macho_parse(data, size)
+    if mh.error != "":
+        d.error = mh.error
+        return
+    if mh.cputype == TU_CPU_ARM64:
+        d.error = "ARM64 Mach-O guests are not supported"
+        return
+    d.error = tu_darwin_check(mh)
+    if d.error != "":
+        return
+    fixups: TuFixups = tu_fixups(mh, data, size)
+    if fixups.error != "":
+        d.error = fixups.error
+        return
+    # Position independent or not, the image stays at its own addresses.
+    d.error = tu_macho_map(mh, data, size, p.m, 0)
+    if d.error != "":
+        return
+    if mh.dylinker != "":
+        d.error = d.shim.map(p.m)
+        if d.error != "":
+            return
+        tu_darwin_bind(d, mh, p.m, fixups)
+        if d.error != "":
+            return
+    elif len(fixups.binds) > 0 or len(fixups.write_addr) > 0:
+        d.error = "fixups in a program without a dynamic linker"
+        return
+    tu_darwin_stack(d, p, mh, argv, envp, execfn)
+
+
+def tu_darwin_load(p: TuProc, data: int, size: int, argv: list[str], envp: list[str], execfn: str) -> TuDarwin:
+    """Load the Mach-O or universal file in the host block `data` into the empty address space of
+    `p`, whose mounts must be set up already."""
+    d: TuDarwin = TuDarwin()
+    fat: TuFat = tu_fat_parse(data, size)
+    if fat.error != "":
+        d.error = fat.error
+        return d
+    at: int = tu_fat_pick(fat, TU_CPU_X86_64)
+    if at < 0:
+        if tu_fat_pick(fat, TU_CPU_ARM64) >= 0:
+            d.error = "ARM64 Mach-O guests are not supported"
+        else:
+            d.error = "no x86-64 code in this file"
+        return d
+    s: TuFatSlice = fat.slices[at]
+    tu_darwin_load_slice(d, p, data + s.offset, s.size, argv, envp, execfn)
+    return d
+
+
+def tu_darwin_stop(p: TuProc, text: str, status: int) -> None:
+    tu_diag(text)
+    p.exited = True
+    p.exit_code = status
+
+
+def tu_darwin_trap(d: TuDarwin, p: TuProc) -> None:
+    """A `syscall` instruction: a function of the shim, or a system call of the program."""
+    stub: int = d.shim.stub_at(p.cpu.rip)
+    if stub >= 0:
+        tu_shim_call(p, d.shim, stub)
+        return
+    nr: int = p.cpu.regs[TU_RAX] & 4294967295
+    number: int = nr & 16777215
+    kind: int = nr >> 24
+    args: list[int] = [p.cpu.regs[TU_RDI], p.cpu.regs[TU_RSI], p.cpu.regs[TU_RDX], p.cpu.regs[TU_R10], p.cpu.regs[TU_R8], p.cpu.regs[TU_R9]]
+    # Class 2 is BSD (carry set and a positive errno on failure), 1 Mach, 3 machine dependent.
+    if kind == 2:
+        result: int = tu_darwin_call(p, number, args)
+        p.cpu.cf = result < 0 and result >= -4095
+        if p.cpu.cf:
+            result = -result
+        else:
+            p.cpu.regs[TU_RDX] = 0
+        p.cpu.regs[TU_RAX] = result
+    elif kind == 3 and number == 3:
+        # thread_fast_set_cthread_self: the thread pointer is in gs.
+        p.cpu.gs_base = args[0]
+        p.cpu.regs[TU_RAX] = 0
+    elif kind == 1:
+        tu_darwin_stop(p, "unsupported Mach trap " + str(number), 140)
+    elif kind == 3:
+        tu_darwin_stop(p, "unsupported machine dependent system call " + str(number), 140)
+    else:
+        tu_darwin_stop(p, "unsupported system call class in " + tu_hex(nr), 140)
+
+
+def tu_darwin_run(d: TuDarwin, p: TuProc, max_insns: int) -> int:
+    """Run the loaded program; returns the CLI exit code."""
+    calls: int = 0
+    while not p.exited:
+        # Syscalls are counted too, so a syscall loop cannot outrun the limit.
+        left: int = max_insns - max(p.cpu.insns, calls)
+        if left <= 0:
+            tu_diag("instruction limit reached, rip " + tu_hex(p.cpu.rip))
+            return 124
+        code: int = tu_run(p.cpu, p.m, min(left, TU_DARWIN_QUANTUM))
+        if code == TU_SYSCALL:
+            calls += 1
+            p.syscalls += 1
+            tu_darwin_trap(d, p)
+        elif code == TU_FAULT_PAGE:
+            tu_diag("page fault at " + tu_hex(p.cpu.fault_addr) + ", rip " + tu_hex(p.cpu.rip))
+            return 139
+        elif code == TU_FAULT_GP:
+            tu_diag("general protection fault, rip " + tu_hex(p.cpu.rip))
+            return 139
+        elif code == TU_FAULT_UNDEF:
+            tu_diag("unsupported instruction at " + tu_hex(p.cpu.rip) + ": " + p.cpu.fault_info)
+            return 132
+        elif code == TU_FAULT_DIVIDE:
+            tu_diag("divide error, rip " + tu_hex(p.cpu.rip))
+            return 136
+    return p.exit_code
+
+
+def tu_darwin_main(p: TuProc, data: int, size: int, argv: list[str], envp: list[str], path: str, max_insns: int, execute: bool, manifest: str) -> int:
+    """`run` and `check` of a Mach-O file. Releases `p` and frees `data`."""
+    d: TuDarwin = TuDarwin()
+    if manifest != "":
+        d.error = "--ffi-manifest is not available for Mach-O programs"
+    else:
+        d = tu_darwin_load(p, data, size, argv, envp, argv[0])
+    code: int = 125
+    if d.error != "":
+        tu_diag(path + ": " + d.error)
+    elif not execute:
+        code = 0
+    else:
+        code = tu_darwin_run(d, p, max_insns)
+    p.fs.release()
+    p.m.release()
+    mem.free(data)
+    return code

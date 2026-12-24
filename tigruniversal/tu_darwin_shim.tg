@@ -1,0 +1,279 @@
+"""The stand-in for Apple's libSystem: the few functions a command line program is bound to,
+written for this runtime (nothing of libSystem is shipped or emulated beyond this list).
+
+An imported function is bound to a 16 byte stub in a guest page, `mov r10, rcx; syscall; ret`.
+The address of the `syscall` identifies the function, so the stubs need no numbers of their own.
+Most functions are system calls with the C error convention (-1 and `errno`); there is no stdio,
+no allocator and no threads, and a program that imports anything else is rejected by name.
+"""
+import mem
+
+from tigruniversal.tu_types import TU_PROT_R, TU_PROT_W, TU_PROT_X, TU_RAX, TU_RDI, TU_RSI, TU_RDX, TU_R8, TU_R9, TU_R10
+from tigruniversal.tu_gmem import TuMem, tu_span, tu_user_range, tu_accessible, tu_put, tu_copy_to_guest, TU_MEM_LIMIT
+from tigruniversal.tu_vfs_errno import TU_EINVAL
+from tigruniversal.tu_vfs_sys import tu_copy_from_guest
+from tigruniversal.tu_linux import TuProc, tu_diag, tu_hex, tu_sys_getrandom
+from tigruniversal.tu_darwin_sys import tu_darwin_call, tu_darwin_errno, tu_darwin_tty, tu_darwin_nanosleep, tu_darwin_clock_gettime
+
+# Stubs (r-x) and the data imports and errno (rw-), far from images, mappings and the stack.
+TU_SHIM_TEXT: int = 140733193388032
+TU_SHIM_DATA: int = 140733193392128
+TU_SHIM_STUB: int = 16
+TU_SHIM_MAX: int = 256
+# Where the `syscall` of a stub leaves rip.
+TU_SHIM_AFTER: int = 5
+
+# name:code. A code below 1000 is the Darwin system call with the same arguments and results.
+TU_SHIM_FUNCTIONS: str = "__exit:1 _exit:1 _read:3 _write:4 _open:5 _close:6 _unlink:10 _chdir:12 _fchdir:13 _getpid:20 _getuid:24 _geteuid:25 _access:33 _getppid:39 _dup:41 _getegid:43 _getgid:47 _ioctl:54 _umask:60 _munmap:73 _mprotect:74 _madvise:75 _dup2:90 _fcntl:92 _fsync:95 _gettimeofday:116 _readv:120 _writev:121 _rename:128 _mkdir:136 _rmdir:137 _pread:153 _pwrite:154 _mmap:197 _lseek:199 _truncate:200 _ftruncate:201 _stat$INODE64:338 _fstat$INODE64:339 _lstat$INODE64:340 _openat:463 _fstatat$INODE64:470 _unlinkat:472 _mkdirat:475 _getentropy:500 ___error:1000 _isatty:1001 _nanosleep:1002 _clock_gettime:1003 _getcwd:1004 _strlen:1005 _memcpy:1006 _memmove:1006 _memset:1007 _bzero:1008 ___bzero:1008 _memcmp:1009 _abort:1010 ___stack_chk_fail:1011 dyld_stub_binder:1012 _arc4random_buf:1013"
+# The return address of main: exit with its result.
+TU_SHIM_RETURN: int = 1014
+
+
+def tu_shim_code(name: str) -> int:
+    """The code of the function imported as `name`, or -1."""
+    for suffix in ["$NOCANCEL", "$UNIX2003"]:
+        cut: int = name.find(suffix)
+        if cut > 0:
+            name = name[0:cut] + name[cut + len(suffix):len(name)]
+    for item in TU_SHIM_FUNCTIONS.split(" "):
+        at: int = item.find(":")
+        if item[0:at] == name:
+            code: int = 0
+            for c in item[at + 1:len(item)]:
+                code = code * 10 + ord(c) - 48
+            return code
+    return -1
+
+
+class TuShim:
+    """The shim of one program: one stub per distinct function."""
+
+    codes: list[int]
+    names: list[str]
+
+    def __init__(self) -> None:
+        self.codes = []
+        self.names = []
+
+    def map(self, m: TuMem) -> str:
+        """Map both pages; "" or an error. The first stub is the return address of `main`."""
+        if not m.map(TU_SHIM_TEXT, 4096, TU_PROT_R | TU_PROT_X) or not m.map(TU_SHIM_DATA, 4096, TU_PROT_R | TU_PROT_W):
+            return "cannot map the libSystem shim (does the image overlap it?)"
+        # mov rdi, rax; nop; nop; syscall; ud2
+        code: list[int] = [72, 137, 199, 144, 144, 15, 5, 15, 11]
+        self.put_stub(m, 0, code)
+        self.codes.append(TU_SHIM_RETURN)
+        self.names.append("")
+        return ""
+
+    def put_stub(self, m: TuMem, index: int, code: list[int]) -> None:
+        block: int = mem.alloc(TU_SHIM_STUB)
+        i: int = 0
+        while i < TU_SHIM_STUB:
+            b: int = 204
+            if i < len(code):
+                b = code[i]
+            mem.write_u8(block + i, b)
+            i += 1
+        tu_copy_to_guest(m, TU_SHIM_TEXT + index * TU_SHIM_STUB, block, TU_SHIM_STUB)
+        mem.free(block)
+
+    def function(self, m: TuMem, name: str) -> int:
+        """The guest address of the function `name`, or 0 when the shim has no such function."""
+        code: int = tu_shim_code(name)
+        if code < 0:
+            return 0
+        i: int = 1
+        while i < len(self.codes):
+            if self.names[i] == name:
+                return TU_SHIM_TEXT + i * TU_SHIM_STUB
+            i += 1
+        if len(self.codes) >= TU_SHIM_MAX:
+            return 0
+        # mov r10, rcx (the 4th argument, which `syscall` overwrites); syscall; ret
+        stub: list[int] = [73, 137, 202, 15, 5, 195]
+        if code == 1012:
+            stub = [144, 144, 144, 15, 5, 15, 11]
+        self.put_stub(m, len(self.codes), stub)
+        self.codes.append(code)
+        self.names.append(name)
+        return TU_SHIM_TEXT + (len(self.codes) - 1) * TU_SHIM_STUB
+
+    def stub_at(self, rip: int) -> int:
+        """The stub whose `syscall` left `rip`, or -1 for a system call of the program itself."""
+        off: int = rip - TU_SHIM_TEXT
+        if off < 0 or off >= len(self.codes) * TU_SHIM_STUB:
+            return -1
+        index: int = off // TU_SHIM_STUB
+        after: int = off % TU_SHIM_STUB
+        # The return stub has its `syscall` two bytes later.
+        if index == 0:
+            if after != 7:
+                return -1
+        elif after != TU_SHIM_AFTER:
+            return -1
+        return index
+
+
+def tu_shim_data(m: TuMem, name: str, cookie: int) -> int:
+    """The guest address of an imported variable, or 0."""
+    if name == "___stack_chk_guard":
+        m.store(TU_SHIM_DATA + 8, 8, cookie)
+        return TU_SHIM_DATA + 8
+    return 0
+
+
+def tu_shim_crash(p: TuProc, name: str, addr: int) -> None:
+    """A bad pointer handed to a library function: the program would segfault inside it."""
+    tu_diag("page fault at " + tu_hex(addr) + " in " + name)
+    p.exited = True
+    p.exit_code = 139
+
+
+def tu_shim_set(p: TuProc, addr: int, value: int, count: int) -> bool:
+    if count < 0 or count > TU_MEM_LIMIT or not tu_accessible(p.m, addr, count, TU_PROT_W):
+        return False
+    done: int = 0
+    while done < count:
+        take: int = min(tu_span(p.m, addr + done, TU_PROT_W), count - done)
+        mem.fill(p.m.host_of(addr + done, TU_PROT_W), value, take)
+        done += take
+    return True
+
+
+def tu_shim_move(p: TuProc, to: int, source: int, count: int) -> bool:
+    """memmove: chunks are taken from the end that the copy does not overwrite first."""
+    if count < 0 or count > TU_MEM_LIMIT or not tu_accessible(p.m, source, count, TU_PROT_R) or not tu_accessible(p.m, to, count, TU_PROT_W):
+        return False
+    block: int = mem.alloc(65536)
+    done: int = 0
+    while done < count:
+        take: int = min(count - done, 65536)
+        at: int = done
+        if to > source:
+            at = count - done - take
+        tu_copy_from_guest(p.m, block, source + at, take)
+        tu_copy_to_guest(p.m, to + at, block, take)
+        done += take
+    mem.free(block)
+    return True
+
+
+def tu_shim_compare(p: TuProc, a: int, b: int, count: int, out: list[int]) -> bool:
+    i: int = 0
+    while i < count:
+        if tu_span(p.m, a + i, TU_PROT_R) == 0 or tu_span(p.m, b + i, TU_PROT_R) == 0:
+            return False
+        x: int = p.m.load(a + i, 1)
+        y: int = p.m.load(b + i, 1)
+        if x != y:
+            out[0] = x - y
+            return True
+        i += 1
+    return True
+
+
+def tu_shim_length(p: TuProc, addr: int, out: list[int]) -> bool:
+    n: int = 0
+    while tu_user_range(addr + n, 1) and tu_span(p.m, addr + n, TU_PROT_R) > 0:
+        if p.m.load(addr + n, 1) == 0:
+            out[0] = n
+            return True
+        n += 1
+    return False
+
+
+def tu_shim_call(p: TuProc, shim: TuShim, index: int) -> None:
+    """Run the function of stub `index`: arguments in the registers, result in rax."""
+    code: int = shim.codes[index]
+    a0: int = p.cpu.regs[TU_RDI]
+    a1: int = p.cpu.regs[TU_RSI]
+    a2: int = p.cpu.regs[TU_RDX]
+    a: list[int] = [a0, a1, a2, p.cpu.regs[TU_R10], p.cpu.regs[TU_R8], p.cpu.regs[TU_R9]]
+    result: int = 0
+    out: list[int] = [0]
+    if code < 1000:
+        result = tu_darwin_call(p, code, a)
+    elif code == 1000:
+        p.cpu.regs[TU_RAX] = TU_SHIM_DATA
+        return
+    elif code == 1001:
+        size: list[int] = [0, 0]
+        result = tu_darwin_tty(p, a0 & 4294967295, size)
+        if result == 0:
+            p.cpu.regs[TU_RAX] = 1
+            return
+        p.m.store(TU_SHIM_DATA, 4, tu_darwin_errno(-result))
+        p.cpu.regs[TU_RAX] = 0
+        return
+    elif code == 1002:
+        result = tu_darwin_nanosleep(p, a0)
+        if result < 0:
+            result = -tu_darwin_errno(-result)
+    elif code == 1003:
+        result = tu_darwin_clock_gettime(p, a0 & 4294967295, a1)
+        if result < 0:
+            result = -tu_darwin_errno(-result)
+    elif code == 1004:
+        # getcwd(NULL, ...) would have to allocate.
+        r: int = -TU_EINVAL
+        if a0 != 0:
+            r = p.fs.getcwd(p.m, a0, a1)
+        if r < 0:
+            p.m.store(TU_SHIM_DATA, 4, tu_darwin_errno(-r))
+            p.cpu.regs[TU_RAX] = 0
+        else:
+            p.cpu.regs[TU_RAX] = a0
+        return
+    elif code == 1005:
+        if not tu_shim_length(p, a0, out):
+            tu_shim_crash(p, "strlen", a0)
+        p.cpu.regs[TU_RAX] = out[0]
+        return
+    elif code == 1006:
+        if not tu_shim_move(p, a0, a1, a2):
+            tu_shim_crash(p, "memcpy", a0)
+        p.cpu.regs[TU_RAX] = a0
+        return
+    elif code == 1007:
+        if not tu_shim_set(p, a0, a1 & 255, a2):
+            tu_shim_crash(p, "memset", a0)
+        p.cpu.regs[TU_RAX] = a0
+        return
+    elif code == 1008:
+        if not tu_shim_set(p, a0, 0, a1):
+            tu_shim_crash(p, "bzero", a0)
+        return
+    elif code == 1009:
+        if not tu_shim_compare(p, a0, a1, a2, out):
+            tu_shim_crash(p, "memcmp", a0)
+        p.cpu.regs[TU_RAX] = out[0]
+        return
+    elif code == 1010 or code == 1011 or code == 1012:
+        # SIGABRT.
+        if code == 1010:
+            tu_diag("abort() called")
+        elif code == 1011:
+            tu_diag("stack smashing detected")
+        else:
+            tu_diag("dyld_stub_binder called: a lazy symbol was left unbound")
+        p.exited = True
+        p.exit_code = 134
+        return
+    elif code == 1013:
+        done: int = 0
+        while done < a1:
+            got: int = tu_sys_getrandom(p, a0 + done, a1 - done, 0)
+            if got <= 0:
+                tu_shim_crash(p, "arc4random_buf", a0 + done)
+                return
+            done += got
+        return
+    else:
+        p.exited = True
+        p.exit_code = a0 & 255
+        return
+    if result < 0 and result >= -4095:
+        p.m.store(TU_SHIM_DATA, 4, -result)
+        result = -1
+    p.cpu.regs[TU_RAX] = result

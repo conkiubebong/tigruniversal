@@ -1,0 +1,436 @@
+"""Darwin x86-64 BSD system calls, translated onto the process state, VFS and host layer that the
+Linux guest uses (`TuProc`).
+
+`tu_darwin_call` takes Darwin numbers, flags and structures and returns the result, or the
+negated Darwin errno. Calls that are not listed fail with ENOSYS and a diagnostic naming them.
+Numbers and layouts are the public Darwin interface; the code is written for this runtime.
+"""
+import mem
+
+from tigruniversal.tu_types import TU_PROT_R, TU_PROT_W
+from tigruniversal.tu_gmem import TuMem, tu_accessible, tu_user_range, tu_put, tu_put_words, tu_get_words, TU_MEM_LIMIT, TU_PAGE
+from tigruniversal.tu_vfs_errno import TU_EBADF, TU_EFAULT, TU_EINVAL, TU_ENOTTY, TU_EPIPE, TU_ENOSYS
+from tigruniversal.tu_vfs_fd import TuFile, TU_F_STREAM, TU_DEADLOCK
+from tigruniversal.tu_vfs_sys import TU_AT_FDCWD
+from tigruniversal.tu_linux import TuProc, tu_report, tu_diag, tu_clock_ns, tu_timespec_ns, tu_sys_clock_nanosleep, tu_sys_mmap, tu_sys_munmap, tu_sys_mprotect, tu_sys_getrandom
+from tigruniversal.tu_host import host_realtime_ns, host_terminal_size
+
+# Darwin errno values that differ from the Linux ones used inside the runtime.
+TU_DARWIN_EINVAL: int = 22
+TU_DARWIN_ENOSYS: int = 78
+
+TU_DARWIN_AT_FDCWD: int = -2
+
+# Number:name of the BSD calls a diagnostic may have to name.
+TU_DARWIN_NAMES: str = "0:syscall 1:exit 2:fork 3:read 4:write 5:open 6:close 7:wait4 9:link 10:unlink 12:chdir 13:fchdir 14:mknod 15:chmod 16:chown 18:getfsstat 20:getpid 23:setuid 24:getuid 25:geteuid 26:ptrace 27:recvmsg 28:sendmsg 29:recvfrom 30:accept 31:getpeername 32:getsockname 33:access 34:chflags 35:fchflags 36:sync 37:kill 39:getppid 41:dup 42:pipe 43:getegid 46:sigaction 47:getgid 48:sigprocmask 49:getlogin 50:setlogin 51:acct 52:sigpending 53:sigaltstack 54:ioctl 55:reboot 56:revoke 57:symlink 58:readlink 59:execve 60:umask 61:chroot 65:msync 66:vfork 73:munmap 74:mprotect 75:madvise 78:mincore 79:getgroups 80:setgroups 81:getpgrp 82:setpgid 83:setitimer 86:getitimer 89:getdtablesize 90:dup2 92:fcntl 93:select 95:fsync 96:setpriority 97:socket 98:connect 100:getpriority 104:bind 105:setsockopt 106:listen 111:sigsuspend 116:gettimeofday 117:getrusage 118:getsockopt 120:readv 121:writev 122:settimeofday 123:fchown 124:fchmod 126:setreuid 127:setregid 128:rename 131:flock 132:mkfifo 133:sendto 134:shutdown 135:socketpair 136:mkdir 137:rmdir 138:utimes 139:futimes 147:setsid 153:pread 154:pwrite 181:setgid 182:setegid 183:seteuid 194:getrlimit 195:setrlimit 197:mmap 199:lseek 200:truncate 201:ftruncate 202:sysctl 203:mlock 204:munlock 220:getattrlist 230:poll 266:shm_open 327:issetugid 328:__pthread_kill 329:__pthread_sigmask 330:__sigwait 334:__semwait_signal 336:proc_info 338:stat64 339:fstat64 340:lstat64 344:getdirentries64 345:statfs64 346:fstatfs64 360:bsdthread_create 361:bsdthread_terminate 362:kqueue 363:kevent 366:bsdthread_register 367:workq_open 369:kevent64 372:thread_selfid 396:read_nocancel 397:write_nocancel 398:open_nocancel 399:close_nocancel 463:openat 464:openat_nocancel 465:renameat 466:faccessat 470:fstatat64 472:unlinkat 473:readlinkat 475:mkdirat 500:getentropy 515:ulock_wait 516:ulock_wake"
+
+
+def tu_darwin_name(nr: int) -> str:
+    for item in TU_DARWIN_NAMES.split(" "):
+        at: int = item.find(":")
+        if item[0:at] == str(nr):
+            return item[at + 1:len(item)]
+    return "number " + str(nr)
+
+
+def tu_darwin_errno(linux: int) -> int:
+    """The Darwin value of an errno the VFS and host layer report (Linux numbering)."""
+    # EDEADLK, EAGAIN and everything from ENAMETOOLONG up were renumbered.
+    if linux == 11:
+        return 35
+    if linux == 35:
+        return 11
+    if linux == 36:
+        return 63
+    if linux == 38:
+        return TU_DARWIN_ENOSYS
+    if linux == 39:
+        return 66
+    if linux == 40:
+        return 62
+    if linux == 95:
+        return 102
+    if linux == 110:
+        return 60
+    return linux
+
+
+def tu_darwin_fail(linux: int) -> int:
+    return -tu_darwin_errno(linux)
+
+
+def tu_int32(v: int) -> int:
+    """A C `int` argument, signed."""
+    return ((v & 4294967295) ^ 2147483648) - 2147483648
+
+
+def tu_darwin_dirfd(v: int) -> int:
+    fd: int = tu_int32(v)
+    if fd == TU_DARWIN_AT_FDCWD:
+        return TU_AT_FDCWD
+    return fd
+
+
+# --------------------------------------------------------------------- flags ---
+
+def tu_darwin_open_flags(flags: int) -> int:
+    """The Linux open flags of Darwin ones, or -1 for flags that cannot be honoured."""
+    # O_ASYNC 0x40, O_SYNC 0x80, O_NOCTTY 0x20000 and O_DSYNC 0x400000 change nothing here.
+    ignored: int = 64 | 128 | 131072 | 4194304
+    known: int = 3 | 4 | 8 | 256 | 512 | 1024 | 2048 | 1048576 | 16777216 | ignored
+    if (flags & ~known) != 0 or (flags & 3) == 3:
+        return -1
+    out: int = flags & 3
+    if (flags & 4) != 0:
+        out = out | 2048
+    if (flags & 8) != 0:
+        out = out | 1024
+    if (flags & 256) != 0:
+        out = out | 131072
+    if (flags & 512) != 0:
+        out = out | 64
+    if (flags & 1024) != 0:
+        out = out | 512
+    if (flags & 2048) != 0:
+        out = out | 128
+    if (flags & 1048576) != 0:
+        out = out | 65536
+    if (flags & 16777216) != 0:
+        out = out | 524288
+    return out
+
+
+def tu_darwin_status_flags(linux: int) -> int:
+    """F_GETFL: access mode, O_NONBLOCK and O_APPEND."""
+    out: int = linux & 3
+    if (linux & 2048) != 0:
+        out = out | 4
+    if (linux & 1024) != 0:
+        out = out | 8
+    return out
+
+
+# ---------------------------------------------------------------------- stat ---
+
+def tu_darwin_stat(m: TuMem, addr: int) -> None:
+    """Rewrite the Linux `struct stat` at `addr` (just written, 144 bytes) as Darwin's 64-bit
+    inode `struct stat`, which has the same size."""
+    w: list[int] = []
+    tu_get_words(m, addr, 18, w)
+    zero: list[int] = [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]
+    tu_put_words(m, addr, zero)
+    # st_dev, st_mode, st_nlink, st_ino.
+    m.store(addr, 4, w[0])
+    m.store(addr + 4, 2, w[3])
+    m.store(addr + 6, 2, min(w[2], 65535))
+    m.store(addr + 8, 8, w[1])
+    # st_uid, st_gid, st_rdev.
+    m.store(addr + 16, 4, w[3] >> 32)
+    m.store(addr + 20, 4, w[4])
+    m.store(addr + 24, 4, w[5])
+    # Access, modification, status change and birth times (the latter as the change time).
+    i: int = 0
+    while i < 6:
+        m.store(addr + 32 + 8 * i, 8, w[9 + i])
+        i += 1
+    m.store(addr + 80, 8, w[13])
+    m.store(addr + 88, 8, w[14])
+    # st_size, st_blocks, st_blksize.
+    m.store(addr + 96, 8, w[6])
+    m.store(addr + 104, 8, w[8])
+    m.store(addr + 112, 4, w[7])
+
+
+def tu_darwin_fstat(p: TuProc, fd: int, addr: int) -> int:
+    r: int = p.fs.fstat(p.m, fd, addr)
+    if r < 0:
+        return tu_darwin_fail(-r)
+    tu_darwin_stat(p.m, addr)
+    return 0
+
+
+def tu_darwin_fstatat(p: TuProc, dirfd: int, path: int, addr: int, nofollow: bool) -> int:
+    flags: int = 0
+    if nofollow:
+        flags = 256
+    r: int = p.fs.fstatat(p.m, dirfd, path, addr, flags)
+    if r < 0:
+        return tu_darwin_fail(-r)
+    tu_darwin_stat(p.m, addr)
+    return 0
+
+
+# ----------------------------------------------------------------- individual ---
+
+def tu_darwin_open(p: TuProc, dirfd: int, path: int, flags: int) -> int:
+    linux: int = tu_darwin_open_flags(flags & 4294967295)
+    if linux < 0:
+        tu_report(p, 100005, "unsupported Darwin open flags " + str(flags & 4294967295))
+        return -TU_DARWIN_EINVAL
+    return p.fs.open(p.m, dirfd, path, linux)
+
+
+def tu_darwin_mmap(p: TuProc, addr: int, length: int, prot: int, flags: int, fd: int, offset: int) -> int:
+    # MAP_SHARED 1, MAP_PRIVATE 2, MAP_FIXED 0x10, MAP_ANON 0x1000. MAP_NORESERVE,
+    # MAP_HASSEMAPHORE, MAP_NOCACHE and MAP_JIT are accepted and change nothing.
+    if (flags & ~(1 | 2 | 16 | 64 | 512 | 1024 | 2048 | 4096)) != 0 or (flags & 3) == 0 or (flags & 3) == 3:
+        return -TU_EINVAL
+    linux: int = flags & (3 | 16)
+    if (flags & 4096) != 0:
+        # An anonymous mapping may carry a Mach VM tag in `fd`.
+        linux = linux | 32
+        fd = -1
+    return tu_sys_mmap(p, addr, length, prot, linux, fd, offset)
+
+
+def tu_darwin_fcntl(p: TuProc, fd: int, command: int, argument: int) -> int:
+    # F_DUPFD 0, F_GETFD 1, F_SETFD 2, F_GETFL 3, F_SETFL 4, F_DUPFD_CLOEXEC 67.
+    if command == 0 or command == 1 or command == 2:
+        return p.fs.fcntl(p.m, fd, command, argument)
+    if command == 67:
+        return p.fs.fcntl(p.m, fd, 1030, argument)
+    if command == 3:
+        r: int = p.fs.fcntl(p.m, fd, 3, 0)
+        if r < 0:
+            return r
+        return tu_darwin_status_flags(r)
+    if command == 4:
+        change: int = 0
+        if (argument & 4) != 0:
+            change = change | 2048
+        if (argument & 8) != 0:
+            change = change | 1024
+        return p.fs.fcntl(p.m, fd, 4, change)
+    tu_report(p, 100092, "unsupported Darwin fcntl command " + str(command))
+    return -TU_EINVAL
+
+
+def tu_darwin_tty(p: TuProc, fd: int, size: list[int]) -> int:
+    if not p.fs.fds.open(fd):
+        return -TU_EBADF
+    f: TuFile = p.fs.fds.get(fd)
+    if f.kind != TU_F_STREAM or host_terminal_size(f.handle, size) < 0:
+        return -TU_ENOTTY
+    return 0
+
+
+def tu_darwin_ioctl(p: TuProc, fd: int, request: int, addr: int) -> int:
+    size: list[int] = [0, 0]
+    # TIOCGWINSZ 0x40087468, TIOCGETA 0x40487413 (what tcgetattr and isatty ask).
+    if request == 1074295912 or request == 1078490131:
+        r: int = tu_darwin_tty(p, fd, size)
+        if r < 0:
+            return r
+        length: int = 8
+        if request == 1078490131:
+            length = 72
+        if not tu_accessible(p.m, addr, length, TU_PROT_W):
+            return -TU_EFAULT
+        i: int = 0
+        while i < length:
+            p.m.store(addr + i, 1, 0)
+            i += 1
+        if request == 1074295912:
+            tu_put(p.m, addr, 4, size[0] | (size[1] << 16))
+        return 0
+    tu_report(p, 100054, "unsupported Darwin ioctl " + str(request))
+    return -TU_ENOTTY
+
+
+def tu_darwin_gettimeofday(p: TuProc, addr: int) -> int:
+    if addr == 0:
+        return 0
+    ns: int = host_realtime_ns()
+    words: list[int] = [ns // 1000000000, ns % 1000000000 // 1000]
+    if not tu_put_words(p.m, addr, words):
+        return -TU_EFAULT
+    return 0
+
+
+def tu_darwin_clock_gettime(p: TuProc, clock: int, addr: int) -> int:
+    # CLOCK_REALTIME 0, MONOTONIC_RAW 4/5, MONOTONIC 6, UPTIME_RAW 8/9, CPU time 12 and 16.
+    linux: int = -1
+    if clock == 0:
+        linux = 0
+    elif clock == 4 or clock == 5 or clock == 6 or clock == 8 or clock == 9:
+        linux = 1
+    elif clock == 12 or clock == 16:
+        linux = 2
+    if linux < 0:
+        return -TU_EINVAL
+    ns: int = tu_clock_ns(linux)
+    words: list[int] = [ns // 1000000000, ns % 1000000000]
+    if not tu_put_words(p.m, addr, words):
+        return -TU_EFAULT
+    return 0
+
+
+def tu_darwin_nanosleep(p: TuProc, request: int) -> int:
+    return tu_sys_clock_nanosleep(p, 1, 0, request)
+
+
+def tu_darwin_getrlimit(p: TuProc, resource: int, addr: int) -> int:
+    # The POSIX flag 0x1000 may be set. RLIMIT_STACK 3, RLIMIT_NOFILE 8.
+    resource = resource & ~4096
+    if resource < 0 or resource > 8:
+        return -TU_EINVAL
+    infinity: int = 9223372036854775807
+    values: list[int] = [infinity, infinity]
+    if resource == 3:
+        values[0] = 8388608
+    elif resource == 8:
+        values[0] = 1024
+        values[1] = 1024
+    if not tu_put_words(p.m, addr, values):
+        return -TU_EFAULT
+    return 0
+
+
+# ------------------------------------------------------------------ dispatch ---
+
+def tu_darwin_files(p: TuProc, nr: int, a: list[int]) -> int:
+    """Descriptor and path calls; TU_DEADLOCK - 1 for a number this does not know. Errors are
+    Linux errno values here (`tu_darwin_call` renumbers them)."""
+    fd: int = a[0] & 4294967295
+    cwd: int = TU_AT_FDCWD
+    # The second of each pair is the variant that is no cancellation point.
+    if nr == 3 or nr == 396:
+        return p.fs.read(p.m, fd, a[1], a[2])
+    if nr == 4 or nr == 397:
+        return p.fs.write(p.m, fd, a[1], a[2])
+    if nr == 5 or nr == 398:
+        return tu_darwin_open(p, cwd, a[0], a[1])
+    if nr == 463 or nr == 464:
+        return tu_darwin_open(p, tu_darwin_dirfd(a[0]), a[1], a[2])
+    if nr == 6 or nr == 399:
+        return p.fs.fds.close(fd)
+    if nr == 10:
+        return p.fs.unlink(p.m, cwd, a[0], 0)
+    if nr == 12:
+        return p.fs.chdir(p.m, a[0])
+    if nr == 13:
+        return p.fs.fchdir(fd)
+    if nr == 33:
+        return p.fs.access(p.m, cwd, a[0], a[1] & 4294967295)
+    if nr == 41:
+        return p.fs.dup(fd)
+    if nr == 54:
+        return tu_darwin_ioctl(p, fd, a[1] & 4294967295, a[2])
+    if nr == 90:
+        return p.fs.dup3(fd, a[1] & 4294967295, 0, False)
+    if nr == 92 or nr == 406:
+        return tu_darwin_fcntl(p, fd, a[1] & 4294967295, a[2])
+    if nr == 95 or nr == 408:
+        return p.fs.fsync(fd)
+    if nr == 120:
+        return p.fs.readv(p.m, fd, a[1], a[2])
+    if nr == 121:
+        return p.fs.writev(p.m, fd, a[1], a[2])
+    if nr == 128:
+        return p.fs.rename(p.m, cwd, a[0], cwd, a[1], 0)
+    if nr == 136:
+        return p.fs.mkdir(p.m, cwd, a[0])
+    if nr == 137:
+        # AT_REMOVEDIR.
+        return p.fs.unlink(p.m, cwd, a[0], 512)
+    if nr == 153:
+        return p.fs.positioned(p.m, fd, a[1], a[2], a[3], False)
+    if nr == 154:
+        return p.fs.positioned(p.m, fd, a[1], a[2], a[3], True)
+    if nr == 199:
+        # SEEK_HOLE and SEEK_DATA are not supported.
+        return p.fs.lseek(fd, a[1], a[2] & 4294967295)
+    if nr == 200:
+        return p.fs.truncate(p.m, a[0], a[1])
+    if nr == 201:
+        return p.fs.ftruncate(fd, a[1])
+    if nr == 465:
+        return p.fs.rename(p.m, tu_darwin_dirfd(a[0]), a[1], tu_darwin_dirfd(a[2]), a[3], 0)
+    if nr == 472:
+        # Darwin's AT_REMOVEDIR is 0x80.
+        if (a[2] & ~128) != 0:
+            return -TU_EINVAL
+        remove: int = 0
+        if (a[2] & 128) != 0:
+            remove = 512
+        return p.fs.unlink(p.m, tu_darwin_dirfd(a[0]), a[1], remove)
+    if nr == 475:
+        return p.fs.mkdir(p.m, tu_darwin_dirfd(a[0]), a[1])
+    return TU_DEADLOCK - 1
+
+
+def tu_darwin_call(p: TuProc, nr: int, a: list[int]) -> int:
+    """BSD system call `nr` with six arguments: its result, or -(Darwin errno). `exit` sets
+    `p.exited`."""
+    fd: int = a[0] & 4294967295
+    if nr == 1:
+        p.exited = True
+        p.exit_code = a[0] & 255
+        return 0
+    # These return Darwin error values themselves.
+    if nr == 338:
+        return tu_darwin_fstatat(p, TU_AT_FDCWD, a[0], a[1], False)
+    if nr == 339:
+        return tu_darwin_fstat(p, fd, a[1])
+    if nr == 340:
+        return tu_darwin_fstatat(p, TU_AT_FDCWD, a[0], a[1], True)
+    if nr == 470:
+        # AT_SYMLINK_NOFOLLOW is 0x20.
+        if (a[3] & ~32) != 0:
+            return -TU_DARWIN_EINVAL
+        return tu_darwin_fstatat(p, tu_darwin_dirfd(a[0]), a[1], a[2], (a[3] & 32) != 0)
+    r: int = 0
+    if nr == 20:
+        return p.pid
+    elif nr == 39:
+        return p.ppid
+    elif nr == 24 or nr == 25 or nr == 43 or nr == 47:
+        # getuid, geteuid, getegid, getgid.
+        return 1000
+    elif nr == 327:
+        return 0
+    elif nr == 372:
+        return p.tid
+    elif nr == 60:
+        # umask: files always show mode 0644 or 0755.
+        return 18
+    elif nr == 73:
+        r = tu_sys_munmap(p, a[0], a[1])
+    elif nr == 74:
+        r = tu_sys_mprotect(p, a[0], a[1], a[2] & 4294967295)
+    elif nr == 65 or nr == 75:
+        # msync and madvise: there is no write back, and no advice has a visible effect.
+        if a[0] % TU_PAGE != 0 or a[1] < 0:
+            r = -TU_EINVAL
+    elif nr == 116:
+        r = tu_darwin_gettimeofday(p, a[0])
+    elif nr == 194:
+        r = tu_darwin_getrlimit(p, a[0] & 4294967295, a[1])
+    elif nr == 197:
+        r = tu_darwin_mmap(p, a[0], a[1], a[2] & 4294967295, a[3] & 4294967295, tu_int32(a[4]), a[5])
+    elif nr == 500:
+        if a[1] < 0 or a[1] > 256:
+            r = -TU_EINVAL
+        else:
+            r = tu_sys_getrandom(p, a[0], a[1], 0)
+            if r > 0:
+                r = 0
+    else:
+        r = tu_darwin_files(p, nr, a)
+        if r == TU_DEADLOCK - 1:
+            r = -TU_ENOSYS
+            tu_report(p, 100000 + nr, "unsupported Darwin syscall " + tu_darwin_name(nr) + " (" + str(nr) + ")")
+    if r == TU_DEADLOCK:
+        # One thread and no other process: nothing can ever complete the call.
+        tu_diag("blocking operation with no other process never returns; stopping")
+        p.exited = True
+        p.exit_code = 124
+        return 0
+    if r == -TU_EPIPE:
+        # SIGPIPE: no handler can be installed, so the default action applies.
+        tu_diag("killed by signal 13")
+        p.exited = True
+        p.exit_code = 141
+    if r < 0 and r >= -4095:
+        return tu_darwin_fail(-r)
+    return r
