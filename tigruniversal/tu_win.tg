@@ -573,7 +573,7 @@ def tw_abort(w: TuWin) -> None:
         tw_call(w, handler, 22, 0, 0, 0)
     if w.exited:
         return
-    tw_write_stderr(w, "\nThis application has requested the Runtime to terminate it in an unusual way.\nPlease contact the application's support team for more information.\n")
+    # msvcrt.dll writes nothing here: measured with a console program and a redirected stderr
     w.no_flush = True
     w.exited = True
     w.exit_code = 3

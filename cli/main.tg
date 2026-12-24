@@ -33,7 +33,7 @@ def tu_read_error(status: int, path: str) -> str:
 
 
 def tu_usage() -> int:
-    tu_stderr("usage: tigruniversal inspect <elf|pe|macho> [--json]\n       tigruniversal check <elf>\n       tigruniversal run [--engine interp|dbt] [--net] [--max-insns N] [--env K=V]... [--mount GUEST=HOST]... [--mount-rw GUEST=HOST]... [--ffi-manifest PATH] <elf> [guest args...]\n       tigruniversal test --suite smoke --json\n")
+    tu_stderr("usage: tigruniversal inspect <elf|pe|macho> [--json]\n       tigruniversal check <elf|exe>\n       tigruniversal run [--engine interp|dbt] [--net] [--max-insns N] [--env K=V]... [--mount GUEST=HOST]... [--mount-rw GUEST=HOST]... [--ffi-manifest PATH] <elf|exe> [guest args...]\n       tigruniversal test --suite smoke --json\n")
     return 2
 
 
@@ -189,7 +189,11 @@ def tu_cmd_run(path: str, guest_args: list[str], env: list[str], mounts: list[st
         tu_diag(tu_read_error(f.status, path))
         return 125
     if f.size >= 2 and mem.read_u16(f.data) == 0x5A4D:
-        code_pe: int = tu_win_run(path, f.data, f.size, guest_args, env, mounts, writable, max_insns, engine, execute)
+        code_pe: int = 125
+        if manifest != "":
+            tu_diag("--ffi-manifest is for Linux guests")
+        else:
+            code_pe = tu_win_run(path, f.data, f.size, guest_args, env, mounts, writable, max_insns, engine, execute)
         mem.free(f.data)
         return code_pe
     # Mounts come first: a dynamic executable's interpreter is read from the guest tree.
