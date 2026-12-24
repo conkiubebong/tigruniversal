@@ -25,19 +25,18 @@ device or an Android emulator: see the test results below.
 - An Android binary's `sys.argv` starts with the program name, unlike a Linux x64 one.
 - `softfp` as on macos-arm64 below.
 
-Run on 2026-12-24 with `qemu-aarch64` 10.0.13 and the Bionic of an AOSP system image on x86-64
+Run on 2026-12-24 with DaoMai 0.2.39, `qemu-aarch64` and the Bionic of Android 14 (API 34) on x86-64
 Linux (test oracle only), guest programs as in `tests/run_cross_guests.sh`:
 
 | Suite | Passed | Note |
 |---|---|---|
-| Unit tests | 14/15 | `test_linux_abi`: 20000 `mmap`/`munmap` took 51 s against a 10 s limit (0.6 s on Windows) |
+| Unit tests | 16/17 | `test_linux_abi`: 20000 `mmap`/`munmap` took 51 s against a 10 s limit (0.6 s on Windows). `test_sandbox` checks the refusal |
 | Fixtures | 24/24 | |
-| musl guests | 39/39 | `net-tcp_threads` passed 3 of 3 alone (140 s), after exceeding 300 s once beside the unit tests |
-| glibc guests | 39/39 | |
+| musl guests | 39/39 | three needed more than the 120 s limit: `net-tcp_threads` 156 s, `fp-libc` 327 s, `fp-x87` 39 min |
+| glibc guests | 39/39 | `fp-x87` 40 min |
 
-Emulated software floating point is slow: `fp-x87` took 35 minutes. CI allows each program 120 s,
-which only the run on ARM64 hardware can show to be enough.
-
+Emulated software floating point is slow. CI allows each program 120 s, which only the run on ARM64
+hardware can show to be enough.
 ## Linux ARM64
 
 Blocked in the compiler: DaoMai 0.2.39 has no such target.
