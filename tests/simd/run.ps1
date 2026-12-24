@@ -26,10 +26,20 @@ $cases = @(
     @{ id = 'vexmap'; src = 'vexmap'; flags = '-O1 -mavx2' }
     @{ id = 'libc'; src = 'libc'; flags = '-O3 -march=x86-64-v3'; glibc = $true }
 )
+# x86 CPUs do not all give the same results, and the runtime follows Intel (translated code follows
+# the host). With another vendor on either side of a -Prebuilt comparison these are not compared:
+# DPPS, the RCP/RSQRT approximations, a gather that faults half way, and which encodings exist
+# (vexmap, skipped). CI runners are often AMD.
+$intel = $true
+if ($Prebuilt) {
+    $intel = (Test-Path "$Prebuilt\vendor") -and (Get-Content "$Prebuilt\vendor") -eq 'GenuineIntel' -and $env:PROCESSOR_IDENTIFIER -match 'GenuineIntel'
+    if (-not $intel) { "note: oracle CPU $(Get-Content "$Prebuilt\vendor" -ErrorAction SilentlyContinue), this CPU $env:PROCESSOR_IDENTIFIER" }
+}
 $failed = 0
 $run = 0
 foreach ($c in $cases) {
     if ($c.id -notlike $Only) { continue }
+    if (-not $intel -and $c.id -eq 'vexmap') { "SKIP vexmap: which encodings exist depends on the CPU vendor"; continue }
     $run++
     $base = "work\simd\$($c.id)"
     $posix = $base.Replace('\', '/')
@@ -52,6 +62,13 @@ foreach ($c in $cases) {
         $want = @(Get-Content "$base.native") -notmatch $approx
         $got = @(Get-Content "$base.tu") -notmatch $approx
         $same = ($want -join '|') -ceq ($got -join '|')
+    }
+    if (-not $intel -and -not $same) {
+        $vendor = '^dpps |rcp|rsqrt|^gather faults and resumes'
+        $want = @(Get-Content "$base.native") -notmatch $vendor
+        $got = @(Get-Content "$base.tu") -notmatch $vendor
+        $same = ($want -join '|') -ceq ($got -join '|')
+        if ($same) { "note: $($c.id) matches except for lines that depend on the CPU vendor" }
     }
     $lines = (Get-Content "$base.native").Count
     if ($same -and $code -eq 0) {

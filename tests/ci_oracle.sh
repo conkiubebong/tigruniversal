@@ -16,6 +16,9 @@ for flag in avx2 bmi2 fma; do
   grep -qw $flag /proc/cpuinfo || { echo "this CPU has no $flag: it cannot be the oracle"; exit 1; }
 done
 
+# The runtime follows Intel; tests/simd/run.ps1 leaves out what differs when this is another vendor.
+awk -F': ' '/^vendor_id/ { print $2; exit }' /proc/cpuinfo > "$out/vendor"
+
 simd() { # id source compiler flags...
   local id=$1 src=$2 cc=$3
   shift 3
