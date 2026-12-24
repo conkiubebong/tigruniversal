@@ -1,0 +1,163 @@
+"""Host threads that run translated guest code on Windows (tu_par).
+
+The Tigr runtime is single threaded: reference counts are plain increments and the exception state
+is global (tests/probes/p32_shared_refcount.tg). So `tu_host_worker`, the only Tigr code that runs
+on another thread, touches nothing but `int` locals and raw memory: no object, no string, no
+allocation, no call into code that does any of that.
+
+A worker owns a mailbox block. The program thread fills the translator context, sets the state to
+TU_BOX_GO and leaves context, TLB and code cache alone until the worker has set TU_BOX_DONE; only
+J_STOP may be written meanwhile.
+"""
+import mem
+
+from tigruniversal.tu_jit import J_REASON, J_RESUME, J_ENTRY, J_ADDR, J_NEED, J_STOP, J_TLB_R, J_TLB_RA, J_TLB_W, J_TLB_WA, J_MISS, x_jit_invoke
+from tigruniversal.tu_types import TU_PROT_W
+
+TU_HAS_THREADS: bool = True
+
+# Mailbox words.
+TU_BOX_STATE: int = 0
+TU_BOX_GO_EVENT: int = 8
+TU_BOX_DONE_EVENT: int = 16
+TU_BOX_CTX: int = 24
+TU_BOX_ENTER: int = 32
+TU_BOX_TABLE: int = 40     # [count][base, end, prot, host - base]..., ascending by base
+TU_BOX_HANDLE: int = 48
+TU_BOX_SIZE: int = 64
+
+# States.
+TU_BOX_IDLE: int = 0
+TU_BOX_GO: int = 1
+TU_BOX_DONE: int = 2
+TU_BOX_QUIT: int = 3
+
+# Loads of the state before sleeping on the event.
+TU_WORKER_SPINS: int = 20000
+
+
+@extern("C", dll="kernel32.dll")
+def CreateEventW(attributes: int, manual: i32, initial: i32, name: int) -> int:
+    pass
+
+
+@extern("C", dll="kernel32.dll")
+def SetEvent(event: int) -> i32:
+    pass
+
+
+@extern("C", dll="kernel32.dll")
+def WaitForSingleObject(handle: int, milliseconds: u32) -> u32:
+    pass
+
+
+@extern("C", dll="kernel32.dll")
+def CloseHandle(handle: int) -> i32:
+    pass
+
+
+@extern("C", dll="kernel32.dll")
+def GetActiveProcessorCount(group: u16) -> u32:
+    pass
+
+
+@callback("C")
+def tu_host_worker(box: int) -> int:
+    go: int = mem.read_i64(box + TU_BOX_GO_EVENT)
+    done: int = mem.read_i64(box + TU_BOX_DONE_EVENT)
+    ctx: int = mem.read_i64(box + TU_BOX_CTX)
+    enter: int = mem.read_i64(box + TU_BOX_ENTER)
+    spins: int = 0
+    state: int = 0
+    while True:
+        state = mem.atomic_load(box)
+        if state == TU_BOX_QUIT:
+            return 0
+        if state != TU_BOX_GO:
+            if spins < TU_WORKER_SPINS:
+                spins += 1
+            else:
+                WaitForSingleObject(go, u32(4294967295))
+            continue
+        spins = 0
+        while True:
+            x_jit_invoke(enter, ctx)
+            if mem.read_i64(ctx + J_REASON) != J_MISS or mem.read_u64(ctx + J_STOP) != 0:
+                break
+            # A TLB miss: fill the entry from the region table and go on in the same block. What
+            # the table cannot serve (a fault, or an access across pages) goes back.
+            addr: int = mem.read_i64(ctx + J_ADDR)
+            need: int = mem.read_i64(ctx + J_NEED)
+            size: int = need & 255
+            prot: int = need >> 8
+            if (addr & 4095) + size > 4096:
+                break
+            table: int = mem.read_i64(box + TU_BOX_TABLE)
+            low: int = 0
+            high: int = mem.read_i64(table)
+            while low < high:
+                mid: int = (low + high) // 2
+                if mem.read_i64(table + 8 + 32 * mid) <= addr:
+                    low = mid + 1
+                else:
+                    high = mid
+            if low == 0:
+                break
+            row: int = table + 8 + 32 * (low - 1)
+            if addr >= mem.read_i64(row + 8) or (mem.read_i64(row + 16) & prot) != prot:
+                break
+            slot: int = 8 * ((addr >> 12) & 1023)
+            tags: int = J_TLB_R
+            adds: int = J_TLB_RA
+            if (prot & TU_PROT_W) != 0:
+                tags = J_TLB_W
+                adds = J_TLB_WA
+            mem.write_u64(ctx + tags + slot, addr & -4096)
+            mem.write_u64(ctx + adds + slot, mem.read_i64(row + 24))
+            mem.write_u64(ctx + J_ENTRY, mem.read_i64(ctx + J_RESUME))
+        mem.atomic_store(box, TU_BOX_DONE)
+        SetEvent(done)
+    return 0
+
+
+def tu_thread_processors() -> int:
+    """Logical processors of this process's processor group."""
+    return int(GetActiveProcessorCount(u16(0)))
+
+
+def tu_event_new() -> int:
+    """An auto-reset event."""
+    return CreateEventW(0, i32(0), i32(0), 0)
+
+
+def tu_event_wait(event: int, milliseconds: int) -> None:
+    WaitForSingleObject(event, u32(milliseconds))
+
+
+def tu_event_close(event: int) -> None:
+    CloseHandle(event)
+
+
+def tu_box_start(done_event: int, ctx: int, enter: int) -> int:
+    """A mailbox with a running worker."""
+    box: int = mem.alloc(TU_BOX_SIZE)
+    mem.write_u64(box + TU_BOX_GO_EVENT, tu_event_new())
+    mem.write_u64(box + TU_BOX_DONE_EVENT, done_event)
+    mem.write_u64(box + TU_BOX_CTX, ctx)
+    mem.write_u64(box + TU_BOX_ENTER, enter)
+    mem.atomic_store(box, TU_BOX_IDLE)
+    mem.write_u64(box + TU_BOX_HANDLE, mem.thread_create(callback_address(tu_host_worker), box))
+    return box
+
+
+def tu_box_set(box: int, state: int) -> None:
+    mem.atomic_store(box, state)
+    SetEvent(mem.read_i64(box + TU_BOX_GO_EVENT))
+
+
+def tu_box_stop(box: int) -> None:
+    """End the worker of an idle mailbox and free it."""
+    tu_box_set(box, TU_BOX_QUIT)
+    mem.thread_join(mem.read_i64(box + TU_BOX_HANDLE))
+    CloseHandle(mem.read_i64(box + TU_BOX_GO_EVENT))
+    mem.free(box)
