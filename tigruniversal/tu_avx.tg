@@ -697,6 +697,13 @@ def v_gather(cpu: TuCpu, m: TuMem, d: TuInsn) -> int:
         segment = cpu.gs_base
     code: int = TU_OK
     i: int = 0
+    # The hardware first widens every mask element to all ones or zero; a fault shows that form.
+    while i < n:
+        fill: int = 255 if mem.read_u8(vec_mem + VEC_A + i * ew + ew - 1) >= 128 else 0
+        mem.fill(vec_mem + VEC_A + i * ew, fill, ew)
+        i += 1
+    vec_zero(VEC_A + n * ew, 32 - n * ew)
+    i = 0
     while i < n:
         if mem.read_u8(vec_mem + VEC_A + i * ew + ew - 1) >= 128:
             k: int = 0
@@ -822,7 +829,7 @@ def v_map2(cpu: TuCpu, m: TuMem, d: TuInsn) -> int:
     if op == 0x0C or op == 0x0D or op == 0x16 or op == 0x36:
         # VPERMILPS/PD by vector (data vvvv, control r/m); VPERMPS and VPERMD (indices vvvv,
         # data r/m) cross the lanes.
-        if (op == 0x16 or op == 0x36) and vl == 0:
+        if wide or (op == 0x16 or op == 0x36) and vl == 0:
             return TU_FAULT_UNDEF
         code = v_load2(cpu, m, d, bytes)
         if code != TU_OK:
@@ -843,6 +850,8 @@ def v_map2(cpu: TuCpu, m: TuMem, d: TuInsn) -> int:
                 i += 1
         return v_out(cpu, d)
     if op == 0x0E or op == 0x0F or op == 0x17:
+        if op != 0x17 and wide:
+            return TU_FAULT_UNDEF
         code = v_load1(cpu, m, d, bytes)
         if code != TU_OK:
             return code
@@ -873,6 +882,8 @@ def v_map2(cpu: TuCpu, m: TuMem, d: TuInsn) -> int:
             return TU_FAULT_UNDEF
         return v_full_move(cpu, m, d, False, True)
     if op >= 0x2C and op <= 0x2F:
+        if wide:
+            return TU_FAULT_UNDEF
         return v_maskmov(cpu, m, d, op >= 0x2E, 8 if (op & 1) != 0 else 4)
     if op == 0x8C or op == 0x8E:
         return v_maskmov(cpu, m, d, op == 0x8E, 8 if wide else 4)

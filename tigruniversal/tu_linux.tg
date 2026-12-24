@@ -2463,8 +2463,11 @@ def tu_turn(p: TuProc, max_insns: int) -> int:
                 tu_diag("general protection fault, rip " + tu_hex(p.cpu.rip))
                 fatal = tu_fault_exit(p, TU_SIGSEGV, 139)
         elif code == TU_FAULT_UNDEF:
-            tu_diag("unsupported instruction at " + tu_hex(p.cpu.rip) + ": " + p.cpu.fault_info)
-            fatal = tu_fault_exit(p, TU_SIGILL, 132)
+            x_calls += 1
+            # ILL_ILLOPN. A guest without a handler gets the diagnostic and the exit.
+            if not tu_fault_signal(p, TU_SIGILL, 2, p.cpu.rip):
+                tu_diag("unsupported instruction at " + tu_hex(p.cpu.rip) + ": " + p.cpu.fault_info)
+                fatal = tu_fault_exit(p, TU_SIGILL, 132)
         elif code == TU_FAULT_DIVIDE:
             x_calls += 1
             # FPE_INTDIV.
