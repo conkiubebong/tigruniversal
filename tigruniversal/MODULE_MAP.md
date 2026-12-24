@@ -13,6 +13,7 @@
 | Run a simple macOS x86-64 command line program | `tu_darwin_load`, `tu_darwin_run` | `tu_darwin*.tg` |
 | Run a loaded process (exit code of the guest) | `tu_run_guest` | `tu_linux.tg` |
 | Confine the runtime with the operating system | `tu_sandbox_start`, `TuSandboxSpec` | `tu_sandbox*.tg`, `*/tu_sandbox_*.tg`, `windows/tu_broker.tg` |
+| Run a Windows x64 console program ([docs/WINDOWS_GUEST.md](docs/WINDOWS_GUEST.md)) | `tu_win_run` | `tu_win*.tg` |
 | Parse ELF64 headers and segments | `tu_elf_parse`, `TuElf` | `tu_elf64.tg` |
 | Execute x86-64 instructions (integer, MMX, SSE, SSE2, x87) | `tu_step`, `tu_run`, `TuCpu` | `tu_interp.tg` |
 | Guest address space with page permissions | `TuMem` | `tu_gmem.tg` |
@@ -31,4 +32,4 @@
 None besides the Tigr compiler built-ins.
 
 ## Not supported
-Parallel execution of guest threads (they share one host thread), AF_UNIX path sockets, SSE3 and later, AVX, running PE programs, ARM64 Mach-O programs and Mach-O programs that need more than a few libSystem functions, Linux ARM64 and Android hosts. The Linux x64 host works only in `--debug` builds. The native macOS ARM64 host needs DaoMai 0.2.39 or later. Linux and macOS hosts have no `dbt`, FFI or MCP server.
+Parallel execution of guest threads (they share one host thread), AF_UNIX path sockets, SSE3 and later, AVX, ARM64 Mach-O programs and Mach-O programs that need more than a few libSystem functions, Linux ARM64 and Android hosts. The Linux x64 host works only in `--debug` builds. The native macOS ARM64 host needs DaoMai 0.2.39 or later. Linux and macOS hosts have no `dbt`, FFI or MCP server.

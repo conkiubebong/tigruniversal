@@ -1,0 +1,1248 @@
+"""The msvcrt.dll functions of a Windows guest that need no call back into the guest.
+
+Those that do (qsort, bsearch, exit, _initterm, abort, raise) are in tu_win. Text streams write
+CR LF and read LF, as on Windows. `tw_msvcrt` returns False for a function it does not implement.
+"""
+import mem
+
+from tigruniversal.tu_types import TU_PROT_R, TU_PROT_W
+from tigruniversal.tu_gmem import tu_accessible
+from tigruniversal.tu_host import host_stream_kind, host_monotonic_ns, host_realtime_ns
+from tigruniversal.tu_host_api import TU_STREAM_TERMINAL, TU_STREAM_DEVICE
+from tigruniversal.tu_win_core import TuWin, TwFile, TwHandle, tw_read, tw_write, tw_write_opt, tw_copy_in, tw_copy_out, tw_guest_copy, tw_guest_fill, tw_host_ptr, tw_get_bytes, tw_put_bytes, tw_strlen, tw_wcslen, tw_cstr, tw_utf8_len, tw_put_cstr, tw_data_alloc, tw_data_string, tw_get_error, tw_arg, tw_u32, tw_i32, tw_heap_alloc, tw_heap_free, tw_heap_realloc, tw_stop, tw_handle, TW_H_STREAM, TW_H_FILE, TW_H_NUL, TW_HANDLE_BASE, TW_EXIT_UNSUPPORTED
+from tigruniversal.tu_win_file import tw_open, tw_close, tw_io_read, tw_io_write, tw_seek, tw_delete, tw_rename, tw_resolve
+from tigruniversal.tu_win_k32 import tw_env_find
+from tigruniversal.tu_win_fmt import tw_format
+
+TW_BUFFER: int = 4096
+TW_EOF: int = -1
+TW_FILE_SIZE: int = 48
+TW_IOB_COUNT: int = 3
+
+TW_ENOENT: int = 2
+TW_EBADF: int = 9
+TW_ENOMEM: int = 12
+TW_EACCES: int = 13
+TW_EEXIST: int = 17
+TW_EINVAL: int = 22
+TW_ENOSPC: int = 28
+TW_ERANGE: int = 34
+
+# Names GetProcAddress resolves. tests/win/check_exports.ps1 keeps the list equal to the code.
+TW_MSVCRT_NAMES: str = " ___lc_codepage_func ___mb_cur_max_func __getmainargs __iob_func __lconv_init __p__acmdln __p__commode __p__environ __p__fmode __set_app_type __setusermatherr _abs64 _atoi64 _errno _exit _fileno _fseeki64 _ftelli64 _get_osfhandle _getpid _isatty _lock _onexit _read _setmode _snprintf _strdup _stricmp _strnicmp _strtoi64 _strtoui64 _time64 _unlink _unlock _vsnprintf _write abs atexit atof atoi atol atoll calloc clearerr clock fclose feof ferror fflush fgetc fgets fopen fprintf fputc fputs fread free fseek ftell fwrite getc getchar getenv isalnum isalpha iscntrl isdigit isgraph islower isprint ispunct isspace isupper isxdigit labs llabs localeconv malloc memchr memcmp memcpy memmove memset perror printf putc putchar puts rand realloc remove rename rewind setbuf setlocale setvbuf signal snprintf sprintf srand strcat strchr strcmp strcpy strcspn strdup strerror strlen strncat strncmp strncpy strnlen strpbrk strrchr strspn strstr strtod strtok strtol strtoll strtoul strtoull time tolower toupper ungetc vfprintf vprintf vsnprintf vsprintf wcslen _cexit _amsg_exit _initterm _initterm_e qsort bsearch exit abort raise "
+
+
+def tw_errno_set(w: TuWin, code: int) -> None:
+    w.m.store(w.errno_addr, 4, code)
+
+
+def tw_errno_from_last_error(w: TuWin) -> None:
+    e: int = tw_get_error(w)
+    code: int = TW_EINVAL
+    if e == 2 or e == 3 or e == 123:
+        code = TW_ENOENT
+    elif e == 5 or e == 32:
+        code = TW_EACCES
+    elif e == 80 or e == 183:
+        code = TW_EEXIST
+    elif e == 112:
+        code = TW_ENOSPC
+    elif e == 6:
+        code = TW_EBADF
+    tw_errno_set(w, code)
+
+
+def tw_ret_int(w: TuWin, value: int) -> None:
+    """A 32-bit `int` result."""
+    w.cpu.regs[0] = value & 4294967295
+
+
+def tw_ret_ptr(w: TuWin, value: int) -> None:
+    w.cpu.regs[0] = value
+
+
+def tw_ret_double(w: TuWin, value: float) -> None:
+    scratch: int = mem.alloc(8)
+    mem.write_f64(scratch, value)
+    w.cpu.xmm[0] = mem.read_i64(scratch)
+    mem.free(scratch)
+
+
+# ------------------------------------------------------------------ startup ---
+
+def tw_pointer_array(w: TuWin, items: list[str]) -> int:
+    """A NULL terminated array of guest strings in the data area."""
+    at: int = tw_data_alloc(w, 8 * (len(items) + 1))
+    i: int = 0
+    while i < len(items):
+        text: int = tw_data_string(w, items[i])
+        if at == 0 or text == 0:
+            w.error = "command line and environment are too large"
+            return 0
+        tw_write(w, at + 8 * i, 8, text)
+        i += 1
+    return at
+
+
+def tw_crt_variable(w: TuWin, name: str, value: int) -> None:
+    at: int = tw_data_alloc(w, 8)
+    tw_write(w, at, 8, value)
+    w.data_symbols[name] = at
+
+
+def tw_crt_init(w: TuWin) -> None:
+    """The C runtime's streams and variables, ready before the image is bound."""
+    w.errno_addr = tw_data_alloc(w, 4)
+    iob: int = tw_data_alloc(w, TW_FILE_SIZE * 20)
+    w.data_symbols["_iob"] = iob
+    i: int = 0
+    while i < TW_IOB_COUNT:
+        f: TwFile = TwFile(iob + TW_FILE_SIZE * i, i, True)
+        f.unbuffered = i == 2 or host_stream_kind(i) == TU_STREAM_TERMINAL
+        f.out = mem.alloc(TW_BUFFER)
+        f.inp = mem.alloc(TW_BUFFER)
+        w.files.append(f)
+        tw_write(w, f.addr + 28, 4, i)
+        i += 1
+    argv: int = tw_pointer_array(w, w.args)
+    environment: int = tw_pointer_array(w, w.env)
+    tw_crt_variable(w, "__argc", len(w.args))
+    tw_crt_variable(w, "__argv", argv)
+    tw_crt_variable(w, "_environ", environment)
+    tw_crt_variable(w, "__initenv", environment)
+    tw_crt_variable(w, "_fmode", 0)
+    tw_crt_variable(w, "_commode", 0)
+    tw_crt_variable(w, "_acmdln", w.command_line_a)
+    tw_crt_variable(w, "_wcmdln", w.command_line_w)
+    tw_crt_variable(w, "__mb_cur_max", 1)
+
+
+def tw_var(w: TuWin, name: str) -> int:
+    return w.data_symbols.get(name, 0)
+
+
+def tw_getmainargs(w: TuWin) -> None:
+    if tw_u32(w, 3) != 0:
+        for a in w.args:
+            if a.find("*") >= 0 or a.find("?") >= 0:
+                tw_stop(w, TW_EXIT_UNSUPPORTED, "unsupported Windows behaviour: wildcard expansion of argument " + a)
+                return
+    tw_write(w, tw_arg(w, 0), 4, len(w.args))
+    tw_write(w, tw_arg(w, 1), 8, tw_read(w, tw_var(w, "__argv"), 8))
+    tw_write(w, tw_arg(w, 2), 8, tw_read(w, tw_var(w, "_environ"), 8))
+    tw_ret_int(w, 0)
+
+
+def tw_localeconv(w: TuWin) -> None:
+    at: int = tw_var(w, "lconv")
+    if at == 0:
+        at = tw_data_alloc(w, 96)
+        dot: int = tw_data_string(w, ".")
+        empty: int = tw_data_string(w, "")
+        tw_write(w, at, 8, dot)
+        i: int = 1
+        while i < 10:
+            tw_write(w, at + 8 * i, 8, empty)
+            i += 1
+        tw_guest_fill(w, at + 80, 127, 8)
+        w.data_symbols["lconv"] = at
+    tw_ret_ptr(w, at)
+
+
+# ------------------------------------------------------------------ streams ---
+
+def tw_file_at(w: TuWin, addr: int) -> int:
+    """Index of the open stream at guest address `addr`; an unknown FILE ends the guest."""
+    i: int = 0
+    while i < len(w.files):
+        if w.files[i].addr == addr and not w.files[i].closed:
+            return i
+        i += 1
+    tw_stop(w, 3221225477, "invalid FILE pointer passed to the C runtime")
+    return 0
+
+
+def tw_file_fd(w: TuWin, fd: int) -> int:
+    """Index of the open stream of a descriptor, or -1."""
+    i: int = 0
+    while i < len(w.files):
+        if w.files[i].fd == fd and not w.files[i].closed:
+            return i
+        i += 1
+    return -1
+
+
+def tw_flush(w: TuWin, f: TwFile) -> bool:
+    if f.out_len == 0:
+        return True
+    n: int = f.out_len
+    f.out_len = 0
+    slot: int = tw_handle(w, TW_HANDLE_BASE + 4 * f.fd)
+    if slot < 0 or tw_io_write(w, slot, f.out, n) < 0:
+        f.failed = True
+        tw_errno_from_last_error(w)
+        return False
+    return True
+
+
+def tw_flush_all(w: TuWin) -> None:
+    for f in w.files:
+        if not f.closed:
+            tw_flush(w, f)
+
+
+def tw_buffer_out(w: TuWin, f: TwFile, block: int, count: int) -> bool:
+    """Append translated bytes to the stream's buffer, writing it out as it fills."""
+    done: int = 0
+    while done < count:
+        take: int = min(TW_BUFFER - f.out_len, count - done)
+        mem.copy(f.out + f.out_len, block + done, take)
+        f.out_len += take
+        done += take
+        if f.out_len == TW_BUFFER and not tw_flush(w, f):
+            return False
+    return True
+
+
+def tw_emit(w: TuWin, f: TwFile, data: list[u8]) -> bool:
+    """Write program output to a stream, translating LF in text mode."""
+    n: int = len(data)
+    # A fault while the text was being read has already ended the guest.
+    if w.exited:
+        return False
+    if n == 0:
+        return True
+    block: int = mem.alloc(2 * n)
+    k: int = 0
+    for b in data:
+        if int(b) == 10 and f.text:
+            mem.write_u8(block + k, 13)
+            k += 1
+        mem.write_u8(block + k, int(b))
+        k += 1
+    ok: bool = tw_buffer_out(w, f, block, k)
+    mem.free(block)
+    if f.unbuffered:
+        ok = tw_flush(w, f) and ok
+    return ok
+
+
+def tw_raw_byte(w: TuWin, f: TwFile) -> int:
+    """The next byte of the file, or -1."""
+    if f.in_pos >= f.in_len:
+        tw_flush(w, f)
+        slot: int = tw_handle(w, TW_HANDLE_BASE + 4 * f.fd)
+        got: int = -1
+        if slot >= 0:
+            got = tw_io_read(w, slot, f.inp, TW_BUFFER)
+        if got <= 0:
+            if got == 0:
+                f.eof = True
+            else:
+                f.failed = True
+                tw_errno_from_last_error(w)
+            return TW_EOF
+        f.in_pos = 0
+        f.in_len = got
+    b: int = mem.read_u8(f.inp + f.in_pos)
+    f.in_pos += 1
+    return b
+
+
+def tw_getc(w: TuWin, f: TwFile) -> int:
+    if f.ungot >= 0:
+        u: int = f.ungot
+        f.ungot = -1
+        return u
+    b: int = tw_raw_byte(w, f)
+    if not f.text:
+        return b
+    # Ctrl-Z ends a text file.
+    if b == 26:
+        f.eof = True
+        f.in_pos -= 1
+        return TW_EOF
+    if b == 13:
+        following: int = tw_raw_byte(w, f)
+        if following == 10:
+            return 10
+        if following >= 0:
+            f.in_pos -= 1
+        else:
+            f.eof = False
+    return b
+
+
+def tw_fread_bytes(w: TuWin, f: TwFile, dst: int, count: int) -> int:
+    """Up to `count` bytes into guest memory."""
+    done: int = 0
+    if not f.text and f.ungot < 0:
+        while done < count:
+            if f.in_pos >= f.in_len:
+                first: int = tw_raw_byte(w, f)
+                if first < 0:
+                    break
+                f.in_pos -= 1
+            take: int = min(f.in_len - f.in_pos, count - done)
+            if not tw_copy_out(w, dst + done, f.inp + f.in_pos, take):
+                break
+            f.in_pos += take
+            done += take
+        return done
+    while done < count:
+        c: int = tw_getc(w, f)
+        if c < 0:
+            break
+        tw_write(w, dst + done, 1, c)
+        done += 1
+    return done
+
+
+def tw_fopen(w: TuWin) -> None:
+    path: str = tw_cstr(w, tw_arg(w, 0))
+    mode: str = tw_cstr(w, tw_arg(w, 1))
+    if mode == "" or (mode[0] != "r" and mode[0] != "w" and mode[0] != "a"):
+        tw_errno_set(w, TW_EINVAL)
+        tw_ret_ptr(w, 0)
+        return
+    plus: bool = mode.find("+") >= 0
+    readable: bool = mode[0] == "r" or plus
+    writable: bool = mode[0] != "r" or plus
+    disposition: int = 3
+    if mode[0] == "w":
+        disposition = 2
+    elif mode[0] == "a":
+        disposition = 4
+    value: int = tw_open(w, path, readable, writable, disposition, False, False)
+    if value < 0:
+        tw_errno_from_last_error(w)
+        tw_ret_ptr(w, 0)
+        return
+    slot: int = tw_handle(w, value)
+    if mode[0] == "a":
+        w.handles[slot].append = True
+    text: bool = mode.find("b") < 0
+    if mode.find("b") < 0 and mode.find("t") < 0:
+        text = tw_read(w, tw_var(w, "_fmode"), 4) != 32768
+    index: int = -1
+    i: int = TW_IOB_COUNT
+    while i < len(w.files) and index < 0:
+        if w.files[i].closed:
+            index = i
+        i += 1
+    addr: int = 0
+    if index >= 0:
+        addr = w.files[index].addr
+    else:
+        addr = tw_data_alloc(w, TW_FILE_SIZE)
+    if addr == 0:
+        tw_close(w, slot)
+        tw_errno_set(w, TW_ENOMEM)
+        tw_ret_ptr(w, 0)
+        return
+    f: TwFile = TwFile(addr, slot, text)
+    f.out = mem.alloc(TW_BUFFER)
+    f.inp = mem.alloc(TW_BUFFER)
+    if index >= 0:
+        w.files[index] = f
+    else:
+        w.files.append(f)
+    tw_write(w, addr + 28, 4, slot)
+    tw_ret_ptr(w, addr)
+
+
+def tw_fclose(w: TuWin, addr: int) -> None:
+    f: TwFile = w.files[tw_file_at(w, addr)]
+    ok: bool = tw_flush(w, f)
+    slot: int = tw_handle(w, TW_HANDLE_BASE + 4 * f.fd)
+    if slot >= 0:
+        tw_close(w, slot)
+    f.closed = True
+    mem.free(f.out)
+    mem.free(f.inp)
+    tw_ret_int(w, 0 if ok else TW_EOF)
+
+
+def tw_fseek(w: TuWin, f: TwFile, offset: int, whence: int) -> bool:
+    if not tw_flush(w, f):
+        return False
+    if whence == 1:
+        offset -= f.in_len - f.in_pos
+    slot: int = tw_handle(w, TW_HANDLE_BASE + 4 * f.fd)
+    if slot < 0 or tw_seek(w, slot, offset, whence) < 0:
+        tw_errno_set(w, TW_EINVAL)
+        return False
+    f.in_pos = 0
+    f.in_len = 0
+    f.ungot = -1
+    f.eof = False
+    return True
+
+
+def tw_ftell(w: TuWin, f: TwFile) -> int:
+    slot: int = tw_handle(w, TW_HANDLE_BASE + 4 * f.fd)
+    at: int = -1
+    if slot >= 0:
+        at = tw_seek(w, slot, 0, 1)
+    if at < 0:
+        tw_errno_set(w, TW_EBADF)
+        return -1
+    at += f.out_len - (f.in_len - f.in_pos)
+    if f.ungot >= 0:
+        at -= 1
+    return at
+
+
+def tw_puts_to(w: TuWin, index: int, data: list[u8]) -> bool:
+    return tw_emit(w, w.files[index], data)
+
+
+def tw_printf(w: TuWin, stream: int, fixed: int) -> None:
+    """A variadic call with `fixed` named arguments, the last being the format."""
+    home: int = w.cpu.regs[4] + 8
+    tw_write(w, home + 8, 8, w.cpu.regs[2])
+    tw_write(w, home + 16, 8, w.cpu.regs[8])
+    tw_write(w, home + 24, 8, w.cpu.regs[9])
+    out: list[u8] = tw_format(w, tw_arg(w, fixed - 1), home + 8 * fixed)
+    if w.exited:
+        return
+    ok: bool = tw_emit(w, w.files[stream], out)
+    tw_ret_int(w, len(out) if ok else -1)
+
+
+def tw_sprintf(w: TuWin, buffer: int, room: int, data: list[u8]) -> None:
+    """Store formatted output; `room` < 0 means unlimited, else the _snprintf rules."""
+    n: int = len(data)
+    if room < 0 or n < room:
+        tw_put_bytes(w, buffer, data, n)
+        tw_write(w, buffer + n, 1, 0)
+        tw_ret_int(w, n)
+    else:
+        tw_put_bytes(w, buffer, data, room)
+        tw_ret_int(w, n if n == room else -1)
+
+
+# ------------------------------------------------------------------ strings ---
+
+def tw_compare(w: TuWin, a: int, b: int, limit: int, strings: bool, fold: bool) -> int:
+    """memcmp (strings False), strcmp and the case-blind forms: -1, 0 or 1."""
+    i: int = 0
+    while i < limit:
+        x: int = tw_read(w, a + i, 1)
+        y: int = tw_read(w, b + i, 1)
+        if w.exited:
+            return 0
+        if fold:
+            if x >= 65 and x <= 90:
+                x += 32
+            if y >= 65 and y <= 90:
+                y += 32
+        if x != y:
+            if x < y:
+                return -1
+            return 1
+        if strings and x == 0:
+            break
+        i += 1
+    return 0
+
+
+def tw_find_byte(w: TuWin, text: list[u8], c: int) -> int:
+    i: int = 0
+    while i < len(text):
+        if int(text[i]) == c:
+            return i
+        i += 1
+    return -1
+
+
+def tw_string(w: TuWin, at: int) -> list[u8]:
+    return tw_get_bytes(w, at, tw_strlen(w, at))
+
+
+def tw_strstr(w: TuWin) -> None:
+    hay: int = tw_arg(w, 0)
+    needle: list[u8] = tw_string(w, tw_arg(w, 1))
+    text: list[u8] = tw_string(w, hay)
+    n: int = len(needle)
+    i: int = 0
+    while i + n <= len(text):
+        k: int = 0
+        while k < n and int(text[i + k]) == int(needle[k]):
+            k += 1
+        if k == n:
+            tw_ret_ptr(w, hay + i)
+            return
+        i += 1
+    tw_ret_ptr(w, 0)
+
+
+def tw_strtok(w: TuWin) -> None:
+    at: int = tw_arg(w, 0)
+    if at == 0:
+        at = w.strtok_next
+    if at == 0:
+        tw_ret_ptr(w, 0)
+        return
+    delimiters: list[u8] = tw_string(w, tw_arg(w, 1))
+    while True:
+        c: int = tw_read(w, at, 1)
+        if c == 0:
+            w.strtok_next = at
+            tw_ret_ptr(w, 0)
+            return
+        if tw_find_byte(w, delimiters, c) < 0:
+            break
+        at += 1
+    end: int = at
+    while True:
+        d: int = tw_read(w, end, 1)
+        if d == 0:
+            w.strtok_next = end
+            break
+        if tw_find_byte(w, delimiters, d) >= 0:
+            tw_write(w, end, 1, 0)
+            w.strtok_next = end + 1
+            break
+        end += 1
+    tw_ret_ptr(w, at)
+
+
+def tw_span_set(w: TuWin, accept: bool) -> int:
+    """strspn (accept) and strcspn."""
+    text: list[u8] = tw_string(w, tw_arg(w, 0))
+    chosen: list[u8] = tw_string(w, tw_arg(w, 1))
+    i: int = 0
+    while i < len(text) and (tw_find_byte(w, chosen, int(text[i])) >= 0) == accept:
+        i += 1
+    return i
+
+
+def tw_strerror_text(code: int) -> str:
+    if code == 0:
+        return "No error"
+    if code == 1:
+        return "Operation not permitted"
+    if code == 2:
+        return "No such file or directory"
+    if code == 5:
+        return "Input/output error"
+    if code == 9:
+        return "Bad file descriptor"
+    if code == 12:
+        return "Not enough space"
+    if code == 13:
+        return "Permission denied"
+    if code == 17:
+        return "File exists"
+    if code == 22:
+        return "Invalid argument"
+    if code == 28:
+        return "No space left on device"
+    if code == 33:
+        return "Domain error"
+    if code == 34:
+        return "Result too large"
+    return "Unknown error"
+
+
+def tw_strerror(w: TuWin, code: int) -> int:
+    text: str = tw_strerror_text(code)
+    name: str = "strerror " + text
+    at: int = tw_var(w, name)
+    if at == 0:
+        at = tw_data_string(w, text)
+        w.data_symbols[name] = at
+    return at
+
+
+def tw_getenv(w: TuWin) -> None:
+    name: str = tw_cstr(w, tw_arg(w, 0))
+    i: int = tw_env_find(w, name)
+    if i < 0 or name == "":
+        tw_ret_ptr(w, 0)
+        return
+    entry: str = w.env[i]
+    value: str = entry[entry.find("=") + 1:len(entry)]
+    key: str = "getenv " + entry
+    at: int = tw_var(w, key)
+    if at == 0:
+        at = tw_data_string(w, value)
+        w.data_symbols[key] = at
+    tw_ret_ptr(w, at)
+
+
+def tw_ctype(c: int) -> int:
+    """The bit mask msvcrt's classification functions test (C locale)."""
+    if c < 0 or c > 127:
+        return 0
+    if c >= 65 and c <= 90:
+        return 1 | 256 | (128 if c <= 70 else 0)
+    if c >= 97 and c <= 122:
+        return 2 | 256 | (128 if c <= 102 else 0)
+    if c >= 48 and c <= 57:
+        return 4 | 128
+    if c == 32:
+        return 8 | 64
+    if c >= 9 and c <= 13:
+        return 8 | 32
+    if c < 32 or c == 127:
+        return 32
+    return 16
+
+
+# ------------------------------------------------------------------ numbers ---
+
+def tw_digit_value(c: int) -> int:
+    if c >= 48 and c <= 57:
+        return c - 48
+    if c >= 65 and c <= 90:
+        return c - 55
+    if c >= 97 and c <= 122:
+        return c - 87
+    return 99
+
+
+def tw_is_space(c: int) -> bool:
+    return c == 32 or (c >= 9 and c <= 13)
+
+
+def tw_strto(w: TuWin, at: int, end_at: int, base: int, bits: int, signed: bool) -> int:
+    """strtol and its relatives for a `bits` wide result; returns the value's bit pattern."""
+    if base < 0 or base == 1 or base > 36:
+        tw_errno_set(w, TW_EINVAL)
+        tw_write_opt(w, end_at, 8, at)
+        return 0
+    i: int = at
+    while tw_is_space(tw_read(w, i, 1)):
+        i += 1
+    negative: bool = False
+    c: int = tw_read(w, i, 1)
+    if c == 43 or c == 45:
+        negative = c == 45
+        i += 1
+    if (base == 0 or base == 16) and tw_read(w, i, 1) == 48 and (tw_read(w, i + 1, 1) | 32) == 120 and tw_digit_value(tw_read(w, i + 2, 1)) < 16:
+        base = 16
+        i += 2
+    elif base == 0:
+        base = 10
+        if tw_read(w, i, 1) == 48:
+            base = 8
+    limit: u64 = u64(18446744073709551615)
+    if bits == 32:
+        limit = u64(4294967295)
+    b: u64 = i64(base).cast_unsigned()
+    value: u64 = u64(0)
+    overflow: bool = False
+    any: bool = False
+    while not w.exited:
+        d: int = tw_digit_value(tw_read(w, i, 1))
+        if d >= base:
+            break
+        digit: u64 = i64(d).cast_unsigned()
+        if value > (limit - digit) // b:
+            overflow = True
+        else:
+            value = value * b + digit
+        any = True
+        i += 1
+    tw_write_opt(w, end_at, 8, i if any else at)
+    if signed:
+        top: u64 = u64(9223372036854775807)
+        if bits == 32:
+            top = u64(2147483647)
+        bound: u64 = top
+        if negative:
+            bound = top + u64(1)
+        if overflow or value > bound:
+            tw_errno_set(w, TW_ERANGE)
+            value = bound
+    elif overflow:
+        tw_errno_set(w, TW_ERANGE)
+        return int(limit.cast_signed())
+    if negative:
+        value = u64(0).wrapping_sub(value)
+    return int(value.cast_signed())
+
+
+def tw_strtod(w: TuWin, at: int, end_at: int) -> float:
+    i: int = at
+    while tw_is_space(tw_read(w, i, 1)):
+        i += 1
+    negative: bool = False
+    c: int = tw_read(w, i, 1)
+    if c == 43 or c == 45:
+        negative = c == 45
+        i += 1
+    digits: str = ""
+    count: int = 0
+    scale: int = 0
+    dot: bool = False
+    any: bool = False
+    while not w.exited:
+        d: int = tw_read(w, i, 1)
+        if d >= 48 and d <= 57:
+            any = True
+            # Leading zeros carry no information; digits past 800 cannot change the result much.
+            if (count > 0 or d != 48) and count < 800:
+                digits = digits + chr(d)
+                count += 1
+                if dot:
+                    scale -= 1
+            elif count == 0:
+                if dot:
+                    scale -= 1
+            elif not dot:
+                scale += 1
+        elif d == 46 and not dot:
+            dot = True
+        else:
+            break
+        i += 1
+    if not any:
+        tw_write_opt(w, end_at, 8, at)
+        return 0.0
+    e: int = tw_read(w, i, 1)
+    if e == 101 or e == 69 or e == 100 or e == 68:
+        k: int = i + 1
+        sign: int = 1
+        s: int = tw_read(w, k, 1)
+        if s == 43 or s == 45:
+            if s == 45:
+                sign = -1
+            k += 1
+        exponent: int = 0
+        exponent_digits: bool = False
+        while not w.exited:
+            x: int = tw_read(w, k, 1)
+            if x < 48 or x > 57:
+                break
+            exponent = min(exponent * 10 + x - 48, 100000)
+            exponent_digits = True
+            k += 1
+        if exponent_digits:
+            scale += sign * exponent
+            i = k
+    tw_write_opt(w, end_at, 8, i)
+    value: float = 0.0
+    if count > 0:
+        magnitude: int = scale + count
+        if magnitude > 310:
+            tw_errno_set(w, TW_ERANGE)
+            value = 1.0e308 * 10.0
+        elif magnitude < -330:
+            tw_errno_set(w, TW_ERANGE)
+        else:
+            value = float(digits + "e" + str(scale))
+    if negative:
+        value = -value
+    return value
+
+
+# ----------------------------------------------------------------- dispatch ---
+
+def tw_msvcrt(w: TuWin, name: str) -> bool:
+    """Run one msvcrt function; False when it is not implemented."""
+    if name == "memcpy" or name == "memmove":
+        at: int = tw_arg(w, 0)
+        tw_guest_copy(w, at, tw_arg(w, 1), tw_arg(w, 2))
+        tw_ret_ptr(w, at)
+    elif name == "memset":
+        dst: int = tw_arg(w, 0)
+        tw_guest_fill(w, dst, tw_u32(w, 1), tw_arg(w, 2))
+        tw_ret_ptr(w, dst)
+    elif name == "strlen":
+        tw_ret_ptr(w, tw_strlen(w, tw_arg(w, 0)))
+    elif name == "malloc":
+        p: int = tw_heap_alloc(w, tw_arg(w, 0), False)
+        if p == 0:
+            tw_errno_set(w, TW_ENOMEM)
+        tw_ret_ptr(w, p)
+    elif name == "free":
+        tw_heap_free(w, tw_arg(w, 0))
+    elif name == "calloc":
+        count: int = tw_arg(w, 0)
+        size: int = tw_arg(w, 1)
+        q: int = 0
+        if count >= 0 and size >= 0 and (size == 0 or count <= 1073741824 // size):
+            q = tw_heap_alloc(w, count * size, True)
+        if q == 0:
+            tw_errno_set(w, TW_ENOMEM)
+        tw_ret_ptr(w, q)
+    elif name == "realloc":
+        old: int = tw_arg(w, 0)
+        length: int = tw_arg(w, 1)
+        r: int = 0
+        if old == 0:
+            r = tw_heap_alloc(w, length, False)
+        elif length == 0:
+            tw_heap_free(w, old)
+        else:
+            r = tw_heap_realloc(w, old, length, False)
+        if r == 0 and length != 0:
+            tw_errno_set(w, TW_ENOMEM)
+        tw_ret_ptr(w, r)
+    elif name == "fputc" or name == "putc":
+        c: int = tw_u32(w, 0) & 255
+        f: TwFile = w.files[tw_file_at(w, tw_arg(w, 1))]
+        one: list[u8] = [u8(c)]
+        tw_ret_int(w, c if tw_emit(w, f, one) else TW_EOF)
+    elif name == "fwrite":
+        src: int = tw_arg(w, 0)
+        unit: int = tw_arg(w, 1)
+        items: int = tw_arg(w, 2)
+        g: TwFile = w.files[tw_file_at(w, tw_arg(w, 3))]
+        done: int = 0
+        if unit > 0 and items > 0 and items <= 1073741824 // unit:
+            if tw_emit(w, g, tw_get_bytes(w, src, unit * items)):
+                done = items
+        tw_ret_ptr(w, done)
+    elif (name == "fputs" or name == "puts") and tw_arg(w, 0) == 0:
+        tw_errno_set(w, TW_EINVAL)
+        tw_ret_int(w, TW_EOF)
+    elif name == "fputs":
+        text: list[u8] = tw_string(w, tw_arg(w, 0))
+        tw_ret_int(w, 0 if tw_emit(w, w.files[tw_file_at(w, tw_arg(w, 1))], text) else TW_EOF)
+    elif name == "puts":
+        line: list[u8] = tw_string(w, tw_arg(w, 0))
+        line.append(u8(10))
+        tw_ret_int(w, 0 if tw_emit(w, w.files[1], line) else TW_EOF)
+    elif name == "putchar":
+        ch: int = tw_u32(w, 0) & 255
+        single: list[u8] = [u8(ch)]
+        tw_ret_int(w, ch if tw_emit(w, w.files[1], single) else TW_EOF)
+    elif name == "printf":
+        tw_printf(w, 1, 1)
+    elif name == "fprintf":
+        tw_printf(w, tw_file_at(w, tw_arg(w, 0)), 2)
+    elif name == "vfprintf" or name == "vprintf":
+        stream: int = 1
+        first: int = 0
+        if name == "vfprintf":
+            stream = tw_file_at(w, tw_arg(w, 0))
+            first = 1
+        out: list[u8] = tw_format(w, tw_arg(w, first), tw_arg(w, first + 1))
+        if not w.exited:
+            tw_ret_int(w, len(out) if tw_emit(w, w.files[stream], out) else -1)
+    elif name == "sprintf" or name == "_snprintf" or name == "snprintf":
+        home: int = w.cpu.regs[4] + 8
+        tw_write(w, home + 8, 8, w.cpu.regs[2])
+        tw_write(w, home + 16, 8, w.cpu.regs[8])
+        tw_write(w, home + 24, 8, w.cpu.regs[9])
+        target: int = tw_arg(w, 0)
+        if name == "sprintf":
+            tw_sprintf(w, target, -1, tw_format(w, tw_arg(w, 1), home + 16))
+        elif name == "_snprintf":
+            tw_sprintf(w, target, tw_arg(w, 1), tw_format(w, tw_arg(w, 2), home + 24))
+        else:
+            tw_snprintf_c99(w, target, tw_arg(w, 1), tw_format(w, tw_arg(w, 2), home + 24))
+    elif name == "vsprintf":
+        tw_sprintf(w, tw_arg(w, 0), -1, tw_format(w, tw_arg(w, 1), tw_arg(w, 2)))
+    elif name == "_vsnprintf" or name == "vsnprintf":
+        out2: list[u8] = tw_format(w, tw_arg(w, 2), tw_arg(w, 3))
+        if name == "_vsnprintf":
+            tw_sprintf(w, tw_arg(w, 0), tw_arg(w, 1), out2)
+        else:
+            tw_snprintf_c99(w, tw_arg(w, 0), tw_arg(w, 1), out2)
+    elif name == "fgetc" or name == "getc" or name == "getchar":
+        index: int = 0
+        if name != "getchar":
+            index = tw_file_at(w, tw_arg(w, 0))
+        tw_ret_int(w, tw_getc(w, w.files[index]))
+    elif name == "ungetc":
+        back: int = tw_u32(w, 0)
+        h: TwFile = w.files[tw_file_at(w, tw_arg(w, 1))]
+        if back == 4294967295 or h.ungot >= 0:
+            tw_ret_int(w, TW_EOF)
+        else:
+            h.ungot = back & 255
+            h.eof = False
+            tw_ret_int(w, back & 255)
+    elif name == "fgets":
+        tw_fgets(w)
+    elif name == "fread":
+        buffer: int = tw_arg(w, 0)
+        width: int = tw_arg(w, 1)
+        number: int = tw_arg(w, 2)
+        source: TwFile = w.files[tw_file_at(w, tw_arg(w, 3))]
+        got: int = 0
+        if width > 0 and number > 0 and number <= 1073741824 // width:
+            got = tw_fread_bytes(w, source, buffer, width * number) // width
+        tw_ret_ptr(w, got)
+    elif name == "fopen":
+        tw_fopen(w)
+    elif name == "fclose":
+        tw_fclose(w, tw_arg(w, 0))
+    elif name == "fflush":
+        if tw_arg(w, 0) == 0:
+            tw_flush_all(w)
+            tw_ret_int(w, 0)
+        else:
+            tw_ret_int(w, 0 if tw_flush(w, w.files[tw_file_at(w, tw_arg(w, 0))]) else TW_EOF)
+    elif name == "fseek" or name == "_fseeki64":
+        offset: int = tw_arg(w, 1)
+        if name == "fseek":
+            offset = tw_i32(w, 1)
+        tw_ret_int(w, 0 if tw_fseek(w, w.files[tw_file_at(w, tw_arg(w, 0))], offset, tw_i32(w, 2)) else -1)
+    elif name == "ftell":
+        tw_ret_int(w, tw_ftell(w, w.files[tw_file_at(w, tw_arg(w, 0))]))
+    elif name == "_ftelli64":
+        tw_ret_ptr(w, tw_ftell(w, w.files[tw_file_at(w, tw_arg(w, 0))]))
+    elif name == "rewind":
+        back_to: TwFile = w.files[tw_file_at(w, tw_arg(w, 0))]
+        tw_fseek(w, back_to, 0, 0)
+        back_to.failed = False
+    elif name == "feof":
+        tw_ret_int(w, 16 if w.files[tw_file_at(w, tw_arg(w, 0))].eof else 0)
+    elif name == "ferror":
+        tw_ret_int(w, 32 if w.files[tw_file_at(w, tw_arg(w, 0))].failed else 0)
+    elif name == "clearerr":
+        cleared: TwFile = w.files[tw_file_at(w, tw_arg(w, 0))]
+        cleared.eof = False
+        cleared.failed = False
+    elif name == "setvbuf" or name == "setbuf":
+        chosen: TwFile = w.files[tw_file_at(w, tw_arg(w, 0))]
+        tw_flush(w, chosen)
+        # Only whether the stream is buffered at all is honoured (_IONBF is 4).
+        if name == "setbuf":
+            chosen.unbuffered = tw_arg(w, 1) == 0
+        else:
+            chosen.unbuffered = tw_u32(w, 2) == 4
+        tw_ret_int(w, 0)
+    elif name == "perror":
+        message: list[u8] = []
+        if tw_arg(w, 0) != 0:
+            message = tw_string(w, tw_arg(w, 0))
+        if len(message) > 0:
+            message.append(u8(58))
+            message.append(u8(32))
+        for c2 in tw_strerror_text(tw_read(w, w.errno_addr, 4)):
+            message.append(u8(ord(c2)))
+        message.append(u8(10))
+        tw_emit(w, w.files[2], message)
+    elif name == "remove" or name == "_unlink":
+        removed: bool = tw_delete(w, tw_cstr(w, tw_arg(w, 0)))
+        if not removed:
+            tw_errno_from_last_error(w)
+        tw_ret_int(w, 0 if removed else -1)
+    elif name == "rename":
+        renamed: bool = tw_rename(w, tw_cstr(w, tw_arg(w, 0)), tw_cstr(w, tw_arg(w, 1)), False)
+        if not renamed:
+            tw_errno_from_last_error(w)
+        tw_ret_int(w, 0 if renamed else -1)
+    elif name == "_fileno":
+        tw_ret_int(w, w.files[tw_file_at(w, tw_arg(w, 0))].fd)
+    elif name == "_get_osfhandle":
+        fd: int = tw_i32(w, 0)
+        if tw_handle(w, TW_HANDLE_BASE + 4 * fd) < 0:
+            tw_errno_set(w, TW_EBADF)
+            tw_ret_ptr(w, -1)
+        else:
+            tw_ret_ptr(w, TW_HANDLE_BASE + 4 * fd)
+    elif name == "_isatty":
+        tty: int = 0
+        slot: int = tw_handle(w, TW_HANDLE_BASE + 4 * tw_i32(w, 0))
+        if slot >= 0 and w.handles[slot].kind == TW_H_STREAM:
+            kind: int = host_stream_kind(w.handles[slot].stream)
+            if kind == TU_STREAM_TERMINAL or kind == TU_STREAM_DEVICE:
+                tty = 64
+        elif slot >= 0 and w.handles[slot].kind == TW_H_NUL:
+            tty = 64
+        tw_ret_int(w, tty)
+    elif name == "_setmode":
+        which: int = tw_file_fd(w, tw_i32(w, 0))
+        mode: int = tw_u32(w, 1)
+        if which < 0 or (mode != 16384 and mode != 32768):
+            tw_errno_set(w, TW_EINVAL)
+            tw_ret_int(w, -1)
+        else:
+            switched: TwFile = w.files[which]
+            tw_flush(w, switched)
+            tw_ret_int(w, 16384 if switched.text else 32768)
+            switched.text = mode == 16384
+    elif name == "_write":
+        where: int = tw_file_fd(w, tw_i32(w, 0))
+        amount: int = tw_u32(w, 2)
+        if where < 0 or amount > 1073741824:
+            tw_errno_set(w, TW_EBADF)
+            tw_ret_int(w, -1)
+        else:
+            stream_of: TwFile = w.files[where]
+            ok: bool = tw_emit(w, stream_of, tw_get_bytes(w, tw_arg(w, 1), amount)) and tw_flush(w, stream_of)
+            tw_ret_int(w, amount if ok else -1)
+    elif name == "_read":
+        tw_read_fd(w)
+    elif name == "strcmp":
+        tw_ret_int(w, tw_compare(w, tw_arg(w, 0), tw_arg(w, 1), 1073741824, True, False))
+    elif name == "strncmp":
+        tw_ret_int(w, tw_compare(w, tw_arg(w, 0), tw_arg(w, 1), tw_arg(w, 2), True, False))
+    elif name == "_stricmp":
+        tw_ret_int(w, tw_compare(w, tw_arg(w, 0), tw_arg(w, 1), 1073741824, True, True))
+    elif name == "_strnicmp":
+        tw_ret_int(w, tw_compare(w, tw_arg(w, 0), tw_arg(w, 1), tw_arg(w, 2), True, True))
+    elif name == "memcmp":
+        tw_ret_int(w, tw_compare(w, tw_arg(w, 0), tw_arg(w, 1), tw_arg(w, 2), False, False))
+    elif name == "memchr":
+        area: int = tw_arg(w, 0)
+        want: int = tw_u32(w, 1) & 255
+        span: int = tw_arg(w, 2)
+        found: int = 0
+        i: int = 0
+        while i < span and found == 0 and not w.exited:
+            if tw_read(w, area + i, 1) == want:
+                found = area + i
+            i += 1
+        tw_ret_ptr(w, found)
+    elif name == "strchr" or name == "strrchr":
+        start: int = tw_arg(w, 0)
+        wanted: int = tw_u32(w, 1) & 255
+        body: list[u8] = tw_string(w, start)
+        body.append(u8(0))
+        hit: int = 0
+        j: int = 0
+        while j < len(body):
+            if int(body[j]) == wanted and (hit == 0 or name == "strrchr"):
+                hit = start + j
+            j += 1
+        tw_ret_ptr(w, hit)
+    elif name == "strstr":
+        tw_strstr(w)
+    elif name == "strpbrk":
+        base: int = tw_arg(w, 0)
+        at2: int = tw_span_set(w, False)
+        tw_ret_ptr(w, base + at2 if tw_read(w, base + at2, 1) != 0 else 0)
+    elif name == "strspn" or name == "strcspn":
+        tw_ret_ptr(w, tw_span_set(w, name == "strspn"))
+    elif name == "strtok":
+        tw_strtok(w)
+    elif name == "strcpy" or name == "strcat":
+        d: int = tw_arg(w, 0)
+        s: int = tw_arg(w, 1)
+        end: int = d
+        if name == "strcat":
+            end = d + tw_strlen(w, d)
+        tw_guest_copy(w, end, s, tw_strlen(w, s) + 1)
+        tw_ret_ptr(w, d)
+    elif name == "strncpy":
+        d2: int = tw_arg(w, 0)
+        s2: int = tw_arg(w, 1)
+        n2: int = tw_arg(w, 2)
+        k2: int = 0
+        while k2 < n2 and tw_read(w, s2 + k2, 1) != 0 and not w.exited:
+            k2 += 1
+        tw_guest_copy(w, d2, s2, k2)
+        tw_guest_fill(w, d2 + k2, 0, n2 - k2)
+        tw_ret_ptr(w, d2)
+    elif name == "strncat":
+        d3: int = tw_arg(w, 0)
+        s3: int = tw_arg(w, 1)
+        n3: int = tw_arg(w, 2)
+        k3: int = 0
+        while k3 < n3 and tw_read(w, s3 + k3, 1) != 0 and not w.exited:
+            k3 += 1
+        end3: int = d3 + tw_strlen(w, d3)
+        tw_guest_copy(w, end3, s3, k3)
+        tw_write(w, end3 + k3, 1, 0)
+        tw_ret_ptr(w, d3)
+    elif name == "strnlen":
+        s4: int = tw_arg(w, 0)
+        n4: int = tw_arg(w, 1)
+        k4: int = 0
+        while k4 < n4 and tw_read(w, s4 + k4, 1) != 0 and not w.exited:
+            k4 += 1
+        tw_ret_ptr(w, k4)
+    elif name == "strdup" or name == "_strdup":
+        original: int = tw_arg(w, 0)
+        size5: int = tw_strlen(w, original) + 1
+        copy: int = tw_heap_alloc(w, size5, False)
+        if copy != 0:
+            tw_guest_copy(w, copy, original, size5)
+        else:
+            tw_errno_set(w, TW_ENOMEM)
+        tw_ret_ptr(w, copy)
+    elif name == "strerror":
+        tw_ret_ptr(w, tw_strerror(w, tw_i32(w, 0)))
+    elif name == "toupper" or name == "tolower":
+        letter: int = tw_i32(w, 0)
+        if name == "toupper" and letter >= 97 and letter <= 122:
+            letter -= 32
+        elif name == "tolower" and letter >= 65 and letter <= 90:
+            letter += 32
+        tw_ret_int(w, letter)
+    elif name == "isalpha":
+        tw_ret_int(w, tw_ctype(tw_i32(w, 0)) & 259)
+    elif name == "isdigit":
+        tw_ret_int(w, tw_ctype(tw_i32(w, 0)) & 4)
+    elif name == "isalnum":
+        tw_ret_int(w, tw_ctype(tw_i32(w, 0)) & 263)
+    elif name == "isspace":
+        tw_ret_int(w, tw_ctype(tw_i32(w, 0)) & 8)
+    elif name == "isupper":
+        tw_ret_int(w, tw_ctype(tw_i32(w, 0)) & 1)
+    elif name == "islower":
+        tw_ret_int(w, tw_ctype(tw_i32(w, 0)) & 2)
+    elif name == "isxdigit":
+        tw_ret_int(w, tw_ctype(tw_i32(w, 0)) & 128)
+    elif name == "ispunct":
+        tw_ret_int(w, tw_ctype(tw_i32(w, 0)) & 16)
+    elif name == "iscntrl":
+        tw_ret_int(w, tw_ctype(tw_i32(w, 0)) & 32)
+    elif name == "isprint":
+        tw_ret_int(w, tw_ctype(tw_i32(w, 0)) & 343)
+    elif name == "isgraph":
+        tw_ret_int(w, tw_ctype(tw_i32(w, 0)) & 279)
+    elif name == "atoi" or name == "atol":
+        tw_ret_int(w, tw_strto(w, tw_arg(w, 0), 0, 10, 32, True))
+    elif name == "atoll" or name == "_atoi64":
+        tw_ret_ptr(w, tw_strto(w, tw_arg(w, 0), 0, 10, 64, True))
+    elif name == "strtol" or name == "strtoul":
+        tw_ret_int(w, tw_strto(w, tw_arg(w, 0), tw_arg(w, 1), tw_i32(w, 2), 32, name == "strtol"))
+    elif name == "strtoll" or name == "_strtoi64" or name == "strtoull" or name == "_strtoui64":
+        tw_ret_ptr(w, tw_strto(w, tw_arg(w, 0), tw_arg(w, 1), tw_i32(w, 2), 64, name == "strtoll" or name == "_strtoi64"))
+    elif name == "atof":
+        tw_ret_double(w, tw_strtod(w, tw_arg(w, 0), 0))
+    elif name == "strtod":
+        tw_ret_double(w, tw_strtod(w, tw_arg(w, 0), tw_arg(w, 1)))
+    elif name == "abs" or name == "labs":
+        a: int = tw_i32(w, 0)
+        if a < 0:
+            a = -a
+        tw_ret_int(w, a)
+    elif name == "llabs" or name == "_abs64":
+        big: int = tw_arg(w, 0)
+        if big < 0 and big != -9223372036854775807 - 1:
+            big = -big
+        tw_ret_ptr(w, big)
+    elif name == "rand":
+        w.rand_seed = (w.rand_seed * 214013 + 2531011) & 4294967295
+        tw_ret_int(w, (w.rand_seed >> 16) & 32767)
+    elif name == "srand":
+        w.rand_seed = tw_u32(w, 0)
+    elif name == "getenv":
+        tw_getenv(w)
+    elif name == "time" or name == "_time64":
+        seconds: int = host_realtime_ns() // 1000000000
+        tw_write_opt(w, tw_arg(w, 0), 8, seconds)
+        tw_ret_ptr(w, seconds)
+    elif name == "clock":
+        tw_ret_int(w, (host_monotonic_ns() - w.start_ns) // 1000000)
+    elif name == "_getpid":
+        tw_ret_int(w, w.pid)
+    elif name == "wcslen":
+        tw_ret_ptr(w, tw_wcslen(w, tw_arg(w, 0)))
+    elif name == "_errno":
+        tw_ret_ptr(w, w.errno_addr)
+    elif name == "__iob_func":
+        tw_ret_ptr(w, tw_var(w, "_iob"))
+    elif name == "__p__fmode":
+        tw_ret_ptr(w, tw_var(w, "_fmode"))
+    elif name == "__p__commode":
+        tw_ret_ptr(w, tw_var(w, "_commode"))
+    elif name == "__p__environ":
+        tw_ret_ptr(w, tw_var(w, "_environ"))
+    elif name == "__p__acmdln":
+        tw_ret_ptr(w, tw_var(w, "_acmdln"))
+    elif name == "__getmainargs":
+        tw_getmainargs(w)
+    elif name == "localeconv":
+        tw_localeconv(w)
+    elif name == "___lc_codepage_func":
+        tw_ret_int(w, 0)
+    elif name == "___mb_cur_max_func":
+        tw_ret_int(w, 1)
+    elif name == "setlocale":
+        requested: str = "C"
+        if tw_arg(w, 1) != 0:
+            requested = tw_cstr(w, tw_arg(w, 1))
+        if requested == "C" or requested == "":
+            tw_ret_ptr(w, tw_data_c_locale(w))
+        else:
+            tw_ret_ptr(w, 0)
+    elif name == "__set_app_type" or name == "__setusermatherr" or name == "__lconv_init" or name == "_lock" or name == "_unlock":
+        # Nothing to record: one thread, and the math functions that report errors are absent.
+        tw_ret_int(w, 0)
+    elif name == "atexit" or name == "_onexit":
+        fn: int = tw_arg(w, 0)
+        w.atexit.append(fn)
+        tw_ret_ptr(w, 0 if name == "atexit" else fn)
+    elif name == "signal":
+        number2: int = tw_i32(w, 0)
+        if number2 <= 0 or number2 >= 32:
+            tw_errno_set(w, TW_EINVAL)
+            tw_ret_ptr(w, -1)
+        else:
+            previous: int = w.signals[number2]
+            w.signals[number2] = tw_arg(w, 1)
+            tw_ret_ptr(w, previous)
+    elif name == "_exit":
+        # No atexit handlers; the streams are still written, as msvcrt.dll does.
+        while len(w.atexit) > 0:
+            w.atexit.pop()
+        w.exited = True
+        w.exit_code = tw_u32(w, 0)
+    else:
+        return False
+    return True
+
+
+def tw_data_c_locale(w: TuWin) -> int:
+    at: int = tw_var(w, "locale C")
+    if at == 0:
+        at = tw_data_string(w, "C")
+        w.data_symbols["locale C"] = at
+    return at
+
+
+def tw_snprintf_c99(w: TuWin, buffer: int, room: int, data: list[u8]) -> None:
+    """C99 snprintf: always terminated, returns the full length."""
+    n: int = len(data)
+    if room > 0:
+        k: int = min(n, room - 1)
+        tw_put_bytes(w, buffer, data, k)
+        tw_write(w, buffer + k, 1, 0)
+    tw_ret_int(w, n)
+
+
+def tw_fgets(w: TuWin) -> None:
+    buffer: int = tw_arg(w, 0)
+    room: int = tw_i32(w, 1)
+    f: TwFile = w.files[tw_file_at(w, tw_arg(w, 2))]
+    if room <= 0:
+        tw_ret_ptr(w, 0)
+        return
+    n: int = 0
+    while n < room - 1 and not w.exited:
+        c: int = tw_getc(w, f)
+        if c < 0:
+            break
+        tw_write(w, buffer + n, 1, c)
+        n += 1
+        if c == 10:
+            break
+    if (n == 0 and room > 1) or f.failed:
+        tw_ret_ptr(w, 0)
+        return
+    tw_write(w, buffer + n, 1, 0)
+    tw_ret_ptr(w, buffer)
+
+
+def tw_read_fd(w: TuWin) -> None:
+    index: int = tw_file_fd(w, tw_i32(w, 0))
+    buffer: int = tw_arg(w, 1)
+    room: int = tw_u32(w, 2)
+    if index < 0:
+        tw_errno_set(w, TW_EBADF)
+        tw_ret_int(w, -1)
+        return
+    f: TwFile = w.files[index]
+    n: int = 0
+    # One read of the file: take what is buffered, refilling at most once.
+    while n < room and not w.exited:
+        if f.in_pos >= f.in_len and n > 0:
+            break
+        c: int = tw_getc(w, f)
+        if c < 0:
+            break
+        tw_write(w, buffer + n, 1, c)
+        n += 1
+    tw_ret_int(w, n)

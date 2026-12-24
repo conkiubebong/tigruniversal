@@ -1,0 +1,737 @@
+"""Windows x64 guest: process state shared by the Win32 layer (tu_win, tu_win_k32, tu_win_crt).
+
+The guest's "system DLLs" do not exist as code. Every imported function is a small stub that
+traps to the runtime, which implements it in Tigr. Guest pointers given to such a function are
+checked: a bad one ends the guest like an access violation inside the DLL.
+"""
+import mem
+
+from tigruniversal.tu_types import TuCpu, TU_PROT_R, TU_PROT_W
+from tigruniversal.tu_gmem import TuMem, TuRegion, TU_PAGE, tu_span, tu_accessible
+from tigruniversal.tu_vfs import TuVfs
+from tigruniversal.tu_host import host_stream_write, host_stream_kind, host_fs_close
+from tigruniversal.tu_host_api import TU_STDERR, TuHostDirent
+
+# Guest address layout. The image goes to its preferred base.
+TW_STUBS: int = 140733193388032      # 0x7FFF00000000: import stubs, 16 bytes each, execute only
+TW_STUBS_SIZE: int = 65536
+TW_DATA: int = 140728898420736       # 0x7FFE00000000: C runtime variables, command line, environment
+TW_DATA_SIZE: int = 131072
+TW_TEB: int = 140724603453440        # 0x7FFD00000000
+TW_PEB: int = 140724603461632        # TEB + 8192
+TW_PARAMS: int = 140724603465728     # TEB + 12288
+TW_STACK_TOP: int = 824633720832     # 0xC000000000
+TW_HEAP_BASE: int = 1099511627776    # 0x10000000000
+TW_VIRTUAL_BASE: int = 2199023255552 # 0x20000000000
+TW_ARENA: int = 1048576
+TW_SMALL_MAX: int = 65536
+
+# TEB and PEB offsets (Windows x64).
+TW_TEB_STACK_BASE: int = 8
+TW_TEB_STACK_LIMIT: int = 16
+TW_TEB_SELF: int = 48
+TW_TEB_PROCESS_ID: int = 64
+TW_TEB_THREAD_ID: int = 72
+TW_TEB_TLS_POINTER: int = 88
+TW_TEB_PEB: int = 96
+TW_TEB_LAST_ERROR: int = 104
+TW_TEB_TLS_SLOTS: int = 5248
+TW_TLS_SLOTS: int = 64
+
+# Windows error codes used here.
+TW_ERROR_FILE_NOT_FOUND: int = 2
+TW_ERROR_PATH_NOT_FOUND: int = 3
+TW_ERROR_ACCESS_DENIED: int = 5
+TW_ERROR_INVALID_HANDLE: int = 6
+TW_ERROR_NOT_ENOUGH_MEMORY: int = 8
+TW_ERROR_NO_MORE_FILES: int = 18
+TW_ERROR_GEN_FAILURE: int = 31
+TW_ERROR_FILE_EXISTS: int = 80
+TW_ERROR_INVALID_PARAMETER: int = 87
+TW_ERROR_BROKEN_PIPE: int = 109
+TW_ERROR_DISK_FULL: int = 112
+TW_ERROR_INSUFFICIENT_BUFFER: int = 122
+TW_ERROR_MOD_NOT_FOUND: int = 126
+TW_ERROR_PROC_NOT_FOUND: int = 127
+TW_ERROR_NEGATIVE_SEEK: int = 131
+TW_ERROR_DIR_NOT_EMPTY: int = 145
+TW_ERROR_ALREADY_EXISTS: int = 183
+TW_ERROR_ENVVAR_NOT_FOUND: int = 203
+TW_ERROR_FILENAME_EXCED_RANGE: int = 206
+TW_ERROR_DIRECTORY: int = 267
+TW_ERROR_NO_UNICODE_TRANSLATION: int = 1113
+TW_ERROR_NOT_FOUND: int = 1168
+TW_ERROR_INVALID_FLAGS: int = 1004
+TW_ERROR_INVALID_ADDRESS: int = 487
+
+# NTSTATUS codes, also the process exit code of an unhandled exception.
+TW_STATUS_ACCESS_VIOLATION: int = 3221225477
+TW_STATUS_ILLEGAL_INSTRUCTION: int = 3221225501
+TW_STATUS_INTEGER_DIVIDE: int = 3221225620
+TW_STATUS_PRIVILEGED: int = 3221225622
+TW_STATUS_HEAP_CORRUPTION: int = 3221226356
+# Exit codes of the runtime itself, as for Linux guests.
+TW_EXIT_UNSUPPORTED: int = 125
+TW_EXIT_LIMIT: int = 124
+
+# Kinds of TwHandle.
+TW_H_CLOSED: int = 0
+TW_H_STREAM: int = 1
+TW_H_FILE: int = 2
+TW_H_NUL: int = 3
+TW_H_FIND: int = 4
+TW_H_DIR: int = 5
+
+# Handle values: 16 + 4 * slot. Slots 0, 1, 2 are the standard streams.
+TW_HANDLE_BASE: int = 16
+TW_MAX_HANDLES: int = 1024
+
+
+class TwHandle:
+    kind: int
+    stream: int
+    # File: host file token, position, and what the guest may do with it.
+    host: int
+    pos: int
+    readable: bool
+    writable: bool
+    append: bool
+    # Guest path (file, directory), for GetFileInformationByHandle and delete-on-close.
+    mount: int
+    rel: list[str]
+    delete_on_close: bool
+    # Find: the matching entries of a directory and the next one to return.
+    entries: list[TuHostDirent]
+    sizes: list[int]
+    times: list[int]
+    next: int
+
+    def __init__(self, kind: int) -> None:
+        self.kind = kind
+        self.stream = 0
+        self.host = -1
+        self.pos = 0
+        self.readable = False
+        self.writable = False
+        self.append = False
+        self.mount = -1
+        self.rel = []
+        self.delete_on_close = False
+        self.entries = []
+        self.sizes = []
+        self.times = []
+        self.next = 0
+
+
+class TwFile:
+    """One C runtime stream. Buffers are host blocks of 4096 bytes."""
+
+    addr: int
+    fd: int
+    text: bool
+    eof: bool
+    failed: bool
+    unbuffered: bool
+    out: int
+    out_len: int
+    inp: int
+    in_pos: int
+    in_len: int
+    ungot: int
+    closed: bool
+
+    def __init__(self, addr: int, fd: int, text: bool) -> None:
+        self.addr = addr
+        self.fd = fd
+        self.text = text
+        self.eof = False
+        self.failed = False
+        self.unbuffered = False
+        self.out = 0
+        self.out_len = 0
+        self.inp = 0
+        self.in_pos = 0
+        self.in_len = 0
+        self.ungot = -1
+        self.closed = False
+
+
+class TuWin:
+    """A Windows guest process with its single thread."""
+
+    cpu: TuCpu
+    m: TuMem
+    vfs: TuVfs
+    error: str
+    # Set by ExitProcess and by everything else that ends the guest.
+    exited: bool
+    exit_code: int
+    max_insns: int
+    trace: bool
+    pid: int
+    image_base: int
+    image_size: int
+    entry: int
+    program_path: str
+    args: list[str]
+    env: list[str]
+    cwd: list[str]
+    # Import stubs: stub 0 is the return address of calls made into the guest.
+    stub_dll: list[str]
+    stub_name: list[str]
+    stub_index: dict[str, int]
+    # Stubs of variables the runtime does not provide.
+    data_next: int
+    data_symbols: dict[str, int]
+    # Guest pointers in the data area.
+    command_line_a: int
+    command_line_w: int
+    environment_w: int
+    # Heap.
+    heap_next: int
+    heap_end: int
+    arena_next: int
+    big_next: int
+    heap_free: list[list[int]]
+    heap_live: dict[int, int]
+    # VirtualAlloc reservations (base, size) and allocation-less placement.
+    reserve_base: list[int]
+    reserve_size: list[int]
+    reserve_prot: list[int]
+    virtual_next: int
+    handles: list[TwHandle]
+    std_handles: list[int]
+    # Thread and fiber local storage slots in use.
+    tls_used: list[bool]
+    fls_values: list[int]
+    fls_used: list[bool]
+    # Exception handlers: vectored (in calling order) and the unhandled exception filter.
+    veh: list[int]
+    top_filter: int
+    exception_depth: int
+    call_depth: int
+    # C runtime.
+    files: list[TwFile]
+    atexit: list[int]
+    signals: list[int]
+    errno_addr: int
+    fmode_binary: bool
+    rand_seed: int
+    strtok_next: int
+    # Set by TerminateProcess and crashes: C streams are not written out.
+    no_flush: bool
+    # The runtime ended the guest (tw_stop), not the guest itself.
+    stopped: bool
+    start_ns: int
+
+    def __init__(self) -> None:
+        self.cpu = TuCpu()
+        self.m = TuMem()
+        self.vfs = TuVfs()
+        self.error = ""
+        self.exited = False
+        self.exit_code = 0
+        self.max_insns = 9223372036854775807
+        self.trace = False
+        self.pid = 4096
+        self.image_base = 0
+        self.image_size = 0
+        self.entry = 0
+        self.program_path = ""
+        self.args = []
+        self.env = []
+        self.cwd = []
+        self.stub_dll = [""]
+        self.stub_name = [""]
+        self.stub_index = {}
+        self.data_next = TW_DATA
+        self.data_symbols = {}
+        self.command_line_a = 0
+        self.command_line_w = 0
+        self.environment_w = 0
+        self.heap_next = 0
+        self.heap_end = 0
+        self.arena_next = TW_HEAP_BASE
+        self.big_next = TW_HEAP_BASE + 274877906944
+        self.heap_free = []
+        i: int = 0
+        while i <= 70:
+            slots: list[int] = []
+            self.heap_free.append(slots)
+            i += 1
+        self.heap_live = {}
+        self.reserve_base = []
+        self.reserve_size = []
+        self.reserve_prot = []
+        self.virtual_next = TW_VIRTUAL_BASE
+        self.handles = []
+        i = 0
+        while i < 3:
+            h: TwHandle = TwHandle(TW_H_STREAM)
+            h.stream = i
+            h.readable = i == 0
+            h.writable = i != 0
+            self.handles.append(h)
+            i += 1
+        self.std_handles = [16, 20, 24]
+        self.tls_used = []
+        self.fls_values = []
+        self.fls_used = []
+        i = 0
+        while i < TW_TLS_SLOTS:
+            self.tls_used.append(False)
+            self.fls_values.append(0)
+            self.fls_used.append(False)
+            i += 1
+        self.veh = []
+        self.top_filter = 0
+        self.exception_depth = 0
+        self.call_depth = 0
+        self.files = []
+        self.atexit = []
+        self.signals = []
+        i = 0
+        while i < 32:
+            self.signals.append(0)
+            i += 1
+        self.errno_addr = 0
+        self.fmode_binary = False
+        self.rand_seed = 1
+        self.strtok_next = 0
+        self.no_flush = False
+        self.stopped = False
+        self.start_ns = 0
+
+
+# ----------------------------------------------------------- runtime messages ---
+
+def tw_bytes_block(raw: list[u8], count: int) -> int:
+    """A `mem.alloc` copy of the first `count` bytes."""
+    block: int = mem.alloc(count + 1)
+    i: int = 0
+    while i < count:
+        mem.write_u8(block + i, int(raw[i]))
+        i += 1
+    mem.write_u8(block + count, 0)
+    return block
+
+
+def tw_diag(text: str) -> None:
+    raw: list[u8] = ("tu: " + text + "\n").encode_utf8z()
+    n: int = len(raw) - 1
+    block: int = tw_bytes_block(raw, n)
+    host_stream_write(TU_STDERR, block, n)
+    mem.free(block)
+
+
+def tw_hex(value: int) -> str:
+    digits: str = "0123456789abcdef"
+    out: str = ""
+    i: int = 15
+    while i >= 0:
+        d: int = (value >> (4 * i)) & 15
+        if d != 0 or out != "" or i == 0:
+            out = out + digits[d]
+        i -= 1
+    return "0x" + out
+
+
+def tw_stop(w: TuWin, code: int, why: str) -> None:
+    """End the guest with a diagnostic."""
+    if not w.exited:
+        tw_diag(why)
+        w.stopped = True
+        w.exited = True
+        w.exit_code = code
+
+
+def tw_fault(w: TuWin, addr: int, what: str) -> None:
+    tw_stop(w, TW_STATUS_ACCESS_VIOLATION, "access violation in " + what + " at " + tw_hex(addr))
+
+
+# --------------------------------------------------------------- guest memory ---
+
+def tw_read(w: TuWin, addr: int, width: int) -> int:
+    """`width` bytes, little endian; a bad address ends the guest."""
+    if not tu_accessible(w.m, addr, width, TU_PROT_R):
+        tw_fault(w, addr, "a system function (read)")
+        return 0
+    return w.m.load(addr, width)
+
+
+def tw_write(w: TuWin, addr: int, width: int, value: int) -> None:
+    if not tu_accessible(w.m, addr, width, TU_PROT_W) or not w.m.store(addr, width, value):
+        w.m.faulted = False
+        tw_fault(w, addr, "a system function (write)")
+
+
+def tw_write_opt(w: TuWin, addr: int, width: int, value: int) -> None:
+    """For optional out parameters: nothing when `addr` is NULL."""
+    if addr != 0:
+        tw_write(w, addr, width, value)
+
+
+def tw_host_ptr(w: TuWin, addr: int, need: int) -> int:
+    """Host address of a guest byte with permission `need`, 0 when there is none."""
+    i: int = w.m.find(addr)
+    if i < 0:
+        return 0
+    r: TuRegion = w.m.regions[i]
+    if (r.prot & need) != need:
+        return 0
+    return r.host + (addr - r.base)
+
+
+def tw_copy_in(w: TuWin, dst: int, addr: int, count: int) -> bool:
+    """Guest to the host block `dst`."""
+    done: int = 0
+    while done < count:
+        span: int = tu_span(w.m, addr + done, TU_PROT_R)
+        if span == 0:
+            tw_fault(w, addr + done, "a system function (read)")
+            return False
+        take: int = min(span, count - done)
+        mem.copy(dst + done, tw_host_ptr(w, addr + done, TU_PROT_R), take)
+        done += take
+    return True
+
+
+def tw_copy_out(w: TuWin, addr: int, src: int, count: int) -> bool:
+    """Host block `src` to the guest; nothing is written when the range is not writable."""
+    if count > 0 and not tu_accessible(w.m, addr, count, TU_PROT_W):
+        tw_fault(w, addr, "a system function (write)")
+        return False
+    done: int = 0
+    while done < count:
+        span: int = tu_span(w.m, addr + done, TU_PROT_W)
+        take: int = min(span, count - done)
+        mem.copy(tw_host_ptr(w, addr + done, TU_PROT_W), src + done, take)
+        done += take
+    return True
+
+
+def tw_guest_copy(w: TuWin, dst: int, src: int, count: int) -> bool:
+    """memmove inside the guest."""
+    if count <= 0:
+        return True
+    if count > 1073741824:
+        tw_fault(w, src, "a system function (copy)")
+        return False
+    block: int = mem.alloc(count)
+    ok: bool = tw_copy_in(w, block, src, count) and tw_copy_out(w, dst, block, count)
+    mem.free(block)
+    return ok
+
+
+def tw_guest_fill(w: TuWin, addr: int, value: int, count: int) -> bool:
+    if count <= 0:
+        return True
+    if not tu_accessible(w.m, addr, count, TU_PROT_W):
+        tw_fault(w, addr, "a system function (fill)")
+        return False
+    done: int = 0
+    while done < count:
+        take: int = min(tu_span(w.m, addr + done, TU_PROT_W), count - done)
+        mem.fill(tw_host_ptr(w, addr + done, TU_PROT_W), value & 255, take)
+        done += take
+    return True
+
+
+def tw_put_bytes(w: TuWin, addr: int, raw: list[u8], count: int) -> bool:
+    block: int = tw_bytes_block(raw, count)
+    ok: bool = tw_copy_out(w, addr, block, count)
+    mem.free(block)
+    return ok
+
+
+def tw_get_bytes(w: TuWin, addr: int, count: int) -> list[u8]:
+    out: list[u8] = []
+    i: int = 0
+    while i < count:
+        h: int = tw_host_ptr(w, addr + i, TU_PROT_R)
+        if h == 0:
+            tw_fault(w, addr + i, "a system function (read)")
+            return out
+        take: int = min(tu_span(w.m, addr + i, TU_PROT_R), count - i)
+        k: int = 0
+        while k < take:
+            out.append(u8(mem.read_u8(h + k)))
+            k += 1
+        i += take
+    return out
+
+
+def tw_strlen(w: TuWin, addr: int) -> int:
+    """Length of a NUL terminated guest string; a bad address ends the guest."""
+    n: int = 0
+    while True:
+        h: int = tw_host_ptr(w, addr + n, TU_PROT_R)
+        if h == 0:
+            tw_fault(w, addr + n, "a system function (string)")
+            return 0
+        span: int = tu_span(w.m, addr + n, TU_PROT_R)
+        k: int = 0
+        while k < span:
+            if mem.read_u8(h + k) == 0:
+                return n + k
+            k += 1
+        n += span
+
+
+def tw_wcslen(w: TuWin, addr: int) -> int:
+    n: int = 0
+    while True:
+        if not tu_accessible(w.m, addr + 2 * n, 2, TU_PROT_R):
+            tw_fault(w, addr + 2 * n, "a system function (wide string)")
+            return 0
+        if w.m.load(addr + 2 * n, 2) == 0:
+            return n
+        n += 1
+
+
+def tw_cstr(w: TuWin, addr: int) -> str:
+    """A NUL terminated UTF-8 (the guest's ANSI code page) string."""
+    n: int = tw_strlen(w, addr)
+    if n == 0:
+        return ""
+    return tw_get_bytes(w, addr, n).decode_utf8()
+
+
+def tw_units_text(units: list[u16]) -> str:
+    """UTF-16 units (no NUL) as text."""
+    if len(units) == 0:
+        return ""
+    units.append(u16(0))
+    return units.decode_utf16()
+
+
+def tw_wstr(w: TuWin, addr: int) -> str:
+    n: int = tw_wcslen(w, addr)
+    units: list[u16] = []
+    i: int = 0
+    while i < n:
+        units.append(u16(w.m.load(addr + 2 * i, 2)))
+        i += 1
+    return tw_units_text(units)
+
+
+def tw_utf8_len(text: str) -> int:
+    return len(text.encode_utf8z()) - 1
+
+
+def tw_utf16_len(text: str) -> int:
+    return len(text.encode_utf16z()) - 1
+
+
+def tw_put_cstr(w: TuWin, addr: int, text: str) -> None:
+    raw: list[u8] = text.encode_utf8z()
+    tw_put_bytes(w, addr, raw, len(raw))
+
+
+def tw_put_wstr(w: TuWin, addr: int, text: str) -> None:
+    raw: list[u16] = text.encode_utf16z()
+    block: int = mem.alloc(2 * len(raw))
+    i: int = 0
+    while i < len(raw):
+        mem.write_u16(block + 2 * i, int(raw[i]))
+        i += 1
+    tw_copy_out(w, addr, block, 2 * len(raw))
+    mem.free(block)
+
+
+def tw_data_alloc(w: TuWin, size: int) -> int:
+    """Zeroed bytes in the data area, 16-byte aligned; 0 when it is full."""
+    at: int = w.data_next
+    need: int = (size + 15) // 16 * 16
+    if need > TW_DATA + TW_DATA_SIZE - at:
+        return 0
+    w.data_next = at + need
+    return at
+
+
+def tw_data_string(w: TuWin, text: str) -> int:
+    raw: list[u8] = text.encode_utf8z()
+    at: int = tw_data_alloc(w, len(raw))
+    if at != 0:
+        tw_put_bytes(w, at, raw, len(raw))
+    return at
+
+
+def tw_set_error(w: TuWin, code: int) -> None:
+    w.m.store(TW_TEB + TW_TEB_LAST_ERROR, 4, code)
+
+
+def tw_get_error(w: TuWin) -> int:
+    return w.m.load(TW_TEB + TW_TEB_LAST_ERROR, 4)
+
+
+# ------------------------------------------------------------- arguments ---
+
+def tw_arg(w: TuWin, i: int) -> int:
+    """Integer or pointer argument `i` of the function being run (Win64)."""
+    if i == 0:
+        return w.cpu.regs[10]
+    if i == 1:
+        return w.cpu.regs[2]
+    if i == 2:
+        return w.cpu.regs[8]
+    if i == 3:
+        return w.cpu.regs[9]
+    return tw_read(w, w.cpu.regs[4] + 8 + 8 * i, 8)
+
+
+def tw_u32(w: TuWin, i: int) -> int:
+    return tw_arg(w, i) & 4294967295
+
+
+def tw_i32(w: TuWin, i: int) -> int:
+    v: int = tw_arg(w, i) & 4294967295
+    if v >= 2147483648:
+        v -= 4294967296
+    return v
+
+
+# ------------------------------------------------------------------ heap ---
+
+def tw_class_of(size: int) -> int:
+    if size <= 1024:
+        return (max(size, 1) + 15) // 16
+    c: int = 65
+    cell: int = 2048
+    while cell < size:
+        cell *= 2
+        c += 1
+    return c
+
+
+def tw_class_size(c: int) -> int:
+    if c < 65:
+        return c * 16
+    cell: int = 2048
+    i: int = 65
+    while i < c:
+        cell *= 2
+        i += 1
+    return cell
+
+
+def tw_page_up(n: int) -> int:
+    return (n + TU_PAGE - 1) // TU_PAGE * TU_PAGE
+
+
+def tw_heap_alloc(w: TuWin, size: int, zero: bool) -> int:
+    """A 16-byte aligned block, 0 when out of memory."""
+    if size < 0 or size > 1073741824:
+        return 0
+    if size > TW_SMALL_MAX:
+        total: int = tw_page_up(size)
+        big: int = w.big_next
+        if not w.m.map(big, total, TU_PROT_R | TU_PROT_W):
+            return 0
+        w.big_next = big + total + TU_PAGE
+        w.heap_live[big] = size
+        return big
+    c: int = tw_class_of(size)
+    at: int = 0
+    if len(w.heap_free[c]) > 0:
+        at = w.heap_free[c].pop()
+        if zero:
+            tw_guest_fill(w, at, 0, tw_class_size(c))
+    else:
+        cell: int = tw_class_size(c)
+        if w.heap_end - w.heap_next < cell:
+            if not w.m.map(w.arena_next, TW_ARENA, TU_PROT_R | TU_PROT_W):
+                return 0
+            w.heap_next = w.arena_next
+            w.heap_end = w.arena_next + TW_ARENA
+            w.arena_next += TW_ARENA
+        at = w.heap_next
+        w.heap_next += cell
+    w.heap_live[at] = size
+    return at
+
+
+def tw_heap_size(w: TuWin, at: int) -> int:
+    """Requested size of a live block, -1 for anything else."""
+    return w.heap_live.get(at, -1)
+
+
+def tw_heap_release(w: TuWin, at: int) -> None:
+    """Release a live block."""
+    size: int = w.heap_live.get(at, -1)
+    w.heap_live.pop(at)
+    if size > TW_SMALL_MAX:
+        w.m.unmap(at, tw_page_up(size))
+    else:
+        w.heap_free[tw_class_of(size)].append(at)
+
+
+def tw_heap_free(w: TuWin, at: int) -> bool:
+    """False (and the guest is ended, as Windows would) for a pointer that is not a live block."""
+    if at == 0:
+        return True
+    if w.heap_live.get(at, -1) < 0:
+        tw_stop(w, TW_STATUS_HEAP_CORRUPTION, "heap corruption: free of " + tw_hex(at) + " (not an allocated block)")
+        return False
+    tw_heap_release(w, at)
+    return True
+
+
+def tw_heap_realloc(w: TuWin, at: int, size: int, zero: bool) -> int:
+    """The resized block; 0 (old block kept) when out of memory."""
+    old: int = w.heap_live.get(at, -1)
+    if old < 0:
+        tw_stop(w, TW_STATUS_HEAP_CORRUPTION, "heap corruption: realloc of " + tw_hex(at) + " (not an allocated block)")
+        return 0
+    if size < 0:
+        return 0
+    fits: bool = False
+    if old > TW_SMALL_MAX:
+        fits = size > TW_SMALL_MAX and tw_page_up(size) == tw_page_up(old)
+    else:
+        fits = size <= TW_SMALL_MAX and tw_class_of(size) == tw_class_of(old)
+    if fits:
+        w.heap_live[at] = size
+        if zero and size > old:
+            tw_guest_fill(w, at + old, 0, size - old)
+        return at
+    fresh: int = tw_heap_alloc(w, size, zero)
+    if fresh == 0:
+        return 0
+    tw_guest_copy(w, fresh, at, min(old, size))
+    tw_heap_release(w, at)
+    return fresh
+
+
+# --------------------------------------------------------------- handles ---
+
+def tw_handle(w: TuWin, value: int) -> int:
+    """Slot of an open handle, or -1."""
+    slot: int = value - TW_HANDLE_BASE
+    if slot < 0 or slot % 4 != 0:
+        return -1
+    slot = slot // 4
+    if slot >= len(w.handles) or w.handles[slot].kind == TW_H_CLOSED:
+        return -1
+    return slot
+
+
+def tw_handle_add(w: TuWin, h: TwHandle) -> int:
+    """The handle value, or 0 when the table is full."""
+    i: int = 3
+    while i < len(w.handles):
+        if w.handles[i].kind == TW_H_CLOSED:
+            w.handles[i] = h
+            return TW_HANDLE_BASE + 4 * i
+        i += 1
+    if len(w.handles) >= TW_MAX_HANDLES:
+        return 0
+    w.handles.append(h)
+    return TW_HANDLE_BASE + 4 * (len(w.handles) - 1)
+
+
+def tw_handle_close(w: TuWin, slot: int) -> None:
+    h: TwHandle = w.handles[slot]
+    if h.kind == TW_H_FILE and h.host >= 0:
+        host_fs_close(h.host)
+    w.handles[slot] = TwHandle(TW_H_CLOSED)
