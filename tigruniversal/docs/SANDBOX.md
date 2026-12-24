@@ -20,6 +20,9 @@ WSL, the macOS variant has not been run on a Mac, and a start costs more (about 
 **Fail closed.** If any step of the setup fails, nothing of the program runs: `tu: sandbox
 unavailable: ...`, exit 125. There is no fallback to an unconfined run.
 
+**Android and ARM64 Linux hosts have no sandbox:** `--sandbox` is always refused there (exit 125).
+The Linux code below is written for x86-64 system call numbers and `open(2)` flags.
+
 ### What it allows
 
 | | Windows x64 | Linux x64 | macOS |

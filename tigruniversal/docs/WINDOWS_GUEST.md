@@ -10,6 +10,8 @@
 
 `tigruniversal check prog.exe` lists the imports that are not implemented. A program may still run: an unimplemented import ends it only when it is called (functions) or read (variables), with its name and exit 125. Unsupported options, instructions and direct `syscall` also end it with 125. Exit 124 is the instruction limit.
 
+Instructions are those of Linux guests (x86-64-v3 through CPUID); `IsProcessorFeaturePresent` names nothing above SSE2.
+
 `TU_WIN_TRACE=1` in the environment prints each host call.
 
 ## Not there
@@ -17,7 +19,6 @@
 - Guest DLLs, and any DLL other than the two above. Programs built by MSVC or against the UCRT (`api-ms-win-crt-*`) mostly do not run. Built with MinGW for `msvcrt`, or by the Tigr compiler, is what is tested.
 - Table-based SEH: `__try`/`__except` and C++ exceptions.
 - `scanf` family and the math functions of `msvcrt` (MinGW's default `__USE_MINGW_ANSI_STDIO` mode brings its own `sscanf` and math).
-- SSE3, SSSE3, SSE4, AVX.
 - `HeapCreate`, overlapped I/O, `SetConsoleMode`, FLS callbacks, `--ffi-manifest`.
 
 ## Differences from Windows

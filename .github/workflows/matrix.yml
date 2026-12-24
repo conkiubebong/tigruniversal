@@ -12,8 +12,8 @@ env:
 
 jobs:
   oracle:
-    # 24.04 compiles for baseline x86-64. Newer amd64v3 images emit AVX2, which the runtime
-    # does not execute.
+    # 24.04 compiles for baseline x86-64, so every host CPU can record the native output. (The
+    # runtime itself executes x86-64-v3; tests/simd covers it with local hardware.)
     runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@v4
@@ -50,6 +50,7 @@ jobs:
               @{ name = 'linux-x64'; exe = ''; skip = 'mcp|linux_io|jit|ffi|sock_win|soft_'; flags = @('--debug', '--target', 'linux-x64', '--features', 'linux-host') }
               @{ name = 'macos-x64'; exe = ''; skip = 'mcp|linux_io|jit|ffi|sock_win|soft_'; flags = @('--release', '--target', 'macos-x64', '--features', 'macos-host') }
               @{ name = 'macos-arm64'; exe = ''; skip = 'mcp|linux_io|jit|ffi|sock_win|soft_'; flags = @('--release', '--target', 'macos-arm64', '--features', 'macos-host,arm64-host,softfp') }
+              @{ name = 'android-arm64'; exe = ''; skip = 'mcp|linux_io|jit|ffi|sock_win|soft_'; flags = @('--release', '--target', 'android-arm64', '--features', 'linux-host,android-host,arm64-host,softfp') }
           )
           $failed = 0
           foreach ($h in $hosts) {
@@ -117,6 +118,7 @@ jobs:
           - { label: 'macOS Intel', runner: macos-15-intel, host: macos-x64, engines: 'interp' }
           - { label: 'macOS Apple Silicon (Rosetta)', runner: macos-latest, host: macos-x64, engines: 'interp' }
           - { label: 'macOS Apple Silicon (native)', runner: macos-26, host: macos-arm64, engines: 'interp' }
+          - { label: 'Android ARM64 (Bionic container)', runner: ubuntu-24.04-arm, host: android-arm64, engines: 'interp' }
     name: test (${{ matrix.label }})
     runs-on: ${{ matrix.runner }}
     timeout-minutes: 30
@@ -130,6 +132,24 @@ jobs:
       - uses: actions/download-artifact@v4
         with:
           name: guests
+      # The runner has no Bionic. The termux-docker image does (Android 9, API 28) and runs on the
+      # runner's ARM64 kernel; each program below is replaced by a script that runs it there, so
+      # the steps after this one are the same as on the other hosts. A test oracle only.
+      - name: Run the Android binaries in a Bionic container
+        if: matrix.host == 'android-arm64'
+        shell: bash
+        run: |
+          docker run -d -i --name bionic --network host --security-opt seccomp=unconfined \
+            -v "$PWD:$PWD" --entrypoint /system/bin/sh termux/termux-docker:aarch64
+          mv out/android-arm64 out/android-arm64-bin
+          chmod -R +x out/android-arm64-bin
+          (cd out/android-arm64-bin && find . -type f) | while read -r f; do
+            mkdir -p "$(dirname "out/android-arm64/$f")"
+            printf '#!/bin/sh\nexec docker exec -i -w "$PWD" bionic %s "$@"\n' \
+              "$PWD/out/android-arm64-bin/${f#./}" > "out/android-arm64/$f"
+            chmod +x "out/android-arm64/$f"
+          done
+          out/android-arm64/tigruniversal run tests/fixtures/hello.elf
       - name: Unit tests
         shell: bash
         run: |

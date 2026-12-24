@@ -2,9 +2,16 @@
 
 tu_sandbox_start(spec) returns -1 when this process is now confined and the run goes on in it
 (Linux, macOS), or the exit status of the run (Windows runs it in a confined child; 125 on any
-host means it could not be confined and nothing ran). It must be called before anything of the
+host means it could not be confined and nothing ran; Android and ARM64 Linux always do). It must be called before anything of the
 program is read. tu_sandbox_child is what the Windows child calls first.
 """
+#if feature("linux-host")
+#if feature("arm64-host")
+import mem
+
+from tigruniversal.tu_sandbox_api import TuSandboxSpec
+#endif
+#endif
 #if feature("macos-host")
 from tigruniversal.macos.tu_sandbox_macos import tu_sandbox_start
 
@@ -13,7 +20,24 @@ def tu_sandbox_child(link: str) -> str:
     return "sandbox unavailable: --sandbox-child is only used on Windows"
 #else
 #if feature("linux-host")
+#if feature("arm64-host")
+# Android and other AArch64 hosts: the Linux sandbox is written for x86-64 (system call numbers, the
+# seccomp architecture check, open(2) flags), so --sandbox is refused and nothing runs.
+from tigruniversal.tu_host import host_stream_write
+
+
+def tu_sandbox_start(spec: TuSandboxSpec) -> int:
+    raw: list[u8] = "tu: sandbox unavailable: --sandbox is not supported on an ARM64 Linux or Android host\n".encode_utf8z()
+    count: int = len(raw) - 1
+    block: int = mem.alloc(count + 1)
+    for i in range(count):
+        mem.write_u8(block + i, int(raw[i]))
+    host_stream_write(2, block, count)
+    mem.free(block)
+    return 125
+#else
 from tigruniversal.linux.tu_sandbox_linux import tu_sandbox_start
+#endif
 
 
 def tu_sandbox_child(link: str) -> str:

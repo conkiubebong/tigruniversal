@@ -1,9 +1,68 @@
 # Porting the runtime to another host
 
 Hosts: **windows-x64** (default), **linux-x64**, **macos-x64** (also runs on Apple Silicon through
-Rosetta 2) and **macos-arm64** (native). DaoMai cross-compiles all four from Windows; CI builds and
-runs them ([CROSS_MATRIX.md](CROSS_MATRIX.md)). macos-arm64 needs DaoMai 0.2.39 or later. There is no
-Linux ARM64 or Android host.
+Rosetta 2), **macos-arm64** (native) and **android-arm64**. DaoMai cross-compiles all five from
+Windows; CI builds and runs the first four ([CROSS_MATRIX.md](CROSS_MATRIX.md)) and has a job for
+Android that has not run yet. The ARM64 builds need DaoMai 0.2.39 or later. There is no
+[Linux ARM64](#linux-arm64) host.
+
+## android-arm64
+
+```powershell
+daomai build cli\main.tg -o tigruniversal --path . --release --target android-arm64 --features linux-host,android-host,arm64-host,softfp
+```
+
+For Android 9 (API 28) or later. Interpreter only, without FFI or the MCP server, and `--sandbox` is
+refused (the Linux sandbox is written for x86-64; [SANDBOX.md](SANDBOX.md)). Not tried on a
+device or an Android emulator: see the test results below.
+
+- `linux-host` selects the Linux host layer. `android-host` binds it to Bionic
+  (`tigruniversal/android/tu_libc_android.tg`): `libc.so`, `__errno`, `realpath`.
+- `statx` and `renameat2` need API 30, so `statx` is filled in from `fstatat`, and a rename that
+  must not replace checks for the target first, which is not atomic against other host processes.
+- `arm64-host`: `O_DIRECTORY` and `O_NOFOLLOW` have other numbers on AArch64. With the x86-64
+  values the host layer follows symbolic links.
+- An Android binary's `sys.argv` starts with the program name, unlike a Linux x64 one.
+- `softfp` as on macos-arm64 below.
+
+Run on 2026-12-24 with `qemu-aarch64` 10.0.13 and the Bionic of an AOSP system image on x86-64
+Linux (test oracle only), guest programs as in `tests/run_cross_guests.sh`:
+
+| Suite | Passed | Note |
+|---|---|---|
+| Unit tests | 14/15 | `test_linux_abi`: 20000 `mmap`/`munmap` took 51 s against a 10 s limit (0.6 s on Windows) |
+| Fixtures | 24/24 | |
+| musl guests | 39/39 | `net-tcp_threads` passed 3 of 3 alone (140 s), after exceeding 300 s once beside the unit tests |
+| glibc guests | 39/39 | |
+
+Emulated software floating point is slow: `fp-x87` took 35 minutes. CI allows each program 120 s,
+which only the run on ARM64 hardware can show to be enough.
+
+## Linux ARM64
+
+Blocked in the compiler: DaoMai 0.2.39 has no such target.
+
+```python
+def main() -> None:
+    print("hi")
+
+
+main()
+```
+
+```
+> daomai build hi.tg -o hi --target linux-arm64
+daomai: unsupported target linux-arm64; see daomai target list
+```
+
+Its AArch64 generator (`compiler/native/arm64/codegen.tg`) has an internal `"linux"` variant that no
+target name selects, and that binds no C library: the heap's `malloc`/`free`, the file functions and
+`@extern` calls are emitted only for Bionic and macOS. A glibc target needs those imports from
+`libc.so.6` with the interpreter `/lib/ld-linux-aarch64.so.1`. The `android-arm64` binary is not a
+substitute: it asks for Android's `/system/bin/linker64`.
+
+On the runtime side the features would be `linux-host,arm64-host,softfp`; that combination is
+untested.
 
 ## macos-arm64
 
@@ -51,7 +110,7 @@ the release build 0.8 s. The binary links `libc.so.6` dynamically.
 | `tu_host.tg`, `tu_sock.tg`, `tu_gmem_pages.tg` | import the `windows/`, `linux/` or `macos/` backend, same signatures |
 | `tu_fp_host.tg` | stub entry (System V: `mov rcx, rdi`) and how a stub is called |
 | `cli/main.tg` | Linux `sys.argv` has no program name (Tigr `specs/application-arguments.md`) |
-| `tu_sandbox.tg` | `run --sandbox`: a confined child and a broker (Windows), Landlock and seccomp (Linux), `sandbox_init` (macOS) ([SANDBOX.md](SANDBOX.md)) |
+| `tu_sandbox.tg` | `run --sandbox`: a confined child and a broker (Windows), Landlock and seccomp (Linux x64; refused on ARM64), `sandbox_init` (macOS) ([SANDBOX.md](SANDBOX.md)) |
 
 There is no compile-time target predicate in Tigr, only features, so both flags must be given.
 The MCP server (`mcp/`) is Windows only. So is the JIT (`tu_jit.tg`): it needs indirect calls

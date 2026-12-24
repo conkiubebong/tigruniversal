@@ -10,15 +10,15 @@ Download from the [latest release](https://github.com/conkiubebong/tigruniversal
 | macOS Intel | `tigruniversal-vX.Y.Z-macos-x64` | `chmod +x`; `xattr -d com.apple.quarantine` after a browser download; interpreter only |
 | macOS Apple Silicon | `tigruniversal-vX.Y.Z-macos-arm64` (v0.1.4 and later) | `chmod +x`; `xattr -d com.apple.quarantine` after a browser download; interpreter only |
 
-Build: `daomai build cli\main.tg -o tigruniversal.exe --path . --release` (DaoMai 0.2.36 or later; macOS ARM64 needs 0.2.39). Library: `daomai install tigruniversal`. License: MIT or Apache-2.0, at your option ([tigruniversal/](tigruniversal/)).
+Build: `daomai build cli\main.tg -o tigruniversal.exe --path . --release` (DaoMai 0.2.36 or later; the ARM64 targets need 0.2.39). Library: `daomai install tigruniversal`. License: MIT or Apache-2.0, at your option ([tigruniversal/](tigruniversal/)).
 
 ## Status (2026-12-24, DaoMai 0.2.39)
 - Works: static and dynamic Linux x64 programs (musl and glibc), BusyBox and its shell, fork/execve/pipes, files through explicit mounts, x87, SSE through SSE4.2, AVX, AVX2, FMA, F16C and BMI1/2 (the x86-64-v3 set; CPUID reports no AVX-512, AES or carry-less multiply). Interpreter by default; `--engine dbt` translates blocks and is much faster (AVX and BMI instructions only when the host CPU has AVX2, FMA and BMI2; otherwise they are interpreted).
 - Simple Windows x64 console programs (`run prog.exe`), with a small `kernel32`/`msvcrt` written in Tigr; no threads, no other DLLs ([tigruniversal/docs/WINDOWS_GUEST.md](tigruniversal/docs/WINDOWS_GUEST.md)).
 - Also: opt-in FFI to listed Windows DLL functions, `inspect` for PE and Mach-O, and simple macOS x86-64 command line programs: a small stand-in for libSystem, everything else is refused by name ([tigruniversal/docs/DARWIN.md](tigruniversal/docs/DARWIN.md)).
 - Threads and sockets: pthread programs run; all guest threads share one host thread unless `run --engine dbt --parallel` (opt-in, Windows x64; [tigruniversal/docs/THREADS.md](tigruniversal/docs/THREADS.md)). TCP and UDP over IPv4/IPv6, epoll, select, eventfd and socketpair; networking is off unless `run --net`.
-- Not yet: AVX-512, AES, PCLMULQDQ, SHA, GFNI, ARM64 macOS programs, Linux ARM64 and Android hosts.
-- Linux and macOS hosts run the interpreter only, without FFI or the MCP server ([tigruniversal/docs/PORTING.md](tigruniversal/docs/PORTING.md)). What each host passes: [tigruniversal/docs/CROSS_MATRIX.md](tigruniversal/docs/CROSS_MATRIX.md).
+- Not yet: AVX-512, AES, PCLMULQDQ, SHA, GFNI, ARM64 macOS programs, Linux ARM64 hosts. Android ARM64 builds from source (interpreter only, no `--sandbox`) but has only run under emulation ([PORTING.md](tigruniversal/docs/PORTING.md#android-arm64)).
+- Linux, macOS and Android hosts run the interpreter only, without FFI or the MCP server ([tigruniversal/docs/PORTING.md](tigruniversal/docs/PORTING.md)). What each host passes: [tigruniversal/docs/CROSS_MATRIX.md](tigruniversal/docs/CROSS_MATRIX.md).
 - `run --sandbox` confines the runtime itself with the operating system (files outside `--mount`, network without `--net`, new processes, memory); it is off by default. Tested on Windows and Linux, not yet on macOS. What it does not protect: [tigruniversal/docs/SANDBOX.md](tigruniversal/docs/SANDBOX.md). It is no VM: do not run deliberately hostile programs.
 - Build and test: [tigruniversal/docs/TESTING.md](tigruniversal/docs/TESTING.md). Design: [tigruniversal/docs/INTERFACES.md](tigruniversal/docs/INTERFACES.md).
 

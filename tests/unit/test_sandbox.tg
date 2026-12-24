@@ -6,6 +6,7 @@ refusal inside means something.
 
 Windows: this program starts itself confined through the launcher of the command line tool.
 Linux and macOS: a forked child confines itself with the call the command line tool makes.
+Android and ARM64 Linux have no sandbox: only the refusal is checked.
 """
 import mem
 import sys
@@ -105,6 +106,21 @@ def accepted(listener: int) -> int:
 
 
 #if feature("linux-host")
+#if feature("arm64-host")
+
+# No sandbox on this host (Android, ARM64 Linux): --sandbox must refuse, never run unconfined.
+def test_refused() -> None:
+    spec: TuSandboxSpec = TuSandboxSpec()
+    spec.image = "/proc/self/exe"
+    check("--sandbox refuses on this host", tu_sandbox_start(spec) == 125)
+
+
+test_refused()
+say("test_sandbox: checks " + str(tally.checks) + " failures " + str(tally.failures))
+if tally.failures != 0:
+    sys.exit(1)
+
+#else
 
 @extern("C", dll="libc.so.6", name="syscall")
 def sys6(number: int, a: int, b: int, c: int, d: int, e: int) -> int:
@@ -305,6 +321,7 @@ say("test_sandbox: checks " + str(tally.checks) + " failures " + str(tally.failu
 if tally.failures != 0:
     sys.exit(1)
 
+#endif
 #else
 #if feature("macos-host")
 

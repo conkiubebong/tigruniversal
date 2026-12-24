@@ -30,10 +30,10 @@
 | `tu_jit_vex.tg` | VEX and bit-count instructions in the block translator |
 | `tu_soft*.tg` | the same instructions computed in software (`--features softfp`, for non-x64 hosts) |
 | `tu_host.tg`, `tu_host_api.tg`, `tu_gmem_pages.tg` | OS-neutral interface; they select a backend |
-| `windows/`, `linux/`, `macos/` | the files with OS calls |
+| `windows/`, `linux/`, `macos/`, `android/` | the files with OS calls (`android/` binds the `linux/` backends to Bionic) |
 
 ## Dependencies
 None besides the Tigr compiler built-ins.
 
 ## Not supported
-Parallel execution of guest threads on Linux and macOS hosts or with the interpreter (they share one host thread), AF_UNIX path sockets, AVX-512, AES, PCLMULQDQ, SHA, GFNI, ARM64 Mach-O programs and Mach-O programs that need more than a few libSystem functions, Linux ARM64 and Android hosts. The Linux x64 host works only in `--debug` builds. The native macOS ARM64 host needs DaoMai 0.2.39 or later. Linux and macOS hosts have no `dbt`, FFI or MCP server.
+Parallel execution of guest threads on Linux and macOS hosts or with the interpreter (they share one host thread), AF_UNIX path sockets, AVX-512, AES, PCLMULQDQ, SHA, GFNI, ARM64 Mach-O programs and Mach-O programs that need more than a few libSystem functions, Linux ARM64 hosts. Android ARM64 builds but has only run under `qemu-aarch64`, and has no `--sandbox`. The Linux x64 host works only in `--debug` builds. The native macOS ARM64 host needs DaoMai 0.2.39 or later. Linux, macOS and Android hosts have no `dbt`, FFI or MCP server.

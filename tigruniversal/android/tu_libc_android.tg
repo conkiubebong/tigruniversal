@@ -1,0 +1,237 @@
+"""The libc functions of the linux backends, bound to Android's Bionic (feature "android-host").
+
+Import through `tigruniversal/linux/`, not directly. Names and signatures are those the linux
+modules declare for glibc. AArch64 only (`struct stat` below).
+
+Every imported symbol exists from API 28 (`getrandom`). `statx` and `renameat2` came with API 30,
+and a missing symbol stops the program at load, so both are provided here instead.
+"""
+import mem
+
+# ----------------------------------------------------- tu_host_linux, tu_pages_linux ---
+@extern("C", dll="libc.so", name="read")
+def libc_read(fd: i32, buffer: int, count: int) -> int:
+    pass
+
+@extern("C", dll="libc.so", name="write")
+def libc_write(fd: i32, buffer: int, count: int) -> int:
+    pass
+
+@extern("C", dll="libc.so", name="open64")
+def libc_open(path: list[u8], flags: i32) -> i32:
+    pass
+
+@extern("C", dll="libc.so", name="close")
+def libc_close(fd: i32) -> i32:
+    pass
+
+@extern("C", dll="libc.so", name="lseek64")
+def libc_lseek(fd: i32, offset: int, whence: i32) -> int:
+    pass
+
+@extern("C", dll="libc.so", name="fstatat")
+def libc_fstatat(dirfd: i32, path: list[u8], out: int, flags: i32) -> i32:
+    pass
+
+
+def libc_statx(dirfd: i32, path: list[u8], flags: i32, mask: u32, out: int) -> i32:
+    """statx through fstatat: fills the fields of struct statx that tu_host_linux reads."""
+    # AArch64 struct stat: dev 0, ino 8, mode 16, nlink 20, size 48, atime 72, mtime 88, ctime 104.
+    info: int = mem.alloc(128)
+    status: i32 = libc_fstatat(dirfd, path, info, flags)
+    if int(status) == 0:
+        mem.fill(out, 0, 256)
+        mem.write_u32(out + 16, mem.read_u32(info + 20))
+        mem.write_u16(out + 28, mem.read_u32(info + 16) & 65535)
+        mem.write_u64(out + 32, mem.read_u64(info + 8))
+        mem.write_u64(out + 40, mem.read_u64(info + 48))
+        # atime, ctime, mtime: seconds and nanoseconds.
+        mem.write_u64(out + 64, mem.read_u64(info + 72))
+        mem.write_u32(out + 72, mem.read_u32(info + 80))
+        mem.write_u64(out + 96, mem.read_u64(info + 104))
+        mem.write_u32(out + 104, mem.read_u32(info + 112))
+        mem.write_u64(out + 112, mem.read_u64(info + 88))
+        mem.write_u32(out + 120, mem.read_u32(info + 96))
+        device: int = mem.read_u64(info)
+        mem.write_u32(out + 136, ((device >> 8) & 4095) | ((device >> 32) & 4294963200))
+        mem.write_u32(out + 140, (device & 255) | ((device >> 12) & 4294967040))
+    mem.free(info)
+    return status
+
+@extern("C", dll="libc.so", name="isatty")
+def libc_isatty(fd: i32) -> i32:
+    pass
+
+@extern("C", dll="libc.so", name="ioctl")
+def libc_ioctl(fd: i32, request: int, arg: int) -> i32:
+    pass
+
+@extern("C", dll="libc.so", name="getrandom")
+def libc_getrandom(buffer: int, count: int, flags: u32) -> int:
+    pass
+
+@extern("C", dll="libc.so", name="clock_gettime")
+def libc_clock_gettime(clock: i32, out: int) -> i32:
+    pass
+
+@extern("C", dll="libc.so", name="nanosleep")
+def libc_nanosleep(request: int, remaining: int) -> i32:
+    pass
+
+@extern("C", dll="libc.so", name="getpid")
+def libc_getpid() -> i32:
+    pass
+
+@extern("C", dll="libc.so", name="signal")
+def libc_signal(number: i32, handler: int) -> int:
+    pass
+
+@extern("C", dll="libc.so", name="__errno")
+def libc_errno_location() -> int:
+    pass
+
+@extern("C", dll="libc.so", name="openat64")
+def libc_openat(dirfd: i32, name: list[u8], flags: i32, mode: u32) -> i32:
+    pass
+
+@extern("C", dll="libc.so", name="realpath")
+def libc_realpath(path: list[u8], resolved: int) -> int:
+    pass
+
+
+def libc_canonical(path: list[u8]) -> int:
+    """canonicalize_file_name: a block to release with `libc_free`, or 0."""
+    return libc_realpath(path, 0)
+
+
+@extern("C", dll="libc.so", name="free")
+def libc_free(block: int) -> None:
+    pass
+
+@extern("C", dll="libc.so", name="calloc")
+def libc_calloc(count: int, size: int) -> int:
+    pass
+
+@extern("C", dll="libc.so", name="pread64")
+def libc_pread(fd: i32, buffer: int, count: int, offset: int) -> int:
+    pass
+
+@extern("C", dll="libc.so", name="pwrite64")
+def libc_pwrite(fd: i32, buffer: int, count: int, offset: int) -> int:
+    pass
+
+@extern("C", dll="libc.so", name="ftruncate64")
+def libc_ftruncate(fd: i32, size: int) -> i32:
+    pass
+
+@extern("C", dll="libc.so", name="fsync")
+def libc_fsync(fd: i32) -> i32:
+    pass
+
+@extern("C", dll="libc.so", name="fdopendir")
+def libc_fdopendir(fd: i32) -> int:
+    pass
+
+@extern("C", dll="libc.so", name="readdir64")
+def libc_readdir(directory: int) -> int:
+    pass
+
+@extern("C", dll="libc.so", name="closedir")
+def libc_closedir(directory: int) -> i32:
+    pass
+
+@extern("C", dll="libc.so", name="mkdirat")
+def libc_mkdirat(dirfd: i32, name: list[u8], mode: u32) -> i32:
+    pass
+
+@extern("C", dll="libc.so", name="unlinkat")
+def libc_unlinkat(dirfd: i32, name: list[u8], flags: i32) -> i32:
+    pass
+
+@extern("C", dll="libc.so", name="renameat")
+def libc_renameat(from_fd: i32, from_name: list[u8], to_fd: i32, to_name: list[u8]) -> i32:
+    pass
+
+def libc_renameat2(from_fd: i32, from_name: list[u8], to_fd: i32, to_name: list[u8], flags: u32) -> i32:
+    """Fails with EINVAL, as a file system without the flag does: the caller then checks for the
+    target and renames. Unlike renameat2 that is not atomic against other processes."""
+    mem.write_i32(libc_errno_location(), 22)
+    return i32(-1)
+
+
+# ------------------------------------------------------------------- tu_sock_linux ---
+@extern("C", dll="libc.so", name="socket")
+def tu_sl_socket(af: i32, kind: i32, proto: i32) -> i32:
+    pass
+
+@extern("C", dll="libc.so", name="close")
+def tu_sl_close(fd: i32) -> i32:
+    pass
+
+@extern("C", dll="libc.so", name="connect")
+def tu_sl_connect(fd: i32, address: int, size: u32) -> i32:
+    pass
+
+@extern("C", dll="libc.so", name="bind")
+def tu_sl_bind(fd: i32, address: int, size: u32) -> i32:
+    pass
+
+@extern("C", dll="libc.so", name="listen")
+def tu_sl_listen(fd: i32, backlog: i32) -> i32:
+    pass
+
+@extern("C", dll="libc.so", name="accept4")
+def tu_sl_accept4(fd: i32, address: int, size: int, flags: i32) -> i32:
+    pass
+
+@extern("C", dll="libc.so", name="send")
+def tu_sl_send(fd: i32, buffer: int, count: int, flags: i32) -> int:
+    pass
+
+@extern("C", dll="libc.so", name="recv")
+def tu_sl_recv(fd: i32, buffer: int, count: int, flags: i32) -> int:
+    pass
+
+@extern("C", dll="libc.so", name="sendto")
+def tu_sl_sendto(fd: i32, buffer: int, count: int, flags: i32, address: int, size: u32) -> int:
+    pass
+
+@extern("C", dll="libc.so", name="recvfrom")
+def tu_sl_recvfrom(fd: i32, buffer: int, count: int, flags: i32, address: int, size: int) -> int:
+    pass
+
+@extern("C", dll="libc.so", name="getsockname")
+def tu_sl_getsockname(fd: i32, address: int, size: int) -> i32:
+    pass
+
+@extern("C", dll="libc.so", name="getpeername")
+def tu_sl_getpeername(fd: i32, address: int, size: int) -> i32:
+    pass
+
+@extern("C", dll="libc.so", name="setsockopt")
+def tu_sl_setsockopt(fd: i32, level: i32, name: i32, value: int, size: u32) -> i32:
+    pass
+
+@extern("C", dll="libc.so", name="getsockopt")
+def tu_sl_getsockopt(fd: i32, level: i32, name: i32, value: int, size: int) -> i32:
+    pass
+
+@extern("C", dll="libc.so", name="shutdown")
+def tu_sl_shutdown(fd: i32, how: i32) -> i32:
+    pass
+
+@extern("C", dll="libc.so", name="poll")
+def tu_sl_poll(fds: int, count: int, timeout: i32) -> i32:
+    pass
+
+@extern("C", dll="libc.so", name="ioctl")
+def tu_sl_ioctl(fd: i32, request: int, argument: int) -> i32:
+    pass
+
+@extern("C", dll="libc.so", name="clock_gettime")
+def tu_sl_clock(clock: i32, out: int) -> i32:
+    pass
+
+@extern("C", dll="libc.so", name="__errno")
+def tu_sl_errno_location() -> int:
+    pass
