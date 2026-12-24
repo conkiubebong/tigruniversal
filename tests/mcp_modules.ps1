@@ -10,7 +10,8 @@ if (-not $git) {
 }
 if (-not $git) { throw 'git was not found' }
 
-$paths = @('--path', (Join-Path $root 'mcp'))
+# The root is for tigruniversal.windows.tu_sandbox_win, shared with the command line tool.
+$paths = @('--path', (Join-Path $root 'mcp'), '--path', $root)
 foreach ($m in (Get-Content -Raw (Join-Path $root 'mcp\modules.lock.json') | ConvertFrom-Json).modules) {
     if ($m.commit -notmatch '^[0-9a-f]{40}$') { throw "$($m.name): the lock needs a full commit id" }
     $dir = Join-Path $root "work\mcp-modules\$($m.name)"
