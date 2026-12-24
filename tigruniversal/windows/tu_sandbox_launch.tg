@@ -1,0 +1,621 @@
+"""The unconfined parent of `run --sandbox` on Windows: starts a confined copy of the runtime
+(tu_sandbox_win) and answers its requests (tu_broker).
+
+The parent trusts nothing it reads from the child. It serves the three standard streams, the one
+program image and the mounted directories, through the same host functions as an unconfined run
+(which never follow a link below the root), and refuses a change to a read-only mount.
+"""
+
+import mem
+
+from tigruniversal.tu_host_api import TU_HOST_EACCES, TU_HOST_EBADF, TU_HOST_EINVAL, TU_HOST_ENOENT, TU_HOST_EIO, TU_HOST_ETOOBIG, TU_HOST_O_READ, TU_HOST_O_WRITE, TU_HOST_O_CREATE, TU_HOST_O_EXCL, TU_HOST_O_TRUNC, TuHostFile, TuHostStat, TuHostDirent, TuHostRoot
+from tigruniversal.tu_sandbox_api import TuSandboxSpec
+from tigruniversal.tu_vfs import tu_host_name
+from tigruniversal.windows.tu_broker import tu_bk_read_exact, tu_bk_write_exact, tu_bk_text, tu_bk_store, tu_bk_connect, TU_BK_STREAM_KIND, TU_BK_STREAM_READ, TU_BK_STREAM_WRITE, TU_BK_STREAM_SEEK, TU_BK_TERMINAL_SIZE, TU_BK_IMAGE, TU_BK_STAT, TU_BK_FSTAT, TU_BK_OPEN, TU_BK_CLOSE, TU_BK_PREAD, TU_BK_PWRITE, TU_BK_TRUNCATE, TU_BK_SYNC, TU_BK_LIST, TU_BK_MKDIR, TU_BK_REMOVE, TU_BK_RENAME, TU_BK_CHUNK, TU_BK_LIMIT
+from tigruniversal.windows.tu_sandbox_win import SandboxPlan, SandboxProcess, sandbox_prepare, sandbox_stage, sandbox_cleanup, sandbox_remove, sandbox_process, sandbox_forced, sandbox_in_appcontainer
+from tigruniversal.windows.tu_host_windows import host_stream_kind, host_stream_read, host_stream_write, host_stream_seek, host_terminal_size, host_read_file, host_fs_root, host_fs_stat, host_fs_fstat, host_fs_open, host_fs_close, host_fs_pread, host_fs_pwrite, host_fs_truncate, host_fs_sync, host_fs_list, host_fs_mkdir, host_fs_remove, host_fs_rename
+
+@extern("C", dll="kernel32.dll", name="CreatePipe")
+def tu_sbl_create_pipe(read: list[int], write: list[int], security: int, size: u32) -> i32:
+    pass
+
+@extern("C", dll="kernel32.dll", name="SetHandleInformation")
+def tu_sbl_set_handle(handle: int, mask: u32, flags: u32) -> i32:
+    pass
+
+@extern("C", dll="kernel32.dll", name="CreateFileW")
+def tu_sbl_create_file(name: int, access: u32, share: u32, security: int, disposition: u32, flags: u32, template: int) -> int:
+    pass
+
+@extern("C", dll="kernel32.dll", name="CloseHandle")
+def tu_sbl_close(handle: int) -> i32:
+    pass
+
+@extern("C", dll="kernel32.dll", name="ReadFile")
+def tu_sbl_read_file(file: int, buffer: int, count: u32, done: list[u32], overlapped: int) -> i32:
+    pass
+
+@extern("C", dll="kernel32.dll", name="SetFilePointerEx")
+def tu_sbl_seek(file: int, distance: int, position: int, method: u32) -> i32:
+    pass
+
+@extern("C", dll="kernel32.dll", name="WaitForSingleObject")
+def tu_sbl_wait(handle: int, milliseconds: u32) -> u32:
+    pass
+
+@extern("C", dll="kernel32.dll", name="GetExitCodeProcess")
+def tu_sbl_exit_code(process: int, code: list[u32]) -> i32:
+    pass
+
+@extern("C", dll="kernel32.dll", name="TerminateProcess")
+def tu_sbl_terminate(process: int, code: u32) -> i32:
+    pass
+
+@extern("C", dll="kernel32.dll", name="OpenProcess")
+def tu_sbl_open_process(access: u32, inherit: i32, pid: u32) -> int:
+    pass
+
+@extern("C", dll="kernel32.dll", name="GetLastError")
+def tu_sbl_last_error() -> u32:
+    pass
+
+@extern("C", dll="kernel32.dll", name="GetCurrentProcessId")
+def tu_sbl_process_id() -> u32:
+    pass
+
+@extern("C", dll="kernel32.dll", name="GetTickCount64")
+def tu_sbl_ticks() -> int:
+    pass
+
+@extern("C", dll="kernel32.dll", name="GetTempPathW")
+def tu_sbl_temp_path(count: u32, path: list[u16]) -> u32:
+    pass
+
+@extern("C", dll="kernel32.dll", name="GetModuleFileNameW")
+def tu_sbl_module_path(module: int, path: list[u16], count: u32) -> u32:
+    pass
+
+@extern("C", dll="kernel32.dll", name="GetEnvironmentVariableW")
+def tu_sbl_environment(name: list[u16], value: list[u16], count: u32) -> u32:
+    pass
+
+TU_SBL_PREFIX: str = "TigrUniversal.run."
+TU_SBL_RUNTIME: str = "tigruniversal.exe"
+# Open files of one sandboxed run.
+TU_SBL_FILES: int = 4096
+
+
+def _wide_result(buffer: list[u16], count: int) -> str:
+    if count <= 0 or count >= len(buffer):
+        return ""
+    return buffer.decode_utf16(count)
+
+
+def _env(name: str) -> str:
+    buffer: list[u16] = []
+    buffer.resize(32768)
+    wide: list[u16] = name.encode_utf16z()
+    return _wide_result(buffer, int(tu_sbl_environment(wide, buffer, u32(32768))))
+
+
+def tu_sandbox_self() -> str:
+    """The path of the running executable."""
+    buffer: list[u16] = []
+    buffer.resize(32768)
+    return _wide_result(buffer, int(tu_sbl_module_path(0, buffer, u32(32768))))
+
+
+def _wide(text: str) -> int:
+    """A NUL terminated UTF-16 copy of `text` in a `mem.alloc` block."""
+    units: list[u16] = text.encode_utf16z()
+    block: int = mem.alloc(2 * len(units))
+    for i in range(len(units)):
+        mem.write_u16(block + 2 * i, int(units[i]))
+    return block
+
+
+def _temp() -> str:
+    buffer: list[u16] = []
+    buffer.resize(32768)
+    path: str = _wide_result(buffer, int(tu_sbl_temp_path(u32(32768), buffer)))
+    if path.endswith("\\"):
+        path = path[0:len(path) - 1]
+    return path
+
+
+def tu_sandbox_quote(arg: str) -> str:
+    """One argument of a Windows command line, as CommandLineToArgvW reads it back."""
+    if arg != "" and " " not in arg and "\t" not in arg and "\n" not in arg and "\"" not in arg:
+        return arg
+    out: str = "\""
+    slashes: int = 0
+    for c in arg:
+        if c == "\\":
+            slashes += 1
+        else:
+            if c == "\"":
+                out = out + "\\" * (slashes + 1)
+            slashes = 0
+        out = out + c
+    return out + "\\" * slashes + "\""
+
+
+# ---------------------------------------------------------------- the server ---
+
+class TuBrokerServer:
+    """What one confined run may reach, and its open files."""
+
+    roots: list[str]
+    writable: list[bool]
+    image_path: str
+    image: int
+    image_size: int
+    handles: list[int]
+    modes: list[int]
+    request: int
+    reply: int
+    reply_size: int
+    # The reply payload: `length` bytes at `data` (`reply` or the image).
+    data: int
+    length: int
+
+    def __init__(self) -> None:
+        self.roots = []
+        self.writable = []
+        self.image_path = ""
+        self.image = 0
+        self.image_size = 0
+        self.handles = []
+        self.modes = []
+        self.request = mem.alloc(TU_BK_LIMIT + 1)
+        self.reply_size = TU_BK_CHUNK + 65536
+        self.reply = mem.alloc(self.reply_size)
+        self.data = 0
+        self.length = 0
+
+
+def _parts(text: str, out: list[str]) -> bool:
+    """The names below a mount: each one must be a plain name, never a way out."""
+    if text == "":
+        return True
+    for name in text.split("/"):
+        if not tu_host_name(name):
+            return False
+        out.append(name)
+    return True
+
+
+def _token(s: TuBrokerServer, t: int) -> bool:
+    return t >= 0 and t < len(s.handles) and s.handles[t] >= 0
+
+
+def _keep(s: TuBrokerServer, handle: int, mode: int) -> int:
+    for i in range(len(s.handles)):
+        if s.handles[i] < 0:
+            s.handles[i] = handle
+            s.modes[i] = mode
+            return i
+    if len(s.handles) >= TU_SBL_FILES:
+        host_fs_close(handle)
+        return TU_HOST_EIO
+    s.handles.append(handle)
+    s.modes.append(mode)
+    return len(s.handles) - 1
+
+
+def _put_stat(s: TuBrokerServer, stat: TuHostStat) -> None:
+    values: list[int] = [stat.kind, stat.size, stat.dev, stat.ino, stat.nlink, stat.atime, stat.mtime, stat.ctime]
+    for i in range(len(values)):
+        mem.write_u64(s.reply + 8 * i, values[i])
+    s.length = 64
+
+
+def _list(s: TuBrokerServer, root: str, parts: list[str]) -> int:
+    found: list[TuHostDirent] = []
+    status: int = host_fs_list(root, parts, found)
+    if status < 0:
+        return status
+    for e in found:
+        raw: list[u8] = e.name.encode_utf8z()
+        length: int = len(raw) - 1
+        if s.length + 11 + length > s.reply_size:
+            larger: int = mem.alloc(2 * s.reply_size)
+            mem.copy(larger, s.reply, s.length)
+            mem.free(s.reply)
+            s.reply = larger
+            s.data = larger
+            s.reply_size = 2 * s.reply_size
+        at: int = s.reply + s.length
+        mem.write_u8(at, e.kind)
+        mem.write_u64(at + 1, e.ino)
+        mem.write_u16(at + 9, length)
+        for i in range(length):
+            mem.write_u8(at + 11 + i, int(raw[i]))
+        s.length += 11 + length
+    return 0
+
+
+def _path_request(s: TuBrokerServer, op: int, a: int, b: int, c: int, count: int) -> int:
+    """The requests that name something below a mount. `a` is the mount."""
+    if a < 0 or a >= len(s.roots):
+        return TU_HOST_EINVAL
+    root: str = s.roots[a]
+    writable: bool = s.writable[a]
+    text: str = tu_bk_text(s.request, count)
+    parts: list[str] = []
+    to_parts: list[str] = []
+    if op == TU_BK_RENAME:
+        halves: list[str] = text.split("|")
+        if len(halves) != 2 or b < 0 or b >= len(s.roots):
+            return TU_HOST_EINVAL
+        if not _parts(halves[0], parts) or not _parts(halves[1], to_parts):
+            return TU_HOST_EINVAL
+        if not writable or not s.writable[b]:
+            return TU_HOST_EACCES
+        return host_fs_rename(root, parts, s.roots[b], to_parts, c == 1)
+    if not _parts(text, parts):
+        return TU_HOST_EINVAL
+    if op == TU_BK_STAT:
+        stat: TuHostStat = TuHostStat()
+        status: int = host_fs_stat(root, parts, stat)
+        if status == 0:
+            _put_stat(s, stat)
+        return status
+    if op == TU_BK_LIST:
+        return _list(s, root, parts)
+    if op == TU_BK_OPEN:
+        flags: int = b & (TU_HOST_O_READ | TU_HOST_O_WRITE | TU_HOST_O_CREATE | TU_HOST_O_EXCL | TU_HOST_O_TRUNC)
+        changes: bool = (flags & (TU_HOST_O_WRITE | TU_HOST_O_CREATE | TU_HOST_O_EXCL | TU_HOST_O_TRUNC)) != 0
+        if changes and not writable:
+            return TU_HOST_EACCES
+        handle: int = host_fs_open(root, parts, flags)
+        if handle < 0:
+            return handle
+        mode: int = 0
+        if changes:
+            mode = 1
+        return _keep(s, handle, mode)
+    if not writable:
+        return TU_HOST_EACCES
+    if op == TU_BK_MKDIR:
+        return host_fs_mkdir(root, parts)
+    return host_fs_remove(root, parts, b == 1)
+
+
+def _answer(s: TuBrokerServer, op: int, a: int, b: int, c: int, count: int) -> int:
+    """The status of one request; its reply payload is at s.data (s.length bytes)."""
+    s.data = s.reply
+    s.length = 0
+    if op == TU_BK_STREAM_KIND or op == TU_BK_STREAM_READ or op == TU_BK_STREAM_WRITE or op == TU_BK_STREAM_SEEK or op == TU_BK_TERMINAL_SIZE:
+        if a < 0 or a > 2:
+            return TU_HOST_EBADF
+        if op == TU_BK_STREAM_KIND:
+            return host_stream_kind(a)
+        if op == TU_BK_STREAM_READ:
+            got: int = host_stream_read(a, s.reply, max(0, min(b, TU_BK_CHUNK)))
+            if got > 0:
+                s.length = got
+            return got
+        if op == TU_BK_STREAM_WRITE:
+            return host_stream_write(a, s.request, count)
+        if op == TU_BK_STREAM_SEEK:
+            return host_stream_seek(a, b, c)
+        size: list[int] = [0, 0]
+        status: int = host_terminal_size(a, size)
+        if status == 0:
+            mem.write_u64(s.reply, size[0])
+            mem.write_u64(s.reply + 8, size[1])
+            s.length = 16
+        return status
+    if op == TU_BK_IMAGE:
+        if s.image == 0 or tu_bk_text(s.request, count) != s.image_path:
+            return TU_HOST_ENOENT
+        if s.image_size > a:
+            return TU_HOST_ETOOBIG
+        s.data = s.image
+        s.length = s.image_size
+        return 0
+    if op == TU_BK_STAT or op == TU_BK_OPEN or op == TU_BK_LIST or op == TU_BK_MKDIR or op == TU_BK_REMOVE or op == TU_BK_RENAME:
+        return _path_request(s, op, a, b, c, count)
+    # The rest work on an open file.
+    if not _token(s, a):
+        return TU_HOST_EBADF
+    handle: int = s.handles[a]
+    if op == TU_BK_FSTAT:
+        stat: TuHostStat = TuHostStat()
+        found: int = host_fs_fstat(handle, stat)
+        if found == 0:
+            _put_stat(s, stat)
+        return found
+    if op == TU_BK_CLOSE:
+        host_fs_close(handle)
+        s.handles[a] = -1
+        return 0
+    if op == TU_BK_PREAD:
+        if b < 0 or c < 0:
+            return TU_HOST_EINVAL
+        read: int = host_fs_pread(handle, s.reply, min(b, TU_BK_CHUNK), c)
+        if read > 0:
+            s.length = read
+        return read
+    if op == TU_BK_SYNC:
+        return host_fs_sync(handle)
+    if s.modes[a] != 1:
+        return TU_HOST_EACCES
+    if b < 0:
+        return TU_HOST_EINVAL
+    if op == TU_BK_PWRITE:
+        return host_fs_pwrite(handle, s.request, count, b)
+    return host_fs_truncate(handle, b)
+
+
+def tu_broker_serve(s: TuBrokerServer, from_child: int, to_child: int) -> str:
+    """Answer until the child closes its end; "" then, or how it broke the protocol."""
+    head: int = mem.alloc(32)
+    error: str = ""
+    while tu_bk_read_exact(from_child, head, 32):
+        op: int = mem.read_u32(head)
+        count: int = mem.read_u32(head + 4)
+        a: int = mem.read_i64(head + 8)
+        b: int = mem.read_i64(head + 16)
+        c: int = mem.read_i64(head + 24)
+        if op < TU_BK_STREAM_KIND or op > TU_BK_RENAME or count > TU_BK_LIMIT:
+            error = "the sandboxed process sent a malformed request"
+            break
+        if not tu_bk_read_exact(from_child, s.request, count):
+            break
+        status: int = _answer(s, op, a, b, c, count)
+        mem.write_u64(head, status)
+        mem.write_u32(head + 8, s.length)
+        mem.write_u32(head + 12, 0)
+        if not tu_bk_write_exact(to_child, head, 16) or not tu_bk_write_exact(to_child, s.data, s.length):
+            break
+    mem.free(head)
+    for i in range(len(s.handles)):
+        if s.handles[i] >= 0:
+            host_fs_close(s.handles[i])
+            s.handles[i] = -1
+    return error
+
+
+# ---------------------------------------------------------------- the launcher ---
+
+def _say(text: str) -> None:
+    """A diagnostic on standard error, unbuffered like the runtime's."""
+    raw: list[u8] = ("tu: " + text + "\n").encode_utf8z()
+    count: int = len(raw) - 1
+    block: int = mem.alloc(count + 1)
+    for i in range(count):
+        mem.write_u8(block + i, int(raw[i]))
+    host_stream_write(2, block, count)
+    mem.free(block)
+
+
+def _alive(pid: int) -> bool:
+    # SYNCHRONIZE.
+    handle: int = tu_sbl_open_process(u32(1048576), i32(0), u32(pid))
+    if handle == 0:
+        # ERROR_INVALID_PARAMETER: no such process. Anything else: assume it runs.
+        return int(tu_sbl_last_error()) != 87
+    running: bool = int(tu_sbl_wait(handle, u32(0))) != 0
+    tu_sbl_close(handle)
+    return running
+
+
+def _digits(text: str) -> int:
+    if len(text) == 0 or len(text) > 10:
+        return -1
+    value: int = 0
+    for c in text:
+        d: int = ord(c) - 48
+        if d < 0 or d > 9:
+            return -1
+        value = value * 10 + d
+    return value
+
+
+def _sweep(temp: str) -> None:
+    """Remove what runs that were killed (Ctrl+C) left behind: the profile and staged copy."""
+    root: TuHostRoot = host_fs_root(temp)
+    if root.status != 0:
+        return
+    top: list[str] = []
+    found: list[TuHostDirent] = []
+    if host_fs_list(root.path, top, found) < 0:
+        return
+    for e in found:
+        if not e.name.startswith(TU_SBL_PREFIX):
+            continue
+        fields: list[str] = e.name[len(TU_SBL_PREFIX):len(e.name)].split(".")
+        pid: int = _digits(fields[0])
+        if pid < 0 or _alive(pid):
+            continue
+        base: str = temp + "\\" + e.name
+        sandbox_remove([base + "\\in\\" + TU_SBL_RUNTIME, base + "\\out\\stderr.txt"], [base + "\\in", base + "\\out", base], e.name)
+
+
+def _capture_file(path: str, inherit: int) -> int:
+    """The child's standard error: only runtime traps go there, not the guest's output."""
+    # GENERIC_READ|WRITE|DELETE, share read|write, CREATE_NEW, TEMPORARY|DELETE_ON_CLOSE.
+    wide: int = _wide(path)
+    handle: int = tu_sbl_create_file(wide, u32(3221291008), u32(3), inherit, u32(1), u32(67109120), 0)
+    mem.free(wide)
+    return handle
+
+
+def _replay(file: int) -> None:
+    """At most 64 KiB of what the child wrote to its standard error."""
+    place: int = mem.alloc(8)
+    mem.write_u64(place, 0)
+    if tu_sbl_seek(file, 0, place, u32(0)) != i32(0):
+        block: int = mem.alloc(65536)
+        got: list[u32] = [u32(0)]
+        if tu_sbl_read_file(file, block, u32(65536), got, 0) != i32(0) and int(got[0]) > 0:
+            host_stream_write(2, block, int(got[0]))
+        mem.free(block)
+    mem.free(place)
+
+
+def tu_sandbox_run(program: str, args: list[str], server: TuBrokerServer, net: bool, memory_mb: int, cpu_seconds: int, fault: str) -> int:
+    """Run `program` confined and serve it; its exit status, or 125 when it could not be
+    confined (nothing has run then). The argument "{broker}" becomes the child's pipe handles."""
+    temp: str = _temp()
+    if temp == "":
+        _say("sandbox unavailable: no temporary directory")
+        return 125
+    _sweep(temp)
+    name: str = TU_SBL_PREFIX + str(int(tu_sbl_process_id())) + "." + str(tu_sbl_ticks())
+    plan: SandboxPlan = sandbox_prepare(name, temp + "\\" + name, fault, _env("LOCALAPPDATA"))
+    staged: str = ""
+    if plan.error == "":
+        staged = sandbox_stage(plan, program, TU_SBL_RUNTIME)
+    inherit: int = mem.alloc(24)
+    mem.fill(inherit, 0, 24)
+    mem.write_u32(inherit, 24)
+    mem.write_u32(inherit + 16, 1)
+    up_read: list[int] = [0]
+    up_write: list[int] = [0]
+    down_read: list[int] = [0]
+    down_write: list[int] = [0]
+    null_in: int = -1
+    null_out: int = -1
+    errors: int = -1
+    process: SandboxProcess = SandboxProcess()
+    if plan.error == "" and not sandbox_forced(plan, "broker"):
+        ok: bool = tu_sbl_create_pipe(up_read, up_write, inherit, u32(65536)) != i32(0)
+        ok = ok and tu_sbl_create_pipe(down_read, down_write, inherit, u32(65536)) != i32(0)
+        # The parent's ends stay with the parent.
+        ok = ok and tu_sbl_set_handle(up_read[0], u32(1), u32(0)) != i32(0)
+        ok = ok and tu_sbl_set_handle(down_write[0], u32(1), u32(0)) != i32(0)
+        null_name: int = _wide("NUL")
+        null_in = tu_sbl_create_file(null_name, u32(2147483648), u32(7), inherit, u32(3), u32(128), 0)
+        null_out = tu_sbl_create_file(null_name, u32(1073741824), u32(7), inherit, u32(3), u32(128), 0)
+        mem.free(null_name)
+        errors = _capture_file(plan.scratch + "\\stderr.txt", inherit)
+        if not ok or null_in == -1 or null_out == -1 or errors == -1:
+            plan.error = "sandbox unavailable: pipes to the confined process (error " + str(int(tu_sbl_last_error())) + ")"
+    mem.free(inherit)
+    if plan.error == "":
+        link: str = str(up_write[0]) + ":" + str(down_read[0])
+        line: str = tu_sandbox_quote(staged)
+        for i in range(1, len(args)):
+            arg: str = args[i]
+            if arg == "{broker}":
+                arg = link
+            line = line + " " + tu_sandbox_quote(arg)
+        if len(line) > 32000:
+            plan.error = "sandbox unavailable: the command line is too long"
+        else:
+            # Sorted. CreateProcess wants LOCALAPPDATA for an AppContainer. Nothing of the
+            # caller's environment is passed on.
+            environment: list[str] = ["LOCALAPPDATA=" + plan.scratch, "SystemRoot=" + _env("SystemRoot"), "TEMP=" + plan.scratch, "TMP=" + plan.scratch]
+            capabilities: list[str] = []
+            if net:
+                # internetClient, internetClientServer, privateNetworkClientServer.
+                capabilities = ["S-1-15-3-1", "S-1-15-3-2", "S-1-15-3-3"]
+            standard: list[int] = [null_in, null_out, errors]
+            pipes: list[int] = [up_write[0], down_read[0]]
+            process = sandbox_process(plan, staged, line, environment, standard, pipes, capabilities, memory_mb * 1048576, cpu_seconds * 1000)
+    # The child has its own copies; with these closed, its death ends the pipe.
+    for h in [up_write[0], down_read[0]]:
+        if h != 0:
+            tu_sbl_close(h)
+    for n in [null_in, null_out]:
+        if n != -1:
+            tu_sbl_close(n)
+    code: int = 125
+    if plan.error != "":
+        _say(plan.error)
+    else:
+        broken: str = tu_broker_serve(server, up_read[0], down_write[0])
+        if broken != "":
+            _say(broken)
+            tu_sbl_terminate(process.process, u32(125))
+        tu_sbl_close(down_write[0])
+        down_write[0] = 0
+        tu_sbl_wait(process.process, u32(4294967295))
+        status: list[u32] = [u32(125)]
+        tu_sbl_exit_code(process.process, status)
+        code = int(status[0])
+        _replay(errors)
+        # The job's processor time limit ends it with STATUS_QUOTA_EXCEEDED (or the Win32 code).
+        if code == 3221225540 or code == 1816:
+            _say("sandbox: processor time limit reached")
+            code = 124
+        elif code > 255:
+            _say("sandbox: the confined runtime ended with status " + str(code))
+            code = 134
+        tu_sbl_close(process.process)
+        tu_sbl_close(process.thread)
+        tu_sbl_close(process.job)
+    for p in [up_read[0], down_write[0]]:
+        if p != 0:
+            tu_sbl_close(p)
+    if errors != -1:
+        tu_sbl_close(errors)
+    sandbox_cleanup(plan)
+    return code
+
+
+def tu_sandbox_start(spec: TuSandboxSpec) -> int:
+    """`run --sandbox` on Windows: the whole run happens in a confined child."""
+    server: TuBrokerServer = TuBrokerServer()
+    args: list[str] = ["tigruniversal", "run", "--sandbox-child", "{broker}"]
+    for option in spec.options:
+        args.append(option)
+    for i in range(len(spec.mounts)):
+        at: int = spec.mounts[i].find("=")
+        host: str = spec.mounts[i][at + 1:len(spec.mounts[i])]
+        root: TuHostRoot = host_fs_root(host)
+        if host == "" or root.status != 0:
+            _say("cannot mount (not a directory?): " + host)
+            return 125
+        server.roots.append(root.path)
+        server.writable.append(spec.writable[i])
+        flag: str = "--mount"
+        if spec.writable[i]:
+            flag = "--mount-rw"
+        args.append(flag)
+        args.append(spec.mounts[i][0:at] + "=@" + str(i))
+    for word in spec.command:
+        args.append(word)
+    f: TuHostFile = host_read_file(spec.image, spec.image_limit)
+    if f.status != 0:
+        if f.status == TU_HOST_ENOENT:
+            _say("cannot open " + spec.image)
+        else:
+            _say("cannot read " + spec.image)
+        return 125
+    server.image_path = spec.image
+    server.image = f.data
+    server.image_size = f.size
+    program: str = tu_sandbox_self()
+    if program == "":
+        _say("sandbox unavailable: cannot find the runtime executable")
+        return 125
+    memory_mb: int = spec.memory_mb
+    if memory_mb == 0:
+        memory_mb = 4096
+    return tu_sandbox_run(program, args, server, spec.net, memory_mb, spec.cpu_seconds, spec.fault)
+
+
+def tu_sandbox_child(link: str) -> str:
+    """In the confined process: connect to the parent. "" or why the run must not go on."""
+    at: int = link.find(":")
+    if at <= 0:
+        return "sandbox unavailable: bad --sandbox-child value"
+    write: int = 0
+    read: int = 0
+    for i in range(len(link)):
+        d: int = ord(link[i]) - 48
+        if i != at:
+            if d < 0 or d > 9:
+                return "sandbox unavailable: bad --sandbox-child value"
+            if i < at:
+                write = write * 10 + d
+            else:
+                read = read * 10 + d
+    if not sandbox_in_appcontainer(-1):
+        return "sandbox unavailable: this process is not confined"
+    tu_bk_connect(write, read)
+    return ""

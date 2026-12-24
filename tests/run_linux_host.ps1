@@ -4,7 +4,10 @@
 # Exit 0 = everything passed, 1 = a failure, 3 = SKIP (no WSL or no work\musl).
 param(
     [string]$Distro = 'Debian',
-    [ValidateSet('unit', 'fixtures', 'guests', 'fp')][string[]]$Suites = @('unit', 'fixtures', 'guests', 'fp')
+    [ValidateSet('unit', 'fixtures', 'guests', 'fp')][string[]]$Suites = @('unit', 'fixtures', 'guests', 'fp'),
+    # Every run of the runtime gets --sandbox. It then works from a copy under /tmp: Landlock
+    # cannot allow files of the 9p /mnt drives.
+    [switch]$Sandbox
 )
 $ErrorActionPreference = 'Stop'
 $root = Split-Path $PSScriptRoot -Parent
@@ -38,6 +41,9 @@ same() {
 }
 '@)
 $sh.Add("d=$dir")
+if ($Sandbox) {
+    $sh.Add('src=$PWD; box=$(mktemp -d); trap "rm -rf $box" EXIT; mkdir -p $box/work/agents; cp -r tests $box/; cp -r $d $box/work/agents/; ln -s $src/work/musl $box/work/musl; cd $box')
+}
 
 Build-Linux cli\main.tg "$dir/tigruniversal"
 $sh.Add('rt=$d/tigruniversal; chmod +x $rt')
@@ -136,6 +142,7 @@ if ($Suites -contains 'fp') {
 
 $sh.Add('echo "linux host: $pass passed, $fail failed"')
 $sh.Add('[ $fail = 0 ]')
+if ($Sandbox) { for ($i = 0; $i -lt $sh.Count; $i++) { $sh[$i] = $sh[$i] -replace '(\$rtp?) run ', '$1 run --sandbox ' } }
 [IO.File]::WriteAllText("$root\$dir\run.sh", (($sh -join "`n") -replace "`r", '') + "`n")
 # Compiler warnings arrive on stderr; with a redirected stderr, 'Stop' would end the script.
 $ErrorActionPreference = 'Continue'

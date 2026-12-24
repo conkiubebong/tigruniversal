@@ -1,0 +1,581 @@
+"""Windows confinement of one process: AppContainer, born in a limited job.
+
+Shared by `tigruniversal run --sandbox` (tu_sandbox_launch) and the MCP server (mcp/mcp_sandbox).
+sandbox_process either starts a confined process or starts nothing: there is no unconfined
+fallback. Every launch has its own AppContainer profile (Windows will not start the process
+without one); the process's write access to the profile folder and profile registry key is
+removed before the start, and the profile is deleted afterwards. What is and is not covered:
+tigruniversal/docs/SANDBOX.md.
+"""
+
+import mem
+
+@extern("C", dll="userenv.dll", name="CreateAppContainerProfile")
+def tu_sbx_create_profile(name: list[u16], display: list[u16], description: list[u16], capabilities: int, count: u32, sid: list[int]) -> i32:
+    pass
+
+@extern("C", dll="userenv.dll", name="DeleteAppContainerProfile")
+def tu_sbx_delete_profile(name: list[u16]) -> i32:
+    pass
+
+@extern("C", dll="advapi32.dll", name="GetSecurityDescriptorDacl")
+def tu_sbx_get_dacl(descriptor: int, present: list[i32], acl: list[int], defaulted: list[i32]) -> i32:
+    pass
+
+@extern("C", dll="advapi32.dll", name="SetNamedSecurityInfoW")
+def tu_sbx_set_security(name: list[u16], kind: u32, what: u32, owner: int, group: int, dacl: int, sacl: int) -> u32:
+    pass
+
+@extern("C", dll="advapi32.dll", name="FreeSid")
+def tu_sbx_free_sid(sid: int) -> int:
+    pass
+
+@extern("C", dll="advapi32.dll", name="ConvertSidToStringSidW")
+def tu_sbx_sid_to_text(sid: int, text: list[int]) -> i32:
+    pass
+
+@extern("C", dll="advapi32.dll", name="ConvertStringSidToSidW")
+def tu_sbx_text_to_sid(text: list[u16], sid: list[int]) -> i32:
+    pass
+
+@extern("C", dll="advapi32.dll", name="ConvertStringSecurityDescriptorToSecurityDescriptorW")
+def tu_sbx_text_to_descriptor(text: list[u16], revision: u32, descriptor: list[int], size: int) -> i32:
+    pass
+
+@extern("C", dll="advapi32.dll", name="OpenProcessToken")
+def tu_sbx_open_token(process: int, access: u32, token: list[int]) -> i32:
+    pass
+
+@extern("C", dll="advapi32.dll", name="GetTokenInformation")
+def tu_sbx_token_info(token: int, info_class: u32, info: int, length: u32, needed: list[u32]) -> i32:
+    pass
+
+@extern("C", dll="advapi32.dll", name="OpenSCManagerW")
+def tu_sbx_open_scm(machine: int, database: int, access: u32) -> int:
+    pass
+
+@extern("C", dll="advapi32.dll", name="OpenServiceW")
+def tu_sbx_open_service(manager: int, name: list[u16], access: u32) -> int:
+    pass
+
+@extern("C", dll="advapi32.dll", name="QueryServiceStatus")
+def tu_sbx_service_status(service: int, status: int) -> i32:
+    pass
+
+@extern("C", dll="advapi32.dll", name="CloseServiceHandle")
+def tu_sbx_close_service(handle: int) -> i32:
+    pass
+
+@extern("C", dll="kernel32.dll", name="GetCurrentProcess")
+def tu_sbx_current_process() -> int:
+    pass
+
+@extern("C", dll="kernel32.dll", name="LocalFree")
+def tu_sbx_local_free(block: int) -> int:
+    pass
+
+@extern("C", dll="kernel32.dll", name="GetLastError")
+def tu_sbx_last_error() -> u32:
+    pass
+
+@extern("C", dll="kernel32.dll", name="CloseHandle")
+def tu_sbx_close(handle: int) -> i32:
+    pass
+
+@extern("C", dll="kernel32.dll", name="CreateDirectoryW")
+def tu_sbx_create_directory(path: list[u16], security: int) -> i32:
+    pass
+
+@extern("C", dll="kernel32.dll", name="RemoveDirectoryW")
+def tu_sbx_remove_directory(path: list[u16]) -> i32:
+    pass
+
+@extern("C", dll="kernel32.dll", name="DeleteFileW")
+def tu_sbx_delete_file(path: list[u16]) -> i32:
+    pass
+
+@extern("C", dll="kernel32.dll", name="CopyFileW")
+def tu_sbx_copy_file(source: list[u16], target: list[u16], fail_if_exists: i32) -> i32:
+    pass
+
+@extern("C", dll="kernel32.dll", name="GetVolumePathNameW")
+def tu_sbx_volume_path(path: list[u16], root: list[u16], size: u32) -> i32:
+    pass
+
+@extern("C", dll="kernel32.dll", name="GetVolumeInformationW")
+def tu_sbx_volume_info(root: list[u16], name: int, name_size: u32, serial: int, component: int, flags: list[u32], fs: int, fs_size: u32) -> i32:
+    pass
+
+@extern("C", dll="kernel32.dll", name="CreateJobObjectW")
+def tu_sbx_create_job(security: int, name: int) -> int:
+    pass
+
+@extern("C", dll="kernel32.dll", name="SetInformationJobObject")
+def tu_sbx_set_job(job: int, info_class: u32, info: int, length: u32) -> i32:
+    pass
+
+@extern("C", dll="kernel32.dll", name="IsProcessInJob")
+def tu_sbx_in_job(process: int, job: int, result: list[i32]) -> i32:
+    pass
+
+@extern("C", dll="kernel32.dll", name="InitializeProcThreadAttributeList")
+def tu_sbx_init_attributes(list: int, count: u32, flags: u32, size: int) -> i32:
+    pass
+
+@extern("C", dll="kernel32.dll", name="UpdateProcThreadAttribute")
+def tu_sbx_set_attribute(list: int, flags: u32, attribute: int, value: int, size: int, previous: int, returned: int) -> i32:
+    pass
+
+@extern("C", dll="kernel32.dll", name="DeleteProcThreadAttributeList")
+def tu_sbx_delete_attributes(list: int) -> None:
+    pass
+
+@extern("C", dll="kernel32.dll", name="CreateProcessW")
+def tu_sbx_create_process(application: list[u16], line: list[u16], process_security: int, thread_security: int, inherit: i32, flags: u32, environment: int, directory: int, startup: list[int], info: list[int]) -> i32:
+    pass
+
+@extern("C", dll="kernel32.dll", name="ResumeThread")
+def tu_sbx_resume(thread: int) -> u32:
+    pass
+
+@extern("C", dll="kernel32.dll", name="TerminateProcess")
+def tu_sbx_terminate(process: int, code: u32) -> i32:
+    pass
+
+@extern("C", dll="kernel32.dll", name="WaitForSingleObject")
+def tu_sbx_wait(handle: int, milliseconds: u32) -> u32:
+    pass
+
+# Steps a test may force to fail (--sandbox-fault). Forcing one only ever refuses the run.
+SANDBOX_STEPS: list[str] = ["identity", "profile", "network", "directory", "job", "spawn", "verify"]
+
+
+class SandboxPlan:
+    """The identity and private directories of one launch. `error` is "" when usable."""
+
+    error: str
+    fault: str
+    sid: int
+    profile: str
+    user_text: str
+    package_text: str
+    base: str
+    stage: str
+    scratch: str
+    staged: list[str]
+
+    def __init__(self, fault: str) -> None:
+        self.error = ""
+        self.fault = fault
+        self.sid = 0
+        self.profile = ""
+        self.user_text = ""
+        self.package_text = ""
+        self.base = ""
+        self.stage = ""
+        self.scratch = ""
+        self.staged = []
+
+
+class SandboxProcess:
+    """A started, confined process. All three are 0 when nothing runs; the caller closes them,
+    and closing `job` ends the process."""
+
+    process: int
+    thread: int
+    job: int
+
+    def __init__(self) -> None:
+        self.process = 0
+        self.thread = 0
+        self.job = 0
+
+
+def _failed(step: str, code: int) -> str:
+    return "sandbox unavailable: " + step + " (error " + str(code) + ")"
+
+
+def _last() -> int:
+    return int(tu_sbx_last_error())
+
+
+def sandbox_forced(p: SandboxPlan, step: str) -> bool:
+    if p.fault != step:
+        return False
+    p.error = "sandbox unavailable: forced failure of step " + step
+    return True
+
+
+def _sid_text(sid: int) -> str:
+    out: list[int] = [0]
+    if tu_sbx_sid_to_text(sid, out) == i32(0):
+        return ""
+    units: list[u16] = []
+    n: int = 0
+    while mem.read_u16(out[0] + n * 2) != 0:
+        units.append(u16(mem.read_u16(out[0] + n * 2)))
+        n += 1
+    tu_sbx_local_free(out[0])
+    return units.decode_utf16(n)
+
+
+def _user_sid_text() -> str:
+    token: list[int] = [0]
+    if tu_sbx_open_token(tu_sbx_current_process(), u32(8), token) == i32(0):
+        return ""
+    info: int = mem.alloc(256)
+    needed: list[u32] = [u32(0)]
+    text: str = ""
+    # TokenUser: SID_AND_ATTRIBUTES, the SID pointer first.
+    if tu_sbx_token_info(token[0], u32(1), info, u32(256), needed) != i32(0):
+        text = _sid_text(mem.read_u64(info))
+    mem.free(info)
+    tu_sbx_close(token[0])
+    return text
+
+
+def sandbox_in_appcontainer(process: int) -> bool:
+    """Whether the process (-1 for this one) has an AppContainer token."""
+    token: list[int] = [0]
+    if tu_sbx_open_token(process, u32(8), token) == i32(0):
+        return False
+    info: int = mem.alloc(8)
+    mem.fill(info, 0, 8)
+    needed: list[u32] = [u32(0)]
+    # TokenIsAppContainer
+    ok: bool = tu_sbx_token_info(token[0], u32(29), info, u32(4), needed) != i32(0) and mem.read_u32(info) != 0
+    mem.free(info)
+    tu_sbx_close(token[0])
+    return ok
+
+
+def _firewall_running() -> bool:
+    """AppContainer network blocking is enforced by the Windows Filtering Platform
+    rules that the firewall service (MpsSvc) maintains."""
+    manager: int = tu_sbx_open_scm(0, 0, u32(1))
+    if manager == 0:
+        return False
+    name: list[u16] = "MpsSvc".encode_utf16z()
+    service: int = tu_sbx_open_service(manager, name, u32(4))
+    running: bool = False
+    if service != 0:
+        status: int = mem.alloc(32)
+        if tu_sbx_service_status(service, status) != i32(0):
+            running = mem.read_u32(status + 4) == 4
+        mem.free(status)
+        tu_sbx_close_service(service)
+    tu_sbx_close_service(manager)
+    return running
+
+
+def _volume_has_acls(path: str) -> bool:
+    wide: list[u16] = path.encode_utf16z()
+    root: list[u16] = []
+    root.resize(1024)
+    if tu_sbx_volume_path(wide, root, u32(1024)) == i32(0):
+        return False
+    flags: list[u32] = [u32(0)]
+    if tu_sbx_volume_info(root, 0, u32(0), 0, 0, flags, 0, u32(0)) == i32(0):
+        return False
+    return (int(flags[0]) & 8) != 0
+
+
+def _create_directory(path: str, sddl: str) -> int:
+    """0, or the Win32 error. The directory must not exist: its ACL is set at creation."""
+    text: list[u16] = sddl.encode_utf16z()
+    descriptor: list[int] = [0]
+    if tu_sbx_text_to_descriptor(text, u32(1), descriptor, 0) == i32(0):
+        return _last()
+    attributes: int = mem.alloc(24)
+    mem.fill(attributes, 0, 24)
+    mem.write_u32(attributes, 24)
+    mem.write_u64(attributes + 8, descriptor[0])
+    wide: list[u16] = path.encode_utf16z()
+    code: int = 0
+    if tu_sbx_create_directory(wide, attributes) == i32(0):
+        code = _last()
+    mem.free(attributes)
+    tu_sbx_local_free(descriptor[0])
+    return code
+
+
+def _replace_dacl(name: str, kind: int, sddl: str) -> int:
+    """Replace the DACL of a file (kind 1) or registry key (kind 4) and of what inherits it."""
+    text: list[u16] = sddl.encode_utf16z()
+    descriptor: list[int] = [0]
+    if tu_sbx_text_to_descriptor(text, u32(1), descriptor, 0) == i32(0):
+        return _last()
+    present: list[i32] = [i32(0)]
+    acl: list[int] = [0]
+    defaulted: list[i32] = [i32(0)]
+    code: int = 0
+    if tu_sbx_get_dacl(descriptor[0], present, acl, defaulted) == i32(0) or int(present[0]) == 0:
+        code = 1336
+    else:
+        wide: list[u16] = name.encode_utf16z()
+        # DACL_SECURITY_INFORMATION | PROTECTED_DACL_SECURITY_INFORMATION
+        code = int(tu_sbx_set_security(wide, u32(kind), u32(2147483652), 0, 0, acl[0], 0))
+    tu_sbx_local_free(descriptor[0])
+    return code
+
+
+def _lock_profile(p: SandboxPlan, local_app_data: str) -> None:
+    """Leave the package read access only to its own profile folder and registry key."""
+    folder: str = local_app_data + "\\Packages\\" + p.profile + "\\AC"
+    files: str = "D:P(A;OICI;FA;;;SY)(A;OICI;FA;;;" + p.user_text + ")(A;OICI;0x1200a9;;;" + p.package_text + ")"
+    code: int = _replace_dacl(folder, 1, files)
+    if code != 0:
+        p.error = _failed("profile folder lock", code)
+        return
+    key: str = "CURRENT_USER\\Software\\Classes\\Local Settings\\Software\\Microsoft\\Windows\\CurrentVersion\\AppContainer\\Storage\\" + p.profile
+    keys: str = "D:P(A;CI;KA;;;SY)(A;CI;KA;;;" + p.user_text + ")(A;CI;KR;;;" + p.package_text + ")"
+    code = _replace_dacl(key, 4, keys)
+    if code != 0:
+        p.error = _failed("profile registry lock", code)
+
+
+def sandbox_prepare(name: str, base: str, fault: str, local_app_data: str) -> SandboxPlan:
+    """Create base, base\\in (confined: read and execute) and base\\out (confined: modify).
+    `name` is at most 64 characters and unique per launch; `base` must not exist."""
+    p: SandboxPlan = SandboxPlan(fault)
+    p.base = base
+    p.stage = base + "\\in"
+    p.scratch = base + "\\out"
+    if sandbox_forced(p, "identity"):
+        return p
+    wide: list[u16] = name.encode_utf16z()
+    sid: list[int] = [0]
+    result: int = int(tu_sbx_create_profile(wide, wide, wide, 0, u32(0), sid))
+    if result != 0 or sid[0] == 0:
+        p.error = _failed("AppContainer profile", result)
+        return p
+    p.sid = sid[0]
+    p.profile = name
+    p.package_text = _sid_text(p.sid)
+    p.user_text = _user_sid_text()
+    if p.package_text == "" or p.user_text == "":
+        p.error = _failed("SID to text", _last())
+        return p
+    if sandbox_forced(p, "profile"):
+        return p
+    _lock_profile(p, local_app_data)
+    if p.error != "":
+        return p
+    if sandbox_forced(p, "network"):
+        return p
+    if not _firewall_running():
+        p.error = "sandbox unavailable: the firewall service is not running, so network blocking cannot be relied on"
+        return p
+    if sandbox_forced(p, "directory"):
+        return p
+    owners: str = "D:P(A;OICI;FA;;;SY)(A;OICI;FA;;;" + p.user_text + ")"
+    paths: list[str] = [p.base, p.stage, p.scratch]
+    # base: the process gets nothing; in: FILE_GENERIC_READ|EXECUTE; out: modify, low integrity label.
+    descriptors: list[str] = [owners, owners + "(A;OICI;0x1200a9;;;" + p.package_text + ")", owners + "(A;OICI;0x1301bf;;;" + p.package_text + ")S:(ML;OICI;NW;;;LW)"]
+    for i in range(len(paths)):
+        code: int = _create_directory(paths[i], descriptors[i])
+        if code != 0:
+            p.error = _failed("private directory", code)
+            return p
+    if not _volume_has_acls(p.base):
+        p.error = "sandbox unavailable: the volume of the private directory does not enforce ACLs"
+    return p
+
+
+def sandbox_stage(p: SandboxPlan, source: str, name: str) -> str:
+    """Copy a file into the read-only directory; its path, or "" with p.error set."""
+    target: str = p.stage + "\\" + name
+    from_wide: list[u16] = source.encode_utf16z()
+    to_wide: list[u16] = target.encode_utf16z()
+    if tu_sbx_copy_file(from_wide, to_wide, i32(1)) == i32(0):
+        p.error = _failed("staging " + name, _last())
+        return ""
+    p.staged.append(target)
+    return target
+
+
+def sandbox_remove(files: list[str], directories: list[str], profile: str) -> None:
+    """Delete the named files, the directories left empty and the profile. Nothing is followed
+    or deleted recursively."""
+    for path in files:
+        wide: list[u16] = path.encode_utf16z()
+        tu_sbx_delete_file(wide)
+    for d in directories:
+        dir_wide: list[u16] = d.encode_utf16z()
+        tu_sbx_remove_directory(dir_wide)
+    if profile != "":
+        name: list[u16] = profile.encode_utf16z()
+        tu_sbx_delete_profile(name)
+
+
+def sandbox_cleanup(p: SandboxPlan) -> None:
+    """Remove the staged copies and every directory left empty. Output of the process stays."""
+    sandbox_remove(p.staged, [p.stage, p.scratch, p.base], p.profile)
+    if p.sid != 0:
+        tu_sbx_free_sid(p.sid)
+        p.sid = 0
+    p.profile = ""
+
+
+def _make_job(memory_bytes: int, cpu_ms: int) -> int:
+    """A job with every limit set, or 0."""
+    job: int = tu_sbx_create_job(0, 0)
+    if job == 0:
+        return 0
+    info: int = mem.alloc(144)
+    mem.fill(info, 0, 144)
+    # KILL_ON_JOB_CLOSE | DIE_ON_UNHANDLED_EXCEPTION | PROCESS_MEMORY | ACTIVE_PROCESS
+    flags: int = 9480
+    if cpu_ms > 0:
+        # PROCESS_TIME: user mode processor time in 100 ns units.
+        flags = flags | 2
+        mem.write_u64(info, cpu_ms * 10000)
+    mem.write_u32(info + 16, flags)
+    mem.write_u32(info + 40, 1)
+    mem.write_u64(info + 112, memory_bytes)
+    ok: bool = int(tu_sbx_set_job(job, u32(9), info, u32(144))) != 0
+    # every JOB_OBJECT_UILIMIT_*: desktop, display, exit, atoms, handles, clipboard, parameters
+    mem.write_u32(info, 255)
+    ok = ok and int(tu_sbx_set_job(job, u32(4), info, u32(4))) != 0
+    mem.free(info)
+    if not ok:
+        tu_sbx_close(job)
+        return 0
+    return job
+
+
+def _wide_block(text: str) -> int:
+    units: list[u16] = text.encode_utf16z()
+    block: int = mem.alloc(len(units) * 2 + 4)
+    mem.fill(block, 0, len(units) * 2 + 4)
+    for i in range(len(units)):
+        mem.write_u16(block + i * 2, int(units[i]))
+    return block
+
+
+def _environment(entries: list[str]) -> int:
+    total: int = 2
+    for e in entries:
+        total += len(e) * 2 + 1
+    block: int = mem.alloc(total * 2)
+    mem.fill(block, 0, total * 2)
+    at: int = block
+    for entry in entries:
+        units: list[u16] = entry.encode_utf16z()
+        for i in range(len(units)):
+            mem.write_u16(at + i * 2, int(units[i]))
+        at += len(units) * 2
+    return block
+
+
+def _confined(process: int, job: int) -> bool:
+    """The suspended process really is in the job and really has an AppContainer token."""
+    inside: list[i32] = [i32(0)]
+    if tu_sbx_in_job(process, job, inside) == i32(0) or int(inside[0]) == 0:
+        return False
+    return sandbox_in_appcontainer(process)
+
+
+def sandbox_process(p: SandboxPlan, program: str, line: str, environment: list[str], standard: list[int], extra: list[int], capabilities: list[str], memory_bytes: int, cpu_ms: int) -> SandboxProcess:
+    """Start `program` confined, with cwd p.scratch, no console and exactly the given inheritable,
+    distinct handles: `standard` is stdin, stdout, stderr; `extra` are passed on by value.
+    `environment` is sorted. `capabilities` are capability SIDs ("S-1-15-3-1" is internetClient);
+    with none there is no network. On any failure p.error is set and nothing has executed."""
+    out: SandboxProcess = SandboxProcess()
+    if p.error != "":
+        return out
+    job: int = 0
+    if not sandbox_forced(p, "job"):
+        job = _make_job(memory_bytes, cpu_ms)
+        if job == 0:
+            p.error = _failed("job object limits", _last())
+    handles: list[int] = []
+    for h in standard:
+        handles.append(h)
+    for h2 in extra:
+        handles.append(h2)
+    if p.error == "":
+        for held in handles:
+            if held == 0 or held == -1:
+                p.error = "sandbox unavailable: a handle for the new process is missing"
+    # SID_AND_ATTRIBUTES for every capability.
+    wanted: list[int] = []
+    granted: int = mem.alloc(16 * len(capabilities) + 16)
+    mem.fill(granted, 0, 16 * len(capabilities) + 16)
+    for text in capabilities:
+        sid: list[int] = [0]
+        wide: list[u16] = text.encode_utf16z()
+        if tu_sbx_text_to_sid(wide, sid) == i32(0):
+            p.error = _failed("capability " + text, _last())
+        else:
+            mem.write_u64(granted + 16 * len(wanted), sid[0])
+            # SE_GROUP_ENABLED
+            mem.write_u32(granted + 16 * len(wanted) + 8, 4)
+            wanted.append(sid[0])
+    # SECURITY_CAPABILITIES (24 bytes), job list (8), child policy (8), then the handle list.
+    block: int = mem.alloc(40 + 8 * len(handles))
+    mem.fill(block, 0, 40 + 8 * len(handles))
+    size_field: int = mem.alloc(8)
+    mem.write_u64(size_field, 0)
+    tu_sbx_init_attributes(0, u32(4), u32(0), size_field)
+    size: int = mem.read_i64(size_field)
+    attributes: int = mem.alloc(size)
+    listed: bool = False
+    if p.error == "":
+        listed = tu_sbx_init_attributes(attributes, u32(4), u32(0), size_field) != i32(0)
+        mem.write_u64(block, p.sid)
+        if len(wanted) > 0:
+            mem.write_u64(block + 8, granted)
+            mem.write_u32(block + 16, len(wanted))
+        mem.write_u64(block + 24, job)
+        mem.write_u32(block + 32, 1)
+        for i in range(len(handles)):
+            mem.write_u64(block + 40 + 8 * i, handles[i])
+        ok: bool = listed
+        ok = ok and tu_sbx_set_attribute(attributes, u32(0), 131081, block, 24, 0, 0) != i32(0)
+        ok = ok and tu_sbx_set_attribute(attributes, u32(0), 131074, block + 40, 8 * len(handles), 0, 0) != i32(0)
+        ok = ok and tu_sbx_set_attribute(attributes, u32(0), 131085, block + 24, 8, 0, 0) != i32(0)
+        ok = ok and tu_sbx_set_attribute(attributes, u32(0), 131086, block + 32, 4, 0, 0) != i32(0)
+        if not ok:
+            p.error = _failed("process attributes", _last())
+    info: list[int] = [0, 0, 0]
+    if p.error == "" and not sandbox_forced(p, "spawn"):
+        # STARTUPINFOEXW as 14 qwords: cb 112, STARTF_USESTDHANDLES, std handles, attribute list.
+        startup: list[int] = [112, 0, 0, 0, 0, 0, 0, 256 << 32, 0, 0, standard[0], standard[1], standard[2], attributes]
+        block_env: int = _environment(environment)
+        application: list[u16] = program.encode_utf16z()
+        command: list[u16] = line.encode_utf16z()
+        directory: int = _wide_block(p.scratch)
+        # SUSPENDED | DETACHED_PROCESS | UNICODE_ENVIRONMENT | EXTENDED_STARTUPINFO_PRESENT
+        if tu_sbx_create_process(application, command, 0, 0, i32(1), u32(525324), block_env, directory, startup, info) == i32(0):
+            p.error = _failed("confined process creation", _last())
+        mem.free(block_env)
+        mem.free(directory)
+    if listed:
+        tu_sbx_delete_attributes(attributes)
+    mem.free(attributes)
+    mem.free(size_field)
+    mem.free(block)
+    for granted_sid in wanted:
+        tu_sbx_local_free(granted_sid)
+    mem.free(granted)
+    out.job = job
+    out.process = info[0]
+    out.thread = info[1]
+    if p.error == "" and (sandbox_forced(p, "verify") or not _confined(out.process, job)):
+        if p.error == "":
+            p.error = "sandbox unavailable: the new process is not confined"
+    if p.error == "" and int(tu_sbx_resume(out.thread)) == 4294967295:
+        p.error = _failed("resume", _last())
+    if p.error != "":
+        if out.process != 0:
+            tu_sbx_terminate(out.process, u32(1))
+            tu_sbx_wait(out.process, u32(5000))
+            tu_sbx_close(out.process)
+            tu_sbx_close(out.thread)
+        if out.job != 0:
+            tu_sbx_close(out.job)
+        out.process = 0
+        out.thread = 0
+        out.job = 0
+    return out

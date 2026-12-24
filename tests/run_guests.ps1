@@ -7,7 +7,9 @@ param(
     [string]$Only,
     [string]$OutDir,
     [string]$Engine = 'interp',
-    [int]$TimeoutMs = 600000
+    [int]$TimeoutMs = 600000,
+    # Every run of the runtime gets --sandbox; what the guests see must not change.
+    [switch]$Sandbox
 )
 $ErrorActionPreference = 'Stop'
 $root = Split-Path $PSScriptRoot -Parent
@@ -33,6 +35,7 @@ function Join-Arguments([string[]]$list) {
 
 # Run a process with `stdin` bytes piped in; stdout is captured byte for byte.
 function Invoke-Piped($file, [string[]]$arguments, [byte[]]$stdin) {
+    if ($Sandbox -and $file -eq $Exe) { $arguments = @('run', '--sandbox') + $arguments[1..($arguments.Count - 1)] }
     $info = New-Object Diagnostics.ProcessStartInfo
     $info.FileName = $file
     $info.Arguments = Join-Arguments $arguments

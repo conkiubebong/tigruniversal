@@ -51,6 +51,7 @@ the release build 0.8 s. The binary links `libc.so.6` dynamically.
 | `tu_host.tg`, `tu_sock.tg`, `tu_gmem_pages.tg` | import the `windows/`, `linux/` or `macos/` backend, same signatures |
 | `tu_fp_host.tg` | stub entry (System V: `mov rcx, rdi`) and how a stub is called |
 | `cli/main.tg` | Linux `sys.argv` has no program name (Tigr `specs/application-arguments.md`) |
+| `tu_sandbox.tg` | `run --sandbox`: a confined child and a broker (Windows), Landlock and seccomp (Linux), `sandbox_init` (macOS) ([SANDBOX.md](SANDBOX.md)) |
 
 There is no compile-time target predicate in Tigr, only features, so both flags must be given.
 The MCP server (`mcp/`) is Windows only. So is the JIT (`tu_jit.tg`): it needs indirect calls

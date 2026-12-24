@@ -7,6 +7,8 @@ from tigruniversal.tu_elf64 import TuElf, tu_elf_parse, TU_ET_EXEC
 from tigruniversal.tu_linux import TuProc, tu_load_into, tu_keep_image, tu_run_guest, tu_diag, tu_stderr
 from tigruniversal.tu_host import host_read_file
 from tigruniversal.tu_net import tu_net_allow
+from tigruniversal.tu_sandbox_api import TuSandboxSpec
+from tigruniversal.tu_sandbox import tu_sandbox_start, tu_sandbox_child
 from tigruniversal.tu_host_api import TuHostFile, TU_HOST_ENOENT, TU_HOST_ETOOBIG
 from tigruniversal.tu_pe import TuPe, tu_pe_parse
 from tigruniversal.tu_pe_info import tu_pe_json
@@ -33,7 +35,7 @@ def tu_read_error(status: int, path: str) -> str:
 
 
 def tu_usage() -> int:
-    tu_stderr("usage: tigruniversal inspect <elf|pe|macho> [--json]\n       tigruniversal check <elf|macho>\n       tigruniversal run [--engine interp|dbt] [--net] [--max-insns N] [--env K=V]... [--mount GUEST=HOST]... [--mount-rw GUEST=HOST]... [--ffi-manifest PATH] <elf|macho> [guest args...]\n       tigruniversal test --suite smoke --json\n")
+    tu_stderr("usage: tigruniversal inspect <elf|pe|macho> [--json]\n       tigruniversal check <elf|macho>\n       tigruniversal run [--engine interp|dbt] [--net] [--max-insns N] [--env K=V]... [--mount GUEST=HOST]... [--mount-rw GUEST=HOST]... [--ffi-manifest PATH] [--sandbox [--sandbox-memory MB] [--sandbox-cpu SECONDS]] <elf|macho> [guest args...]\n       tigruniversal test --suite smoke --json\n")
     return 2
 
 
@@ -238,7 +240,12 @@ def tu_main(args: list[str]) -> int:
         mounts: list[str] = []
         writable: list[bool] = []
         manifest: str = ""
+        # --sandbox (tigruniversal/docs/SANDBOX.md): spec.options are the options a confined child repeats.
+        sandbox: bool = False
+        child: str = ""
+        spec: TuSandboxSpec = TuSandboxSpec()
         while i < n and args[i].startswith("--"):
+            at: int = i
             if args[i] == "--engine" and i + 1 < n and (args[i + 1] == "interp" or args[i + 1] == "dbt"):
                 engine = TU_ENGINE_INTERP
                 if args[i + 1] == "dbt":
@@ -246,6 +253,7 @@ def tu_main(args: list[str]) -> int:
                 i += 2
             elif args[i] == "--net":
                 tu_net_allow(True)
+                spec.net = True
                 i += 1
             elif args[i] == "--max-insns" and i + 1 < n and tu_count(args[i + 1]) >= 0:
                 max_insns = tu_count(args[i + 1])
@@ -260,9 +268,26 @@ def tu_main(args: list[str]) -> int:
             elif args[i] == "--ffi-manifest" and i + 1 < n:
                 manifest = args[i + 1]
                 i += 2
+            elif args[i] == "--sandbox":
+                sandbox = True
+                i += 1
+            elif args[i] == "--sandbox-memory" and i + 1 < n and tu_count(args[i + 1]) > 0 and tu_count(args[i + 1]) <= 1048576:
+                spec.memory_mb = tu_count(args[i + 1])
+                i += 2
+            elif args[i] == "--sandbox-cpu" and i + 1 < n and tu_count(args[i + 1]) > 0 and tu_count(args[i + 1]) <= 1000000:
+                spec.cpu_seconds = tu_count(args[i + 1])
+                i += 2
+            elif args[i] == "--sandbox-child" and i + 1 < n:
+                child = args[i + 1]
+                i += 2
             else:
                 return tu_usage()
+            if not args[at].startswith("--sandbox") and args[at] != "--mount" and args[at] != "--mount-rw":
+                for w in range(at, i):
+                    spec.options.append(args[w])
         if i >= n:
+            return tu_usage()
+        if not sandbox and (spec.memory_mb > 0 or spec.cpu_seconds > 0):
             return tu_usage()
         # argv[0] with "/" whatever the host's separator: programs take its basename.
         guest_args: list[str] = [args[i].replace("\\", "/")]
@@ -270,6 +295,24 @@ def tu_main(args: list[str]) -> int:
         while k < n:
             guest_args.append(args[k])
             k += 1
+        # Before anything of the program is read.
+        if child != "":
+            refused: str = tu_sandbox_child(child)
+            if refused != "":
+                tu_diag(refused)
+                return 125
+        elif sandbox:
+            if manifest != "":
+                tu_diag("--ffi-manifest cannot be used with --sandbox")
+                return 125
+            spec.image = args[i]
+            spec.mounts = mounts
+            spec.writable = writable
+            for w2 in range(i, n):
+                spec.command.append(args[w2])
+            done: int = tu_sandbox_start(spec)
+            if done >= 0:
+                return done
         return tu_cmd_run(args[i], guest_args, env, mounts, writable, max_insns, engine, True, manifest)
     if command == "test":
         tu_diag("the test suite is run by tests\\run_tests.ps1, not by this executable")

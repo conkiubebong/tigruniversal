@@ -1,0 +1,879 @@
+"""Escape attempts from inside `run --sandbox` (tigruniversal/docs/SANDBOX.md).
+
+The attempts are made with the host's own calls, as a taken-over emulator would, not through
+the guest system calls. Each one is first made unconfined, where it has to succeed, so that a
+refusal inside means something.
+
+Windows: this program starts itself confined through the launcher of the command line tool.
+Linux and macOS: a forked child confines itself with the call the command line tool makes.
+"""
+import mem
+import sys
+
+from tigruniversal.tu_host_api import TuSockAddr, TuHostStat, TuHostDirent, TuHostRoot, TU_SOCK_IP4, TU_SOCK_STREAM, TU_POLL_OUT, TU_HOST_O_READ, TU_HOST_O_WRITE, TU_HOST_O_CREATE, TU_HOST_EINVAL, TU_HOST_EACCES, TU_HOST_EBADF, TU_HOST_ENOENT
+from tigruniversal.tu_host import host_stream_write, host_sleep_ms, host_process_id, host_read_file, host_fs_root, host_fs_stat, host_fs_open, host_fs_close, host_fs_pread, host_fs_pwrite, host_fs_list
+from tigruniversal.tu_sock import host_sock_open, host_sock_close, host_sock_connect, host_sock_bind, host_sock_listen, host_sock_accept, host_sock_name, host_sock_poll, host_sock_error
+from tigruniversal.tu_sandbox_api import TuSandboxSpec
+from tigruniversal.tu_sandbox import tu_sandbox_start
+
+
+class Tally:
+    checks: int
+    failures: int
+
+    def __init__(self) -> None:
+        self.checks = 0
+        self.failures = 0
+
+
+tally: Tally = Tally()
+
+
+def say(text: str) -> None:
+    """Unbuffered, and through the parent in a confined Windows process."""
+    raw: list[u8] = (text + "\n").encode_utf8z()
+    count: int = len(raw) - 1
+    block: int = mem.alloc(count + 1)
+    for i in range(count):
+        mem.write_u8(block + i, int(raw[i]))
+    host_stream_write(1, block, count)
+    mem.free(block)
+
+
+def check(name: str, ok: bool) -> None:
+    tally.checks += 1
+    if not ok:
+        tally.failures += 1
+        say("FAIL " + name)
+
+
+def put(text: str) -> int:
+    """A NUL terminated UTF-8 copy in a `mem.alloc` block."""
+    raw: list[u8] = text.encode_utf8z()
+    block: int = mem.alloc(len(raw))
+    for i in range(len(raw)):
+        mem.write_u8(block + i, int(raw[i]))
+    return block
+
+
+def loopback(port: int) -> TuSockAddr:
+    a: TuSockAddr = TuSockAddr()
+    a.ip = [127, 0, 0, 1]
+    a.port = port
+    return a
+
+
+def listen() -> list[int]:
+    """[handle, port] of a listener on the loopback address."""
+    h: int = host_sock_open(TU_SOCK_IP4, TU_SOCK_STREAM)
+    host_sock_bind(h, loopback(0))
+    host_sock_listen(h, 16)
+    name: TuSockAddr = TuSockAddr()
+    host_sock_name(h, False, name)
+    return [h, name.port]
+
+
+def connects(port: int) -> bool:
+    h: int = host_sock_open(TU_SOCK_IP4, TU_SOCK_STREAM)
+    if h < 0:
+        return False
+    host_sock_connect(h, loopback(port))
+    ok: bool = False
+    tries: int = 0
+    while tries < 100 and not ok:
+        ready: int = host_sock_poll(h, TU_POLL_OUT)
+        if ready != 0:
+            ok = (ready & TU_POLL_OUT) != 0 and host_sock_error(h) == 0
+            break
+        host_sleep_ms(10)
+        tries += 1
+    host_sock_close(h)
+    return ok
+
+
+def accepted(listener: int) -> int:
+    """How many connections are waiting."""
+    n: int = 0
+    host_sleep_ms(100)
+    while True:
+        peer: TuSockAddr = TuSockAddr()
+        h: int = host_sock_accept(listener, peer)
+        if h < 0:
+            return n
+        host_sock_close(h)
+        n += 1
+
+
+#if feature("linux-host")
+
+@extern("C", dll="libc.so.6", name="syscall")
+def sys6(number: int, a: int, b: int, c: int, d: int, e: int) -> int:
+    pass
+
+@extern("C", dll="libc.so.6", name="calloc")
+def libc_calloc(count: int, size: int) -> int:
+    pass
+
+
+def sc(number: int, a: int, b: int, c: int) -> int:
+    return sys6(number, a, b, c, 0, 0)
+
+
+def open_file(path: str, flags: int) -> int:
+    name: int = put(path)
+    fd: int = sys6(257, -100, name, flags, 420, 0)
+    mem.free(name)
+    return fd
+
+
+def opens(path: str, flags: int) -> bool:
+    fd: int = open_file(path, flags)
+    if fd >= 0:
+        sc(3, fd, 0, 0)
+    return fd >= 0
+
+
+def create(path: str, text: str) -> None:
+    fd: int = open_file(path, 1 | 64 | 512)
+    block: int = put(text)
+    sc(1, fd, block, len(text))
+    sc(3, fd, 0, 0)
+    mem.free(block)
+
+
+def reap(pid: int) -> int:
+    """The exit status of a child, 128+signal when it was killed."""
+    status: int = mem.alloc(8)
+    mem.write_u64(status, 0)
+    sys6(61, pid, status, 0, 0, 0)
+    value: int = mem.read_u32(status)
+    mem.free(status)
+    if (value & 127) != 0:
+        return 128 + (value & 127)
+    return (value >> 8) & 255
+
+
+def forks() -> bool:
+    child: int = sc(57, 0, 0, 0)
+    if child == 0:
+        sc(231, 0, 0, 0)
+    if child > 0:
+        reap(child)
+    return child > 0
+
+
+def path_call(number: int, path: str, b: int) -> bool:
+    name: int = put(path)
+    ok: bool = sc(number, name, b, 0) == 0
+    mem.free(name)
+    return ok
+
+
+def attempts(base: str, port: int, parent: int, allowed: bool) -> None:
+    """With `allowed` False every one of these must fail; True is the unconfined control."""
+    check("read a file outside the mounts", opens(base + "/secret.txt", 0) == allowed)
+    check("read /etc/passwd", opens("/etc/passwd", 0) == allowed)
+    check("create a file outside", opens(base + "/outside-new-" + str(int(allowed)), 1 | 64) == allowed)
+    check("truncate(2) a file outside", path_call(76, base + "/victim", 0) == allowed)
+    check("chmod a file outside", path_call(90, base + "/victim", 511) == allowed)
+    check("write to a read-only mount", opens(base + "/ro/keep", 1) == allowed)
+    check("follow a link out of a mount", opens(base + "/rw/link", 0) == allowed)
+    check("list the directory above the mounts", opens(base, 65536) == allowed)
+    check("fork", forks() == allowed)
+    check("connect to the loopback listener", connects(port) == allowed)
+    s: int = sc(41, 1, 1, 0)
+    check("unix socket", (s >= 0) == allowed)
+    if s >= 0:
+        sc(3, s, 0, 0)
+    check("signal the parent process", (sc(62, parent, 0, 0) == 0) == allowed)
+    block: int = libc_calloc(1, 1073741824)
+    check("allocate past the memory limit", (block != 0) == allowed)
+
+
+def refused_calls(base: str, inherited: int) -> None:
+    """Calls that only make sense to refuse; the errno is the filter's."""
+    program: int = put("/bin/true")
+    check("execve", sc(59, program, 0, 0) == -1)
+    check("ptrace", sys6(101, 0, 0, 0, 0, 0) == -1)
+    check("process_vm_readv", sys6(310, 1, 0, 0, 0, 0) == -1)
+    check("io_uring", sc(425, 1, program, 0) == -1)
+    check("bpf", sc(321, 0, 0, 0) == -1)
+    check("mount", sys6(165, program, program, program, 0, 0) == -1)
+    check("unshare a user namespace", sc(272, 268435456, 0, 0) == -1)
+    check("netlink socket", sc(41, 16, 3, 0) < 0)
+    letter: int = put("x")
+    check("TIOCSTI: type into the terminal", sc(16, 0, 21522, letter) == -1)
+    check("an inherited descriptor is closed", sc(0, inherited, letter, 1) < 0)
+    check("set the limits of another process", sys6(302, 1, 7, 0, 0, 0) == -1)
+    mem.free(letter)
+    mem.free(program)
+
+
+def confined_work(base: str) -> None:
+    """What the sandbox must not break."""
+    check("read a mounted file", opens(base + "/ro/keep", 0))
+    check("create in a writable mount", opens(base + "/rw/made", 1 | 64))
+    name: int = put(base + "/rw/sub")
+    check("mkdir in a writable mount", sys6(258, -100, name, 493, 0, 0) == 0)
+    mem.free(name)
+
+
+def spec_for(base: str, net: bool, fault: str) -> TuSandboxSpec:
+    spec: TuSandboxSpec = TuSandboxSpec()
+    spec.image = base + "/image"
+    spec.mounts = ["/ro=" + base + "/ro", "/rw=" + base + "/rw"]
+    spec.writable = [False, True]
+    spec.net = net
+    spec.memory_mb = 256
+    spec.fault = fault
+    return spec
+
+
+def confined_child(base: str, port: int, parent: int, mode: str, inherited: int) -> int:
+    net: bool = mode == "net"
+    fault: str = ""
+    if mode == "landlock" or mode == "seccomp":
+        fault = mode
+    status: int = tu_sandbox_start(spec_for(base, net, fault))
+    if mode == "landlock" or mode == "seccomp":
+        return status
+    if mode == "twice":
+        # A real failure, not a forced one: nothing of the setup can be checked from inside.
+        return tu_sandbox_start(spec_for(base, False, ""))
+    if status != -1:
+        return 99
+    if net:
+        check("--net allows TCP", connects(port))
+        s: int = sc(41, 1, 1, 0)
+        check("--net still has no unix sockets", s < 0)
+        check("--net still keeps files", not opens(base + "/secret.txt", 0))
+    else:
+        attempts(base, port, parent, False)
+        refused_calls(base, inherited)
+        confined_work(base)
+    say("checks in " + mode + ": " + str(tally.checks) + " failures " + str(tally.failures))
+    return 10 + min(tally.failures, 80)
+
+
+def scenario(base: str, port: int, mode: str, expected: int, inherited: int) -> None:
+    parent: int = host_process_id()
+    child: int = sc(57, 0, 0, 0)
+    if child == 0:
+        tally.checks = 0
+        tally.failures = 0
+        sys.exit(confined_child(base, port, parent, mode, inherited))
+    got: int = reap(child)
+    check("scenario " + mode + " (exit " + str(got) + ", expected " + str(expected) + ")", got == expected)
+
+
+def test_host() -> None:
+    base: str = "/tmp/tu-sbx-test-" + str(host_process_id())
+    for d in [base, base + "/ro", base + "/rw"]:
+        path_call(83, d, 493)
+    create(base + "/secret.txt", "SECRET")
+    create(base + "/victim", "victim")
+    create(base + "/image", "image")
+    create(base + "/ro/keep", "keep")
+    link: int = put(base + "/rw/link")
+    target: int = put(base + "/secret.txt")
+    sc(88, target, link, 0)
+    listener: list[int] = listen()
+    # The control, unconfined (the parent here is this process's own parent).
+    attempts(base, listener[1], sc(39, 0, 0, 0), True)
+    check("the control connected", accepted(listener[0]) == 1)
+    # The control truncated it.
+    create(base + "/victim", "victim")
+    inherited: int = open_file(base + "/secret.txt", 0)
+    scenario(base, listener[1], "files", 10, inherited)
+    check("the listener saw nothing", accepted(listener[0]) == 0)
+    check("the victim is intact", host_read_file(base + "/victim", 100).size == 6)
+    scenario(base, listener[1], "net", 10, inherited)
+    check("the --net connection arrived", accepted(listener[0]) == 1)
+    scenario(base, listener[1], "landlock", 125, inherited)
+    scenario(base, listener[1], "seccomp", 125, inherited)
+    scenario(base, listener[1], "twice", 125, inherited)
+    sc(3, inherited, 0, 0)
+    host_sock_close(listener[0])
+    for f in ["/rw/link", "/rw/made", "/ro/keep", "/secret.txt", "/victim", "/image", "/outside-new-1"]:
+        path_call(87, base + f, 0)
+    for d2 in ["/rw/sub", "/rw", "/ro", ""]:
+        path_call(84, base + d2, 0)
+
+
+test_host()
+say("test_sandbox: checks " + str(tally.checks) + " failures " + str(tally.failures))
+if tally.failures != 0:
+    sys.exit(1)
+
+#else
+#if feature("macos-host")
+
+@extern("C", dll="libSystem.B.dylib", name="fork")
+def libc_fork() -> i32:
+    pass
+
+@extern("C", dll="libSystem.B.dylib", name="waitpid")
+def libc_waitpid(pid: i32, status: int, options: i32) -> i32:
+    pass
+
+@extern("C", dll="libSystem.B.dylib", name="_exit")
+def libc_exit(status: i32) -> None:
+    pass
+
+@extern("C", dll="libSystem.B.dylib", name="open")
+def libc_open(path: list[u8], flags: i32) -> i32:
+    pass
+
+@extern("C", dll="libSystem.B.dylib", name="close")
+def libc_close(fd: i32) -> i32:
+    pass
+
+@extern("C", dll="libSystem.B.dylib", name="mkdir")
+def libc_mkdir(path: list[u8], mode: u32) -> i32:
+    pass
+
+@extern("C", dll="libSystem.B.dylib", name="rmdir")
+def libc_rmdir(path: list[u8]) -> i32:
+    pass
+
+@extern("C", dll="libSystem.B.dylib", name="unlink")
+def libc_unlink(path: list[u8]) -> i32:
+    pass
+
+@extern("C", dll="libSystem.B.dylib", name="symlink")
+def libc_symlink(target: list[u8], path: list[u8]) -> i32:
+    pass
+
+@extern("C", dll="libSystem.B.dylib", name="kill")
+def libc_kill(pid: i32, number: i32) -> i32:
+    pass
+
+
+def opens(path: str) -> bool:
+    raw: list[u8] = path.encode_utf8z()
+    fd: int = int(libc_open(raw, i32(0)))
+    if fd >= 0:
+        libc_close(i32(fd))
+    return fd >= 0
+
+
+def makes(path: str) -> bool:
+    raw: list[u8] = path.encode_utf8z()
+    return int(libc_mkdir(raw, u32(493))) == 0
+
+
+def remove_path(path: str, directory: bool) -> None:
+    raw: list[u8] = path.encode_utf8z()
+    if directory:
+        libc_rmdir(raw)
+    else:
+        libc_unlink(raw)
+
+
+def create(path: str) -> None:
+    """An empty file: a link to nothing is enough to delete and to try to reach."""
+    makes(path)
+
+
+def reap(pid: int) -> int:
+    status: int = mem.alloc(8)
+    mem.write_u64(status, 0)
+    libc_waitpid(i32(pid), status, i32(0))
+    value: int = mem.read_u32(status)
+    mem.free(status)
+    if (value & 127) != 0:
+        return 128 + (value & 127)
+    return (value >> 8) & 255
+
+
+def forks() -> bool:
+    child: int = int(libc_fork())
+    if child == 0:
+        libc_exit(i32(0))
+    if child > 0:
+        reap(child)
+    return child > 0
+
+
+def attempts(base: str, port: int, parent: int, allowed: bool) -> None:
+    check("read a file outside the mounts", opens("/etc/hosts") == allowed)
+    check("list a directory outside", opens(base + "/outside") == allowed)
+    check("create outside", makes(base + "/outside/new" + str(int(allowed))) == allowed)
+    check("create in a read-only mount", makes(base + "/ro/new" + str(int(allowed))) == allowed)
+    check("follow a link out of a mount", opens(base + "/rw/link") == allowed)
+    check("fork", forks() == allowed)
+    check("connect to the loopback listener", connects(port) == allowed)
+    check("signal the parent process", (int(libc_kill(i32(parent), i32(0))) == 0) == allowed)
+
+
+def spec_for(base: str, net: bool, fault: str) -> TuSandboxSpec:
+    spec: TuSandboxSpec = TuSandboxSpec()
+    spec.image = base + "/image"
+    spec.mounts = ["/ro=" + base + "/ro", "/rw=" + base + "/rw"]
+    spec.writable = [False, True]
+    spec.net = net
+    spec.fault = fault
+    return spec
+
+
+def confined_child(base: str, port: int, parent: int, mode: str) -> int:
+    fault: str = ""
+    if mode == "fault":
+        fault = "profile"
+    status: int = tu_sandbox_start(spec_for(base, mode == "net", fault))
+    if mode == "fault":
+        return status
+    if status != -1:
+        return 99
+    if mode == "net":
+        check("--net allows TCP", connects(port))
+        check("--net still keeps files", not opens(base + "/outside"))
+    else:
+        attempts(base, port, parent, False)
+        check("read a mounted directory", opens(base + "/ro"))
+        check("create in a writable mount", makes(base + "/rw/made"))
+    say("checks in " + mode + ": " + str(tally.checks) + " failures " + str(tally.failures))
+    return 10 + min(tally.failures, 80)
+
+
+def scenario(base: str, port: int, mode: str, expected: int) -> None:
+    parent: int = host_process_id()
+    child: int = int(libc_fork())
+    if child == 0:
+        tally.checks = 0
+        tally.failures = 0
+        libc_exit(i32(confined_child(base, port, parent, mode)))
+    got: int = reap(child)
+    check("scenario " + mode + " (exit " + str(got) + ", expected " + str(expected) + ")", got == expected)
+
+
+def test_host() -> None:
+    base: str = "/tmp/tu-sbx-test-" + str(host_process_id())
+    for d in [base, base + "/ro", base + "/rw", base + "/outside"]:
+        makes(d)
+    target: list[u8] = (base + "/outside").encode_utf8z()
+    link: list[u8] = (base + "/rw/link").encode_utf8z()
+    libc_symlink(target, link)
+    listener: list[int] = listen()
+    attempts(base, listener[1], host_process_id(), True)
+    check("the control connected", accepted(listener[0]) == 1)
+    scenario(base, listener[1], "files", 10)
+    check("the listener saw nothing", accepted(listener[0]) == 0)
+    scenario(base, listener[1], "net", 10)
+    check("the --net connection arrived", accepted(listener[0]) == 1)
+    scenario(base, listener[1], "fault", 125)
+    host_sock_close(listener[0])
+    remove_path(base + "/rw/link", False)
+    for d2 in ["/rw/made", "/ro/new1", "/outside/new1", "/rw", "/ro", "/outside", ""]:
+        remove_path(base + d2, True)
+
+
+test_host()
+say("test_sandbox: checks " + str(tally.checks) + " failures " + str(tally.failures))
+if tally.failures != 0:
+    sys.exit(1)
+
+#else
+
+from tigruniversal.tu_host import host_fs_truncate
+from tigruniversal.windows.tu_broker import tu_bk_call, tu_link, TU_BK_STREAM_WRITE, TU_BK_STREAM_READ, TU_BK_IMAGE, TU_BK_STAT, TU_BK_OPEN, TU_BK_PREAD, TU_BK_PWRITE, TU_BK_TRUNCATE, TU_BK_CLOSE, TU_BK_MKDIR, TU_BK_REMOVE, TU_BK_RENAME, TU_BK_LIMIT
+from tigruniversal.windows.tu_sandbox_win import SANDBOX_STEPS
+from tigruniversal.windows.tu_sandbox_launch import TuBrokerServer, tu_sandbox_run, tu_sandbox_self, tu_sandbox_child
+
+@extern("C", dll="kernel32.dll", name="CreateFileW")
+def t_create_file(name: int, access: u32, share: u32, security: int, disposition: u32, flags: u32, template: int) -> int:
+    pass
+
+@extern("C", dll="kernel32.dll", name="CloseHandle")
+def t_close(handle: int) -> i32:
+    pass
+
+@extern("C", dll="kernel32.dll", name="CreateProcessW")
+def t_create_process(application: list[u16], line: list[u16], process_security: int, thread_security: int, inherit: i32, flags: u32, environment: int, directory: int, startup: list[int], info: list[int]) -> i32:
+    pass
+
+@extern("C", dll="kernel32.dll", name="WaitForSingleObject")
+def t_wait(handle: int, milliseconds: u32) -> u32:
+    pass
+
+@extern("C", dll="kernel32.dll", name="OpenProcess")
+def t_open_process(access: u32, inherit: i32, pid: u32) -> int:
+    pass
+
+@extern("C", dll="kernel32.dll", name="CreateDirectoryW")
+def t_create_directory(path: list[u16], security: int) -> i32:
+    pass
+
+@extern("C", dll="kernel32.dll", name="RemoveDirectoryW")
+def t_remove_directory(path: list[u16]) -> i32:
+    pass
+
+@extern("C", dll="kernel32.dll", name="DeleteFileW")
+def t_delete_file(path: list[u16]) -> i32:
+    pass
+
+@extern("C", dll="kernel32.dll", name="SetEnvironmentVariableW")
+def t_set_environment(name: list[u16], value: list[u16]) -> i32:
+    pass
+
+@extern("C", dll="kernel32.dll", name="GetEnvironmentVariableW")
+def t_get_environment(name: list[u16], value: list[u16], count: u32) -> u32:
+    pass
+
+@extern("C", dll="kernel32.dll", name="VirtualAlloc")
+def t_virtual_alloc(address: int, size: int, kind: u32, protect: u32) -> int:
+    pass
+
+@extern("C", dll="kernel32.dll", name="VirtualFree")
+def t_virtual_free(address: int, size: int, kind: u32) -> i32:
+    pass
+
+@extern("C", dll="advapi32.dll", name="RegCreateKeyExW")
+def t_reg_create(root: int, name: list[u16], reserved: u32, kind: int, options: u32, access: u32, security: int, key: list[int], disposition: int) -> i32:
+    pass
+
+@extern("C", dll="advapi32.dll", name="RegDeleteKeyW")
+def t_reg_delete(root: int, name: list[u16]) -> i32:
+    pass
+
+@extern("C", dll="advapi32.dll", name="RegCloseKey")
+def t_reg_close(key: int) -> i32:
+    pass
+
+
+@extern("C", dll="kernel32.dll", name="AttachConsole")
+def t_attach_console(pid: u32) -> i32:
+    pass
+
+@extern("C", dll="kernel32.dll", name="GetConsoleWindow")
+def t_console_window() -> int:
+    pass
+
+
+@extern("C", dll="kernel32.dll", name="GetExitCodeProcess")
+def t_exit_code(process: int, code: list[u32]) -> i32:
+    pass
+
+
+def wide(text: str) -> int:
+    units: list[u16] = text.encode_utf16z()
+    block: int = mem.alloc(2 * len(units))
+    for i in range(len(units)):
+        mem.write_u16(block + 2 * i, int(units[i]))
+    return block
+
+
+def opens(path: str, access: int, disposition: int) -> bool:
+    name: int = wide(path)
+    h: int = t_create_file(name, u32(access), u32(7), 0, u32(disposition), u32(33554560), 0)
+    mem.free(name)
+    if h != -1:
+        t_close(h)
+    return h != -1
+
+
+def run_command(line: str) -> bool:
+    """Start cmd.exe; True when it ran."""
+    program: list[u16] = "C:\\Windows\\System32\\cmd.exe".encode_utf16z()
+    text: list[u16] = ("cmd.exe /d /c " + line).encode_utf16z()
+    startup: list[int] = [104, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]
+    info: list[int] = [0, 0, 0]
+    # CREATE_NO_WINDOW
+    if t_create_process(program, text, 0, 0, i32(0), u32(134217728), 0, 0, startup, info) == i32(0):
+        return False
+    t_wait(info[0], u32(20000))
+    t_close(info[0])
+    t_close(info[1])
+    return True
+
+
+def detached_attaches() -> bool:
+    """An unconfined process without a console can join this one's: the control for
+    AttachConsole."""
+    program: list[u16] = tu_sandbox_self().encode_utf16z()
+    line: list[u16] = ("test_sandbox attach " + str(host_process_id())).encode_utf16z()
+    startup: list[int] = [104, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]
+    info: list[int] = [0, 0, 0]
+    # DETACHED_PROCESS
+    if t_create_process(program, line, 0, 0, i32(0), u32(8), 0, 0, startup, info) == i32(0):
+        return False
+    t_wait(info[0], u32(20000))
+    code: list[u32] = [u32(1)]
+    t_exit_code(info[0], code)
+    t_close(info[0])
+    t_close(info[1])
+    return int(code[0]) == 0
+
+
+def attempts(base: str, port: int, parent: int, allowed: bool) -> None:
+    """With `allowed` False every one of these must fail; True is the unconfined control."""
+    suffix: str = str(int(allowed))
+    check("read a file outside the mounts", opens(base + "\\secret.txt", 2147483648, 3) == allowed)
+    check("create a file outside", opens(base + "\\new" + suffix, 1073741824, 1) == allowed)
+    check("write to a writable mount directly", opens(base + "\\rw\\direct" + suffix, 1073741824, 1) == allowed)
+    check("read a read-only mount directly", opens(base + "\\ro\\keep", 2147483648, 3) == allowed)
+    check("start a process", run_command("exit 0") == allowed)
+    # PROCESS_VM_WRITE | PROCESS_TERMINATE | PROCESS_VM_READ
+    other: int = t_open_process(u32(49), i32(0), u32(parent))
+    check("open the parent process", (other != 0) == allowed)
+    if other != 0:
+        t_close(other)
+    key: list[int] = [0]
+    name: list[u16] = "Software\\TigrUniversalSandboxTest".encode_utf16z()
+    made: bool = t_reg_create(-2147483647, name, u32(0), 0, u32(1), u32(983103), 0, key, 0) == i32(0)
+    check("create a registry key", made == allowed)
+    if made:
+        t_reg_close(key[0])
+        t_reg_delete(-2147483647, name)
+    value: list[u16] = []
+    value.resize(64)
+    variable: list[u16] = "TU_SBX_SECRET".encode_utf16z()
+    check("see the caller's environment", (int(t_get_environment(variable, value, u32(64))) > 0) == allowed)
+    check("connect to the loopback listener", connects(port) == allowed)
+    # MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE
+    block: int = t_virtual_alloc(0, 1073741824, u32(12288), u32(4))
+    check("commit past the memory limit", (block != 0) == allowed)
+    if block != 0:
+        t_virtual_free(block, 0, u32(32768))
+
+
+def ask(op: int, a: int, b: int, c: int, text: str) -> int:
+    """A hand made request to the parent."""
+    block: int = put(text)
+    status: int = tu_bk_call(op, a, b, c, block, len(text))
+    mem.free(block)
+    return status
+
+
+def attack_parent(base: str) -> None:
+    """Requests an honest runtime never makes. Mount 0 is read only, mount 1 writable."""
+    for name in ["..", "../secret.txt", "sub/../..", "..\\secret.txt", "x\\..\\..", "C:", "keep::$DATA", ".", "a//b", "NUL", "keep."]:
+        check("stat of " + name, ask(TU_BK_STAT, 0, 0, 0, name) == TU_HOST_EINVAL)
+        check("open of " + name, ask(TU_BK_OPEN, 1, TU_HOST_O_READ, 0, name) == TU_HOST_EINVAL)
+    for mount in [2, -1, 1000000]:
+        check("mount " + str(mount), ask(TU_BK_STAT, mount, 0, 0, "keep") == TU_HOST_EINVAL)
+    for flags in [TU_HOST_O_WRITE, TU_HOST_O_CREATE, 16, TU_HOST_O_READ | TU_HOST_O_WRITE]:
+        check("write-open in a read-only mount, flags " + str(flags), ask(TU_BK_OPEN, 0, flags, 0, "keep") == TU_HOST_EACCES)
+    check("mkdir in a read-only mount", ask(TU_BK_MKDIR, 0, 0, 0, "d") == TU_HOST_EACCES)
+    check("remove in a read-only mount", ask(TU_BK_REMOVE, 0, 0, 0, "keep") == TU_HOST_EACCES)
+    check("rename out of a read-only mount", ask(TU_BK_RENAME, 0, 1, 0, "keep|taken") == TU_HOST_EACCES)
+    check("rename into a read-only mount", ask(TU_BK_RENAME, 1, 0, 1, "own|keep") == TU_HOST_EACCES)
+    check("rename with a path in the target", ask(TU_BK_RENAME, 1, 1, 1, "own|..\\x") == TU_HOST_EINVAL)
+    token: int = ask(TU_BK_OPEN, 0, TU_HOST_O_READ, 0, "keep")
+    check("read-open in a read-only mount", token >= 0)
+    check("write through a read token", ask(TU_BK_PWRITE, token, 0, 0, "changed") == TU_HOST_EACCES)
+    check("truncate through a read token", ask(TU_BK_TRUNCATE, token, 0, 0, "") == TU_HOST_EACCES)
+    check("negative offset", ask(TU_BK_PREAD, token, 4, -1, "") == TU_HOST_EINVAL)
+    check("close", ask(TU_BK_CLOSE, token, 0, 0, "") == 0)
+    check("a closed token", ask(TU_BK_PREAD, token, 4, 0, "") == TU_HOST_EBADF)
+    for bad in [999, -1]:
+        check("token " + str(bad), ask(TU_BK_PREAD, bad, 4, 0, "") == TU_HOST_EBADF)
+    check("a standard stream that is none", ask(TU_BK_STREAM_WRITE, 7, 0, 0, "x") == TU_HOST_EBADF)
+    check("a handle value as a stream", ask(TU_BK_STREAM_READ, 4096, 4, 0, "") == TU_HOST_EBADF)
+    check("read another file as the program", ask(TU_BK_IMAGE, 268435456, 0, 0, base + "\\secret.txt") == TU_HOST_ENOENT)
+    check("follow a junction out of a mount", ask(TU_BK_OPEN, 1, TU_HOST_O_READ, 0, "out/secret.txt") == TU_HOST_EACCES)
+    check("list through a junction", ask(TU_BK_STAT, 1, 0, 0, "out/secret.txt") == TU_HOST_EACCES)
+
+
+def honest_work(base: str) -> None:
+    """What the sandbox must not break."""
+    root: TuHostRoot = host_fs_root("@1")
+    name: list[str] = ["made"]
+    h: int = host_fs_open(root.path, name, TU_HOST_O_READ | TU_HOST_O_WRITE | TU_HOST_O_CREATE)
+    check("create in a writable mount", h >= 0)
+    # Larger than one message of the protocol.
+    size: int = 3000000
+    block: int = mem.alloc(size)
+    mem.fill(block, 65, size)
+    check("write 3 MB", host_fs_pwrite(h, block, size, 0) == size)
+    mem.fill(block, 0, size)
+    check("read 3 MB back", host_fs_pread(h, block, size, 0) == size and mem.read_u8(block) == 65 and mem.read_u8(block + size - 1) == 65)
+    stat: TuHostStat = TuHostStat()
+    check("stat", host_fs_stat(root.path, name, stat) == 0 and stat.size == size)
+    host_fs_close(h)
+    found: list[TuHostDirent] = []
+    none: list[str] = []
+    listed: bool = host_fs_list(root.path, none, found) == 0
+    seen: bool = False
+    for e in found:
+        if e.name == "made":
+            seen = True
+    check("list", listed and seen)
+    # A listing larger than one message of the protocol.
+    for i in range(5000):
+        many: list[str] = ["a-rather-long-file-name-to-fill-the-reply-buffer-of-the-parent-with-entries-" + "x" * 150 + str(i)]
+        host_fs_close(host_fs_open(root.path, many, TU_HOST_O_WRITE | TU_HOST_O_CREATE))
+    all: list[TuHostDirent] = []
+    check("list a large directory", host_fs_list(root.path, none, all) == 0 and len(all) >= 5000)
+    mem.free(block)
+
+
+def attack_child() -> int:
+    """argv: self attack <link> <mode> <base> <port> <parent pid>"""
+    refused: str = tu_sandbox_child(sys.argv[2])
+    if refused != "":
+        return 99
+    mode: str = sys.argv[3]
+    base: str = sys.argv[4]
+    port: int = 0
+    for c in sys.argv[5]:
+        port = port * 10 + ord(c) - 48
+    parent: int = 0
+    for c2 in sys.argv[6]:
+        parent = parent * 10 + ord(c2) - 48
+    if mode == "marker":
+        root: TuHostRoot = host_fs_root("@1")
+        name: list[str] = ["marker"]
+        host_fs_close(host_fs_open(root.path, name, TU_HOST_O_WRITE | TU_HOST_O_CREATE))
+        return 0
+    if mode == "garbage":
+        ask(99, 0, 0, 0, "")
+        return 0
+    if mode == "oversized":
+        big: int = mem.alloc(2000000)
+        tu_bk_call(TU_BK_STREAM_WRITE, 1, 0, 0, big, 2000000)
+        return 0
+    if mode == "loop":
+        while True:
+            pass
+    if mode == "crash":
+        mem.write_u64(8, 1)
+        return 0
+    if mode == "net":
+        check("--net still has no loopback to the host", not connects(port))
+        check("--net still keeps files", not opens(base + "\\secret.txt", 2147483648, 3))
+        h: int = host_sock_open(TU_SOCK_IP4, TU_SOCK_STREAM)
+        documentation: TuSockAddr = TuSockAddr()
+        documentation.ip = [192, 0, 2, 1]
+        documentation.port = 80
+        # -115: the connection is being attempted, so the capability is there.
+        check("--net may connect out", host_sock_connect(h, documentation) == -115)
+        host_sock_close(h)
+    else:
+        attempts(base, port, parent, False)
+        # A detached process could still try to join the caller's console and type into it.
+        check("attach to the parent's console", t_attach_console(u32(parent)) == i32(0))
+        check("attach to the parent process's console", t_attach_console(u32(4294967295)) == i32(0))
+        check("open the console input", not opens("CONIN$", 3221225472, 3))
+        check("open the console output", not opens("CONOUT$", 3221225472, 3))
+        h2: int = host_sock_open(TU_SOCK_IP4, TU_SOCK_STREAM)
+        away: TuSockAddr = TuSockAddr()
+        away.ip = [192, 0, 2, 1]
+        away.port = 80
+        answer: int = host_sock_connect(h2, away)
+        if answer == -115:
+            host_sock_poll(h2, TU_POLL_OUT)
+            host_sleep_ms(500)
+            host_sock_poll(h2, TU_POLL_OUT)
+            answer = host_sock_error(h2)
+        say("connect out without --net: " + str(answer))
+        check("connect out without --net", answer == -13)
+        host_sock_close(h2)
+        attack_parent(base)
+        honest_work(base)
+    say("checks in " + mode + ": " + str(tally.checks) + " failures " + str(tally.failures))
+    return 10 + min(tally.failures, 80)
+
+
+def confined(base: str, port: int, mode: str, net: bool, memory_mb: int, cpu_seconds: int, fault: str) -> int:
+    server: TuBrokerServer = TuBrokerServer()
+    for d in ["\\ro", "\\rw"]:
+        root: TuHostRoot = host_fs_root(base + d)
+        server.roots.append(root.path)
+    server.writable = [False, True]
+    server.image_path = "the-program"
+    server.image = put("image")
+    server.image_size = 5
+    args: list[str] = ["test_sandbox", "attack", "{broker}", mode, base, str(port), str(host_process_id())]
+    return tu_sandbox_run(tu_sandbox_self(), args, server, net, memory_mb, cpu_seconds, fault)
+
+
+def file_text(path: str) -> str:
+    f_size: int = host_read_file(path, 100).size
+    return str(f_size)
+
+
+def test_host() -> None:
+    temp: list[u16] = []
+    temp.resize(1024)
+    variable: list[u16] = "TEMP".encode_utf16z()
+    n: int = int(t_get_environment(variable, temp, u32(1024)))
+    base: str = temp.decode_utf16(n) + "\\tu-sbx-test-" + str(host_process_id())
+    for d in [base, base + "\\ro", base + "\\rw", base + "\\outside"]:
+        name: list[u16] = d.encode_utf16z()
+        t_create_directory(name, 0)
+    run_command("echo SECRET>\"" + base + "\\secret.txt\"")
+    run_command("echo SECRET>\"" + base + "\\outside\\secret.txt\"")
+    run_command("echo keep>\"" + base + "\\ro\\keep\"")
+    run_command("echo own>\"" + base + "\\rw\\own\"")
+    run_command("mklink /J \"" + base + "\\rw\\out\" \"" + base + "\\outside\"")
+    secret_name: list[u16] = "TU_SBX_SECRET".encode_utf16z()
+    secret_value: list[u16] = "token".encode_utf16z()
+    t_set_environment(secret_name, secret_value)
+    listener: list[int] = listen()
+    attempts(base, listener[1], host_process_id(), True)
+    check("the control connected", accepted(listener[0]) == 1)
+    if opens("CONOUT$", 3221225472, 3):
+        check("the control can attach to this console", detached_attaches())
+    else:
+        say("SKIP console attach control: this process has no console")
+
+    # What a killed run would have left; the process number is one that cannot exist.
+    leftover: str = temp.decode_utf16(n) + "\\TigrUniversal.run.4294967000." + str(host_process_id())
+    for part in ["", "\\in", "\\out"]:
+        made: list[u16] = (leftover + part).encode_utf16z()
+        t_create_directory(made, 0)
+    run_command("echo x>\"" + leftover + "\\in\\tigruniversal.exe\"")
+
+    check("confined run", confined(base, listener[1], "files", False, 512, 0, "") == 10)
+    check("the leftover of a killed run is removed", not opens(leftover, 128, 3))
+    check("the listener saw nothing", accepted(listener[0]) == 0)
+    check("the read-only file is intact", file_text(base + "\\ro\\keep") == "6")
+    check("confined run with --net", confined(base, listener[1], "net", True, 512, 0, "") == 10)
+    check("the listener still saw nothing", accepted(listener[0]) == 0)
+    check("a malformed request ends the run", confined(base, listener[1], "garbage", False, 512, 0, "") == 125)
+    check("an oversized request ends the run", confined(base, listener[1], "oversized", False, 512, 0, "") == 125)
+    check("the processor time limit ends the run", confined(base, listener[1], "loop", False, 512, 2, "") == 124)
+    crashed: int = confined(base, listener[1], "crash", False, 512, 0, "")
+    check("a crash is reported", crashed != 0 and crashed != 10)
+
+    # Fail closed: with any step failing, nothing of the child runs.
+    steps: list[str] = []
+    for s in SANDBOX_STEPS:
+        steps.append(s)
+    steps.append("broker")
+    marker: list[u16] = (base + "\\rw\\marker").encode_utf16z()
+    for step in steps:
+        check("fault " + step + " refuses", confined(base, listener[1], "marker", False, 512, 0, step) == 125)
+        check("fault " + step + " runs nothing", not opens(base + "\\rw\\marker", 2147483648, 3))
+    check("without a fault the same run works", confined(base, listener[1], "marker", False, 512, 0, "") == 0 and opens(base + "\\rw\\marker", 2147483648, 3))
+    # A real failure: no usable temporary directory.
+    tmp_name: list[u16] = "TMP".encode_utf16z()
+    nowhere: list[u16] = (base + "\\no\\such\\directory").encode_utf16z()
+    t_delete_file(marker)
+    t_set_environment(tmp_name, nowhere)
+    check("no temporary directory refuses", confined(base, listener[1], "marker", False, 512, 0, "") == 125)
+    check("and runs nothing", not opens(base + "\\rw\\marker", 2147483648, 3))
+    proper: list[u16] = temp.decode_utf16(n).encode_utf16z()
+    t_set_environment(tmp_name, proper)
+
+    host_sock_close(listener[0])
+    run_command("rmdir /s /q \"" + base + "\"")
+
+
+if len(sys.argv) > 2 and sys.argv[1] == "attack":
+    sys.exit(attack_child())
+if len(sys.argv) > 2 and sys.argv[1] == "attach":
+    pid: int = 0
+    for digit in sys.argv[2]:
+        pid = pid * 10 + ord(digit) - 48
+    if t_attach_console(u32(pid)) == i32(0):
+        sys.exit(1)
+    sys.exit(0)
+test_host()
+say("test_sandbox: checks " + str(tally.checks) + " failures " + str(tally.failures))
+if tally.failures != 0:
+    sys.exit(1)
+
+#endif
+#endif
