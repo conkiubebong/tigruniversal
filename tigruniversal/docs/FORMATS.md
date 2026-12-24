@@ -1,6 +1,6 @@
 # PE32+ và Mach-O 64 (phần định dạng của wave 5)
 
-Chỉ parse và nạp ảnh. **Không có** API Win32/Darwin, không chạy được guest PE hay Mach-O.
+Chỉ parse và nạp ảnh. **Không có** API Win32, không chạy được guest PE. Chạy chương trình Mach-O x86-64 (rebase/bind, shim libSystem) là việc của [DARWIN.md](DARWIN.md).
 
 ## File
 | File | API |

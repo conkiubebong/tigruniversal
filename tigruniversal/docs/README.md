@@ -66,4 +66,5 @@ Dynamic programs need their loader and libraries inside a mounted tree. No host 
 | [THREADS_NET.md](THREADS_NET.md) | Guest threads and sockets |
 | [FFI.md](FFI.md) | Guest to host calls |
 | [FORMATS.md](FORMATS.md) | PE and Mach-O loaders |
+| [DARWIN.md](DARWIN.md) | macOS x86-64 guests |
 | [FUZZ.md](FUZZ.md) | Fuzzing and findings |
