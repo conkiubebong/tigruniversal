@@ -108,7 +108,7 @@ Test-Refused 'pe unimplemented library' "$pe\unimplemented_dll.exe" 125 'unimple
 Test-Refused 'pe unimplemented function' "$pe\unimplemented_function.exe" 125 'unimplemented Windows function kernel32!CreateThread'
 Test-Refused 'pe unimplemented variable' "$pe\unimplemented_variable.exe" 125 'unimplemented Windows variable msvcrt!_no_such_variable'
 Test-Refused 'pe raw system call' "$pe\raw_syscall.exe" 125 'unsupported direct system call'
-Test-Refused 'pe unsupported instruction' "$pe\unsupported_instruction.exe" 125 'unsupported instruction c5'
+Test-Refused 'pe unsupported instruction' "$pe\unsupported_instruction.exe" 125 'unsupported instruction 62'
 $b = Invoke-Program $Exe @('run', '--engine', $Engine, '--max-insns', '100000', "$pe\spin.exe") "$out\run\tu" ''
 Show-Case 'pe instruction limit' @(if ($b.Code -ne 124) { "exit $($b.Code)" })
 $b = Invoke-Program $Exe @('run', '--ffi-manifest', 'none.txt', "$pe\hello.exe") "$out\run\tu" ''

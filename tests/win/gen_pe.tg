@@ -291,8 +291,8 @@ def build(directory: str) -> None:
     save(directory, "raw_syscall", raw)
 
     avx: Program = Program()
-    # vzeroupper: an instruction the interpreter does not have.
-    avx.emit([197, 248, 119, 195])
+    # vpxorq zmm0, zmm0, zmm0 (AVX-512): an instruction the interpreter does not have.
+    avx.emit([98, 241, 253, 72, 239, 192, 195])
     save(directory, "unsupported_instruction", avx)
 
     null_write: Program = Program()
