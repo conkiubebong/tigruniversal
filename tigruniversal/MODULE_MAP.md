@@ -11,6 +11,7 @@
 | Guest calls into listed host DLL functions | `tu_ffi_load`, `tu_ffi_run_guest` | `tu_ffi*.tg` |
 | Parse and map PE32+ and Mach-O 64 files | `tu_pe_parse`, `tu_macho_parse` | `tu_pe*.tg`, `tu_macho*.tg` |
 | Run a loaded process (exit code of the guest) | `tu_run_guest` | `tu_linux.tg` |
+| Run a Windows x64 console program ([docs/WINDOWS_GUEST.md](docs/WINDOWS_GUEST.md)) | `tu_win_run` | `tu_win*.tg` |
 | Parse ELF64 headers and segments | `tu_elf_parse`, `TuElf` | `tu_elf64.tg` |
 | Execute x86-64 instructions (integer, MMX, SSE, SSE2, x87) | `tu_step`, `tu_run`, `TuCpu` | `tu_interp.tg` |
 | Guest address space with page permissions | `TuMem` | `tu_gmem.tg` |
@@ -29,4 +30,4 @@
 None besides the Tigr compiler built-ins.
 
 ## Not supported
-Parallel execution of guest threads (they share one host thread), AF_UNIX path sockets, SSE3 and later, AVX, running PE or Mach-O programs, Linux ARM64 and Android hosts. The Linux x64 host works only in `--debug` builds. The native macOS ARM64 host needs DaoMai 0.2.39 or later. Linux and macOS hosts have no `dbt`, FFI or MCP server.
+Parallel execution of guest threads (they share one host thread), AF_UNIX path sockets, SSE3 and later, AVX, running Mach-O programs, Linux ARM64 and Android hosts. The Linux x64 host works only in `--debug` builds. The native macOS ARM64 host needs DaoMai 0.2.39 or later. Linux and macOS hosts have no `dbt`, FFI or MCP server.
