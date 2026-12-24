@@ -11,7 +11,7 @@
   "versions": {
     "v0.2.0": {
       "url": "https://github.com/conkiubebong/tigruniversal/releases/download/v0.2.0/tigruniversal-v0.2.0.zip",
-      "sha256": "0000000000000000000000000000000000000000000000000000000000000000",
+      "sha256": "fa9046a23d5feec0ed470a53e960744d35e16cdc31a0f6e328f8699726008258",
       "date": "2026-12-24",
       "dependencies": {}
     },
