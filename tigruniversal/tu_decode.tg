@@ -1,7 +1,8 @@
-"""x86-64 instruction decoder (integer, x87, MMX, SSE, SSE2).
+"""x86-64 instruction decoder (integer, x87, MMX, SSE through SSE4.2, VEX).
 
-`op` is the opcode byte, or 256 + the byte after 0F. Opcodes absent from the table decode as
-TU_FAULT_UNDEF; nothing is guessed.
+`op` is the opcode byte, 256 + the byte after 0F, 512 + the byte after 0F 38 or 768 + the byte after
+0F 3A; VEX instructions use the same numbers for their maps and set `vex`. Opcodes absent from the
+table decode as TU_FAULT_UNDEF; nothing is guessed (the VEX ones are filtered by the executor).
 """
 import mem
 
@@ -45,8 +46,20 @@ class TuInsn:
     next: int        # address of the following instruction
     moffs: bool      # the address is the 8-byte immediate
     cached: bool
+    vex: bool         # VEX encoded; the fields below are its prefix
+    vmap: int         # 1 (0F), 2 (0F 38), 3 (0F 3A)
+    vpp: int          # implied prefix: 0 none, 1 66, 2 F3, 3 F2
+    vvvv: int         # the extra register operand
+    vl: int           # 0 = 128 bits, 1 = 256 bits
+    vindex: int       # SIB index field with REX.X (4 included), -1 without SIB (gathers)
 
     def __init__(self) -> None:
+        self.vex = False
+        self.vmap = 0
+        self.vpp = 0
+        self.vvvv = 0
+        self.vl = 0
+        self.vindex = -1
         self.start = 0
         self.length = 0
         self.host = 0
@@ -90,7 +103,7 @@ def x_fill(t: list[int], first: int, last: int, value: int) -> None:
 def x_build_table() -> list[int]:
     t: list[int] = []
     i: int = 0
-    while i < 512:
+    while i < 1024:
         t.append(-1)
         i += 1
     k: int = 0
@@ -186,6 +199,27 @@ def x_build_table() -> list[int]:
     t[256 + 0xC0] = 1
     t[256 + 0xC1] = 1
     x_fill(t, 256 + 0xC8, 256 + 0xCF, 0)
+    # XGETBV, SSE3 (HADDP, HSUBP, ADDSUBP; LDDQU is in D1..FE).
+    t[256 + 0x01] = 1
+    x_fill(t, 256 + 0x7C, 256 + 0x7D, 1)
+    t[256 + 0xD0] = 1
+    # 0F 38: SSSE3, SSE4, MOVBE, CRC32.
+    x_fill(t, 512 + 0x00, 512 + 0x0B, 1)
+    t[512 + 0x10] = 1
+    x_fill(t, 512 + 0x14, 512 + 0x15, 1)
+    t[512 + 0x17] = 1
+    x_fill(t, 512 + 0x1C, 512 + 0x1E, 1)
+    x_fill(t, 512 + 0x20, 512 + 0x25, 1)
+    x_fill(t, 512 + 0x28, 512 + 0x2B, 1)
+    x_fill(t, 512 + 0x30, 512 + 0x35, 1)
+    x_fill(t, 512 + 0x37, 512 + 0x41, 1)
+    x_fill(t, 512 + 0xF0, 512 + 0xF1, 1)
+    # 0F 3A: all with imm8.
+    x_fill(t, 768 + 0x08, 768 + 0x0F, 3)
+    x_fill(t, 768 + 0x14, 768 + 0x17, 3)
+    x_fill(t, 768 + 0x20, 768 + 0x22, 3)
+    x_fill(t, 768 + 0x40, 768 + 0x42, 3)
+    x_fill(t, 768 + 0x60, 768 + 0x63, 3)
     return t
 
 
@@ -267,6 +301,7 @@ def x_modrm(d: TuInsn, m: TuMem) -> None:
         sib: int = x_byte(d, m)
         d.scale = sib >> 6
         ix: int = ((sib >> 3) & 7) | ((d.rex & 2) << 2)
+        d.vindex = ix
         if ix != 4:
             d.index = ix
         if (sib & 7) == 5 and d.mod == 0:
@@ -305,6 +340,8 @@ def x_decode(d: TuInsn, cpu: TuCpu, m: TuMem) -> int:
     d.reg = 0
     d.rm = 0
     d.why = ""
+    d.vex = False
+    d.vindex = -1
     top: int = cpu.rip >> 47
     if top != 0 and top != -1:
         return TU_FAULT_GP
@@ -339,9 +376,20 @@ def x_decode(d: TuInsn, cpu: TuCpu, m: TuMem) -> int:
         d.has_rex = False
         d.rex = 0
         b = x_byte(d, m)
+    if b == 0xC4 or b == 0xC5:
+        # A VEX prefix (LES and LDS do not exist in 64-bit mode).
+        if d.has_rex or d.p66 or d.lock or d.rep != 0:
+            return TU_FAULT_UNDEF
+        return x_decode_vex(d, cpu, m, b)
     op: int = b
     if b == 0x0F:
-        op = 256 + x_byte(d, m)
+        op = x_byte(d, m)
+        if op == 0x38:
+            op = 512 + x_byte(d, m)
+        elif op == 0x3A:
+            op = 768 + x_byte(d, m)
+        else:
+            op = 256 + op
     d.op = op
     if d.err != TU_OK:
         return d.err
@@ -383,6 +431,47 @@ def x_decode(d: TuInsn, cpu: TuCpu, m: TuMem) -> int:
         x_address(d, cpu)
     if d.lock and not x_lock_ok(d):
         return TU_FAULT_UNDEF
+    return TU_OK
+
+
+def x_decode_vex(d: TuInsn, cpu: TuCpu, m: TuMem, lead: int) -> int:
+    """The rest of a VEX instruction after C4 or C5. R, X, B and W become the REX bits."""
+    first: int = x_byte(d, m)
+    second: int = first
+    vmap: int = 1
+    rex: int = ((first >> 7) ^ 1) << 2
+    w: int = 0
+    if lead == 0xC4:
+        vmap = first & 31
+        rex = rex | ((((first >> 6) & 1) ^ 1) << 1) | (((first >> 5) & 1) ^ 1)
+        second = x_byte(d, m)
+        w = second >> 7
+    d.vex = True
+    d.vmap = vmap
+    d.vvvv = ((second >> 3) & 15) ^ 15
+    d.vl = (second >> 2) & 1
+    d.vpp = second & 3
+    d.rex = 0x40 | (w << 3) | rex
+    d.width = 4
+    if w != 0:
+        d.width = 8
+    op: int = x_byte(d, m)
+    if d.err != TU_OK:
+        return d.err
+    if vmap < 1 or vmap > 3:
+        return TU_FAULT_UNDEF
+    d.op = vmap * 256 + op
+    if vmap != 1 or op != 0x77:
+        x_modrm(d, m)
+    if vmap == 3 or (vmap == 1 and ((op >= 0x70 and op <= 0x73) or op == 0xC2 or (op >= 0xC4 and op <= 0xC6))):
+        d.imm = x_imm(d, m, 1)
+    if d.err != TU_OK:
+        return d.err
+    d.target = int(i64(d.start).wrapping_add(i64(d.length)))
+    d.next = d.target
+    d.moffs = False
+    if d.is_mem:
+        x_address(d, cpu)
     return TU_OK
 
 

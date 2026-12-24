@@ -56,10 +56,10 @@ function Invoke-Captured($file, [string[]]$arguments, [int]$seconds) {
        err = $(if ($errors.Wait(10000)) { $errors.Result } else { '' }); seconds = $watch.Elapsed.TotalSeconds }
 }
 
-function Build-Guest($name) {
+function Build-Guest($name, [string[]]$flags = @()) {
     $elf = Join-Path $out "$name.elf"
-    $build = Invoke-Captured 'wsl.exe' @('-d', $Distro, '--', 'sh', (ConvertTo-WslPath "$toolRoot\work\musl\musl-gcc"),
-        '-O2', '-Wall', '-Wno-unused-function', (ConvertTo-WslPath "$root\tests\guest\par\$name.c"), '-o', (ConvertTo-WslPath $elf)) 300
+    $build = Invoke-Captured 'wsl.exe' (@('-d', $Distro, '--', 'sh', (ConvertTo-WslPath "$toolRoot\work\musl\musl-gcc"),
+        '-O2', '-Wall', '-Wno-unused-function') + $flags + @((ConvertTo-WslPath "$root\tests\guest\par\$name.c"), '-o', (ConvertTo-WslPath $elf))) 300
     if ($build.code -ne 0) { Write-Host "FAIL $name does not build:`n$($build.err)"; return '' }
     $elf
 }
@@ -76,6 +76,9 @@ if ($Workers -gt 0) { $options += '--workers', "$Workers" }
 $cases = @(
     @{ id = 'atomics'; src = 'atomics' }, @{ id = 'order'; src = 'order' }, @{ id = 'maps'; src = 'maps' },
     @{ id = 'process'; src = 'process' }, @{ id = 'sync'; src = 'sync' }, @{ id = 'compute'; src = 'compute'; args = @('8', '16') })
+# x86-64-v3 needs a host CPU with AVX2, FMA and BMI2 for the native oracle (else the case is skipped).
+$v3 = (Invoke-Captured 'wsl.exe' @('-d', $Distro, '--', 'grep', '-qw', 'avx2', '/proc/cpuinfo') 60).code -eq 0
+if ($v3) { $cases += @{ id = 'avx'; src = 'avx'; flags = @('-march=x86-64-v3') } } else { Write-Host 'SKIP avx: no AVX2 oracle' }
 foreach ($how in 'exit', 'abort', 'segv', 'exec') { $cases += @{ id = "ending-$how"; src = 'ending'; args = @($how) } }
 
 $built = @{}
@@ -84,7 +87,7 @@ $run = 0
 foreach ($case in $cases) {
     if ($Only -and $case.id -notlike $Only) { continue }
     $run++
-    if (-not $built.ContainsKey($case.src)) { $built[$case.src] = Build-Guest $case.src }
+    if (-not $built.ContainsKey($case.src)) { $built[$case.src] = Build-Guest $case.src @($case.flags | Where-Object { $_ }) }
     $elf = $built[$case.src]
     if (-not $elf) { $failed++; continue }
     $arguments = @(); if ($case.args) { $arguments = @($case.args) }

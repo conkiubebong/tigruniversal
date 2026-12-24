@@ -1,0 +1,1083 @@
+"""AVX, AVX2, FMA and F16C (the VEX encodings); BMI1/BMI2 are in tu_bmi.
+
+`d.vpp` (none, 66, F3, F2) has the numbering of the stub prefixes. Integer operations run in Tigr
+(tu_soft_int for the SSE2 ones, tu_simd for the rest); SSE/SSE2 arithmetic runs one 128-bit lane at
+a time through the same stubs as the legacy forms; FMA, ROUND, the compares and F16C are in
+tu_soft_v3. So no instruction here needs a host CPU with AVX."""
+import mem
+
+from tigruniversal.tu_types import TuCpu, TU_OK, TU_FAULT_UNDEF, TU_FAULT_GP, TU_PROT_R, TU_PROT_W
+from tigruniversal.tu_gmem import TuMem
+from tigruniversal.tu_decode import TuInsn
+from tigruniversal.tu_fp_base import x_add, x_rd, x_wr, x_probe, x_fault
+from tigruniversal.tu_fp_stub import FP_DST, FP_SRC, FP_GPR, x_scratch, x_stub, x_run, x_flags_in, x_flags_out
+from tigruniversal.tu_soft_int import si_packed, si_shift, si_byte_shift, si_unpack, si_select, si_copy, si_get
+from tigruniversal.tu_soft_int import si_signed, si_lane_width
+from tigruniversal.tu_simd import sv_lane_66, sv_extend, sv_extend_widths, sv_blend_imm, sv_blend_mask
+from tigruniversal.tu_simd import sv_shift_variable
+from tigruniversal.tu_soft_v3 import sf_fma, sf_predicate, sf_from_half, sf_to_half
+from tigruniversal.tu_sse4 import x_extract, x_insert, x_round, x_strings, x_duplicate
+from tigruniversal.tu_bmi import tu_bmi
+from tigruniversal.tu_vec import VEC_A, VEC_B, VEC_C, VEC_R, vec_mem, vec_reg_in, vec_rm_in, vec_mem_out
+from tigruniversal.tu_vec import vec_xmm_out, vec_ymm_out, vec_copy, vec_zero, vec_test_flags, vec_stub
+from tigruniversal.tu_vec import vec_flags_begin, vec_flags_end, vec_horizontal, vec_addsub, vec_dot
+
+
+# ---------------------------------------------------------------- helpers
+
+def v_bytes(d: TuInsn) -> int:
+    return 16 << d.vl
+
+
+def v_out(cpu: TuCpu, d: TuInsn) -> int:
+    vec_ymm_out(cpu, d.reg, VEC_R, d.vl)
+    return TU_OK
+
+
+def v_out128(cpu: TuCpu, n: int) -> int:
+    vec_ymm_out(cpu, n, VEC_R, 0)
+    return TU_OK
+
+
+def v_load2(cpu: TuCpu, m: TuMem, d: TuInsn, size: int) -> int:
+    """VEC_A = register vvvv, VEC_B = r/m (`size` bytes of memory, unaligned)."""
+    vec_reg_in(cpu, d.vvvv, VEC_A)
+    return vec_rm_in(cpu, m, d, VEC_B, size, 1)
+
+
+def v_load1(cpu: TuCpu, m: TuMem, d: TuInsn, size: int) -> int:
+    """VEC_B = r/m of an instruction with no second source: vvvv must be unused."""
+    if d.vvvv != 0:
+        return TU_FAULT_UNDEF
+    return vec_rm_in(cpu, m, d, VEC_B, size, 1)
+
+
+def v_gpr_rm(cpu: TuCpu, m: TuMem, d: TuInsn, size: int, out: list[int]) -> int:
+    """General register or memory source; a memory value is zero-extended."""
+    if d.is_mem:
+        v: int = x_rd(m, d.ea, size, TU_PROT_R)
+        if m.faulted:
+            return x_fault(cpu, m)
+        out[0] = v
+    else:
+        out[0] = cpu.regs[d.rm]
+    return TU_OK
+
+
+def v_bitwise(op: int, n: int) -> None:
+    """AND, ANDN, OR, XOR of VEC_A and VEC_B by the low two bits of the legacy FP opcode."""
+    i: int = 0
+    while i < n:
+        a: int = mem.read_u64(vec_mem + VEC_A + i)
+        b: int = mem.read_u64(vec_mem + VEC_B + i)
+        if op == 0:
+            a = a & b
+        elif op == 1:
+            a = ~a & b
+        elif op == 2:
+            a = a | b
+        else:
+            a = a ^ b
+        mem.write_u64(vec_mem + VEC_R + i, a)
+        i += 8
+
+
+def v_sign_bits(at: int, n: int, w: int) -> int:
+    """Bit i is the sign of the i-th `w`-byte element (PMOVMSKB, MOVMSKPS/PD)."""
+    out: int = 0
+    i: int = 0
+    while i * w < n:
+        out = out | ((mem.read_u8(vec_mem + at + i * w + w - 1) >> 7) << i)
+        i += 1
+    return out
+
+
+def v_broadcast(n: int, w: int) -> None:
+    """The first `w` bytes of VEC_B repeated over `n` bytes of VEC_R."""
+    i: int = 0
+    while i < n:
+        si_copy(vec_mem + VEC_R + i, vec_mem + VEC_B, w)
+        i += w
+
+
+# ---------------------------------------------------------------- moves shared by map 1
+
+def v_scalar_move(cpu: TuCpu, m: TuMem, d: TuInsn, store: bool) -> int:
+    """VMOVSS and VMOVSD."""
+    size: int = 4 if d.vpp == 2 else 8
+    if d.is_mem:
+        if d.vvvv != 0:
+            return TU_FAULT_UNDEF
+        if store:
+            vec_reg_in(cpu, d.reg, VEC_R)
+            return vec_mem_out(cpu, m, d, VEC_R, size, 1)
+        code: int = vec_rm_in(cpu, m, d, VEC_R, size, 1)
+        if code != TU_OK:
+            return code
+        return v_out128(cpu, d.reg)
+    vec_reg_in(cpu, d.vvvv, VEC_R)
+    vec_reg_in(cpu, d.reg if store else d.rm, VEC_B)
+    vec_copy(VEC_R, VEC_B, size)
+    return v_out128(cpu, d.rm if store else d.reg)
+
+
+def v_full_move(cpu: TuCpu, m: TuMem, d: TuInsn, store: bool, aligned: bool) -> int:
+    """VMOVUPS/APS/DQU/DQA and the non-temporal forms."""
+    if d.vvvv != 0:
+        return TU_FAULT_UNDEF
+    size: int = v_bytes(d)
+    align: int = size if aligned else 1
+    if store:
+        vec_reg_in(cpu, d.reg, VEC_R)
+        if d.is_mem:
+            return vec_mem_out(cpu, m, d, VEC_R, size, align)
+        vec_ymm_out(cpu, d.rm, VEC_R, d.vl)
+        return TU_OK
+    code: int = vec_rm_in(cpu, m, d, VEC_R, size, align)
+    if code != TU_OK:
+        return code
+    return v_out(cpu, d)
+
+
+def v_half_move(cpu: TuCpu, m: TuMem, d: TuInsn, high: bool) -> int:
+    """12 and 16 with pp none or 66: VMOVLP/HP, VMOVHLPS, VMOVLHPS."""
+    if d.vl != 0 or (d.vpp == 1 and not d.is_mem):
+        return TU_FAULT_UNDEF
+    vec_reg_in(cpu, d.vvvv, VEC_R)
+    code: int = vec_rm_in(cpu, m, d, VEC_B, 8, 1)
+    if code != TU_OK:
+        return code
+    source: int = VEC_B
+    if not d.is_mem:
+        # VMOVHLPS takes the high half of rm, VMOVLHPS the low half.
+        source = VEC_B if high else VEC_B + 8
+    vec_copy(VEC_R + (8 if high else 0), source, 8)
+    return v_out128(cpu, d.reg)
+
+
+# ---------------------------------------------------------------- arithmetic on lanes
+
+def v_fp_binary(cpu: TuCpu, m: TuMem, d: TuInsn) -> int:
+    """ADD, MUL, SUB, MIN, DIV, MAX (58..5F) and SQRT, RSQRT, RCP (51..53)."""
+    op: int = d.op - 256
+    pp: int = d.vpp
+    scalar: bool = pp >= 2
+    unary: bool = op <= 0x53
+    if (op == 0x52 or op == 0x53) and (pp == 1 or pp == 3):
+        return TU_FAULT_UNDEF
+    size: int = v_bytes(d)
+    if scalar:
+        size = 4 if pp == 2 else 8
+    elif unary and d.vvvv != 0:
+        return TU_FAULT_UNDEF
+    code: int = v_load2(cpu, m, d, size)
+    if code != TU_OK:
+        return code
+    if scalar:
+        code = vec_stub(cpu, d, pp, op, VEC_A, VEC_B, VEC_R, -1)
+        if code != TU_OK:
+            return code
+        return v_out128(cpu, d.reg)
+    lane: int = 0
+    while lane <= d.vl:
+        first: int = VEC_A + 16 * lane
+        if unary:
+            first = VEC_B + 16 * lane
+        code = vec_stub(cpu, d, pp, op, first, VEC_B + 16 * lane, VEC_R + 16 * lane, -1)
+        if code != TU_OK:
+            return code
+        lane += 1
+    return v_out(cpu, d)
+
+
+def v_fp_compare(cpu: TuCpu, m: TuMem, d: TuInsn) -> int:
+    """VCMPPS/PD/SS/SD with all 32 predicates."""
+    pp: int = d.vpp
+    double: bool = pp == 1 or pp == 3
+    w: int = 8 if double else 4
+    bytes: int = v_bytes(d)
+    size: int = bytes if pp < 2 else w
+    code: int = v_load2(cpu, m, d, size)
+    if code != TU_OK:
+        return code
+    count: int = bytes // w if pp < 2 else 1
+    if pp >= 2:
+        vec_copy(VEC_R, VEC_A, 16)
+    s: int = vec_flags_begin()
+    i: int = 0
+    while i < count:
+        a: int = vec_mem + VEC_A + i * w
+        b: int = vec_mem + VEC_B + i * w
+        x: int = mem.read_u64(a) if double else mem.read_u32(a)
+        y: int = mem.read_u64(b) if double else mem.read_u32(b)
+        truth: bool = sf_predicate(x, y, d.imm & 31, double, cpu.mxcsr, s)
+        if double:
+            mem.write_u64(vec_mem + VEC_R + i * w, -1 if truth else 0)
+        else:
+            mem.write_u32(vec_mem + VEC_R + i * w, 4294967295 if truth else 0)
+        i += 1
+    code = vec_flags_end(cpu, d)
+    if code != TU_OK:
+        return code
+    if pp >= 2:
+        return v_out128(cpu, d.reg)
+    return v_out(cpu, d)
+
+
+def v_fp_convert(cpu: TuCpu, m: TuMem, d: TuInsn) -> int:
+    """5A (PS<->PD, SS<->SD), 5B (DQ<->PS) and E6 (PD<->DQ)."""
+    op: int = d.op - 256
+    pp: int = d.vpp
+    bytes: int = v_bytes(d)
+    code: int = 0
+    if op == 0x5A and pp >= 2:
+        code = v_load2(cpu, m, d, 4 if pp == 2 else 8)
+        if code != TU_OK:
+            return code
+        code = vec_stub(cpu, d, pp, op, VEC_A, VEC_B, VEC_R, -1)
+        if code != TU_OK:
+            return code
+        return v_out128(cpu, d.reg)
+    widen: bool = (op == 0x5A and pp == 0) or (op == 0xE6 and pp == 2)
+    narrow: bool = (op == 0x5A and pp == 1) or (op == 0xE6 and (pp == 1 or pp == 3))
+    if (op == 0x5B and pp == 3) or (op == 0xE6 and pp == 0):
+        return TU_FAULT_UNDEF
+    code = v_load1(cpu, m, d, bytes >> 1 if widen else bytes)
+    if code != TU_OK:
+        return code
+    vec_zero(VEC_R, 32)
+    lane: int = 0
+    while lane <= d.vl:
+        source: int = VEC_B + 16 * lane
+        if widen:
+            # Each result lane takes 8 bytes of the source.
+            vec_zero(VEC_C, 16)
+            vec_copy(VEC_C, VEC_B + 8 * lane, 8)
+            source = VEC_C
+        code = vec_stub(cpu, d, pp, op, VEC_A, source, VEC_A, -1)
+        if code != TU_OK:
+            return code
+        if narrow:
+            vec_copy(VEC_R + 8 * lane, VEC_A, 8)
+        else:
+            vec_copy(VEC_R + 16 * lane, VEC_A, 16)
+        lane += 1
+    if narrow:
+        return v_out128(cpu, d.reg)
+    return v_out(cpu, d)
+
+
+def v_int_packed(cpu: TuCpu, m: TuMem, d: TuInsn, op: int) -> int:
+    """The SSE2 integer operations: first source vvvv, second r/m."""
+    if d.vpp != 1:
+        return TU_FAULT_UNDEF
+    # Shifts by the low quadword of an xmm or m128 operand, the same for both lanes.
+    shared: bool = (op >= 0xD1 and op <= 0xD3) or op == 0xE1 or op == 0xE2 or (op >= 0xF1 and op <= 0xF3)
+    code: int = v_load2(cpu, m, d, 16 if shared else v_bytes(d))
+    if code != TU_OK:
+        return code
+    lane: int = 0
+    while lane <= d.vl:
+        a: int = vec_mem + VEC_A + 16 * lane
+        b: int = vec_mem + VEC_B
+        if not shared:
+            b += 16 * lane
+        if not si_packed(op, 16, a, b, vec_mem + VEC_R + 16 * lane):
+            return TU_FAULT_UNDEF
+        lane += 1
+    return v_out(cpu, d)
+
+
+def v_shift_imm(cpu: TuCpu, d: TuInsn) -> int:
+    """Groups 71, 72, 73: destination vvvv, source register rm."""
+    op: int = d.op - 256
+    g: int = d.reg & 7
+    ok: bool = g == 2 or g == 6 or (g == 4 and op != 0x73) or ((g == 3 or g == 7) and op == 0x73)
+    if not ok or d.is_mem or d.vpp != 1:
+        return TU_FAULT_UNDEF
+    vec_reg_in(cpu, d.rm, VEC_B)
+    count: int = d.imm & 255
+    lane: int = 0
+    while lane <= d.vl:
+        a: int = vec_mem + VEC_B + 16 * lane
+        r: int = vec_mem + VEC_R + 16 * lane
+        if g == 3 or g == 7:
+            si_byte_shift(a, r, g == 7, count)
+        else:
+            w: int = 2 if op == 0x71 else (4 if op == 0x72 else 8)
+            si_shift(a, r, 16, w, g, count if count < 64 else 64)
+        lane += 1
+    vec_ymm_out(cpu, d.vvvv, VEC_R, d.vl)
+    return TU_OK
+
+
+def v_shuffle(cpu: TuCpu, m: TuMem, d: TuInsn) -> int:
+    """VPSHUFD/HW/LW (70)."""
+    if d.vpp == 0:
+        return TU_FAULT_UNDEF
+    code: int = v_load1(cpu, m, d, v_bytes(d))
+    if code != TU_OK:
+        return code
+    imm: int = d.imm & 255
+    lane: int = 0
+    while lane <= d.vl:
+        b: int = vec_mem + VEC_B + 16 * lane
+        r: int = vec_mem + VEC_R + 16 * lane
+        si_copy(r, b, 16)
+        if d.vpp == 1:
+            si_select(r, b, 4, imm, 0, 4)
+        else:
+            si_select(r, b, 2, imm, 4 if d.vpp == 2 else 0, 4)
+        lane += 1
+    return v_out(cpu, d)
+
+
+def v_shufp(cpu: TuCpu, m: TuMem, d: TuInsn) -> int:
+    """VSHUFPS (the same imm in each lane) and VSHUFPD (two imm bits per lane)."""
+    if d.vpp > 1:
+        return TU_FAULT_UNDEF
+    code: int = v_load2(cpu, m, d, v_bytes(d))
+    if code != TU_OK:
+        return code
+    imm: int = d.imm & 255
+    lane: int = 0
+    while lane <= d.vl:
+        a: int = vec_mem + VEC_A + 16 * lane
+        b: int = vec_mem + VEC_B + 16 * lane
+        r: int = vec_mem + VEC_R + 16 * lane
+        if d.vpp == 1:
+            si_copy(r, a + 8 * ((imm >> (2 * lane)) & 1), 8)
+            si_copy(r + 8, b + 8 * ((imm >> (2 * lane + 1)) & 1), 8)
+        else:
+            si_copy(r, a + 4 * (imm & 3), 4)
+            si_copy(r + 4, a + 4 * ((imm >> 2) & 3), 4)
+            si_copy(r + 8, b + 4 * ((imm >> 4) & 3), 4)
+            si_copy(r + 12, b + 4 * ((imm >> 6) & 3), 4)
+        lane += 1
+    return v_out(cpu, d)
+
+
+def v_maskmovdqu(cpu: TuCpu, m: TuMem, d: TuInsn) -> int:
+    """VMASKMOVDQU: bytes of reg selected by the sign bits of rm to [rDI]."""
+    if d.is_mem or d.p67 or d.vl != 0 or d.vpp != 1 or d.vvvv != 0:
+        return TU_FAULT_UNDEF
+    vec_reg_in(cpu, d.reg, VEC_A)
+    vec_reg_in(cpu, d.rm, VEC_B)
+    base: int = cpu.regs[7]
+    if d.seg == 0x64:
+        base = x_add(base, cpu.fs_base)
+    elif d.seg == 0x65:
+        base = x_add(base, cpu.gs_base)
+    i: int = 0
+    while i < 16:
+        if mem.read_u8(vec_mem + VEC_B + i) >= 128:
+            if not x_probe(m, x_add(base, i), 1, TU_PROT_W):
+                return x_fault(cpu, m)
+        i += 1
+    i = 0
+    while i < 16:
+        if mem.read_u8(vec_mem + VEC_B + i) >= 128:
+            x_wr(m, x_add(base, i), 1, mem.read_u8(vec_mem + VEC_A + i))
+        i += 1
+    return TU_OK
+
+
+# ---------------------------------------------------------------- map 1 (VEX.0F)
+
+def v_map1(cpu: TuCpu, m: TuMem, d: TuInsn) -> int:
+    op: int = d.op - 256
+    pp: int = d.vpp
+    vl: int = d.vl
+    bytes: int = v_bytes(d)
+    wide: bool = d.width == 8
+    code: int = 0
+    value: list[int] = [0]
+    if op == 0x10 or op == 0x11:
+        if pp >= 2:
+            return v_scalar_move(cpu, m, d, op == 0x11)
+        return v_full_move(cpu, m, d, op == 0x11, False)
+    if op == 0x12 or op == 0x16:
+        if pp < 2:
+            return v_half_move(cpu, m, d, op == 0x16)
+        if op == 0x16 and pp == 3:
+            return TU_FAULT_UNDEF
+        code = v_load1(cpu, m, d, 8 if pp == 3 and vl == 0 else bytes)
+        if code != TU_OK:
+            return code
+        x_duplicate(op, pp, bytes)
+        return v_out(cpu, d)
+    if op == 0x13 or op == 0x17:
+        if pp > 1 or not d.is_mem or vl != 0 or d.vvvv != 0:
+            return TU_FAULT_UNDEF
+        vec_reg_in(cpu, d.reg, VEC_R)
+        return vec_mem_out(cpu, m, d, VEC_R + (8 if op == 0x17 else 0), 8, 1)
+    if op == 0x14 or op == 0x15:
+        if pp > 1:
+            return TU_FAULT_UNDEF
+        code = v_load2(cpu, m, d, bytes)
+        if code != TU_OK:
+            return code
+        lane: int = 0
+        while lane <= vl:
+            si_unpack(vec_mem + VEC_A + 16 * lane, vec_mem + VEC_B + 16 * lane, vec_mem + VEC_R + 16 * lane, 16, 4 if pp == 0 else 8, op == 0x15)
+            lane += 1
+        return v_out(cpu, d)
+    if op == 0x28 or op == 0x29:
+        if pp > 1:
+            return TU_FAULT_UNDEF
+        return v_full_move(cpu, m, d, op == 0x29, True)
+    if op == 0x2B or (op == 0xE7 and pp == 1):
+        if pp > 1 or not d.is_mem:
+            return TU_FAULT_UNDEF
+        return v_full_move(cpu, m, d, True, True)
+    if op == 0x6F or op == 0x7F:
+        if pp != 1 and pp != 2:
+            return TU_FAULT_UNDEF
+        return v_full_move(cpu, m, d, op == 0x7F, pp == 1)
+    if op == 0x2A:
+        if pp < 2:
+            return TU_FAULT_UNDEF
+        code = v_gpr_rm(cpu, m, d, 8 if wide else 4, value)
+        if code != TU_OK:
+            return code
+        vec_reg_in(cpu, d.vvvv, VEC_A)
+        s: int = x_scratch()
+        mem.copy(s + FP_DST, vec_mem + VEC_A, 16)
+        mem.write_u64(s + FP_GPR, value[0])
+        code = x_run(cpu, x_stub(False, True, pp, wide, op, 0xC0, -1))
+        if code != TU_OK:
+            d.why = "unmasked SIMD exception"
+            return code
+        mem.copy(vec_mem + VEC_R, s + FP_DST, 16)
+        return v_out128(cpu, d.reg)
+    if op == 0x2C or op == 0x2D:
+        if pp < 2 or d.vvvv != 0:
+            return TU_FAULT_UNDEF
+        code = vec_rm_in(cpu, m, d, VEC_B, 4 if pp == 2 else 8, 1)
+        if code != TU_OK:
+            return code
+        s2: int = x_scratch()
+        mem.copy(s2 + FP_SRC, vec_mem + VEC_B, 16)
+        code = x_run(cpu, x_stub(False, True, pp, wide, op, 0xC1, -1))
+        if code != TU_OK:
+            d.why = "unmasked SIMD exception"
+            return code
+        g: int = mem.read_u64(s2 + FP_GPR)
+        cpu.regs[d.reg] = g if wide else (g & 4294967295)
+        return TU_OK
+    if op == 0x2E or op == 0x2F:
+        if pp > 1 or d.vvvv != 0:
+            return TU_FAULT_UNDEF
+        code = vec_rm_in(cpu, m, d, VEC_B, 4 if pp == 0 else 8, 1)
+        if code != TU_OK:
+            return code
+        vec_reg_in(cpu, d.reg, VEC_A)
+        x_flags_in(cpu)
+        code = vec_stub(cpu, d, pp, op, VEC_A, VEC_B, VEC_R, -1)
+        if code == TU_OK:
+            x_flags_out(cpu)
+        return code
+    if op == 0x50 or (op == 0xD7 and pp == 1):
+        if d.is_mem or pp > 1 or d.vvvv != 0:
+            return TU_FAULT_UNDEF
+        vec_reg_in(cpu, d.rm, VEC_B)
+        size: int = 1
+        if op == 0x50:
+            size = 4 if pp == 0 else 8
+        cpu.regs[d.reg] = v_sign_bits(VEC_B, bytes, size)
+        return TU_OK
+    if (op >= 0x51 and op <= 0x53) or op == 0x58 or op == 0x59 or (op >= 0x5C and op <= 0x5F):
+        return v_fp_binary(cpu, m, d)
+    if op >= 0x54 and op <= 0x57:
+        if pp > 1:
+            return TU_FAULT_UNDEF
+        code = v_load2(cpu, m, d, bytes)
+        if code != TU_OK:
+            return code
+        v_bitwise(op - 0x54, bytes)
+        return v_out(cpu, d)
+    if op == 0x5A or op == 0x5B or op == 0xE6:
+        return v_fp_convert(cpu, m, d)
+    if op == 0x70:
+        return v_shuffle(cpu, m, d)
+    if op >= 0x71 and op <= 0x73:
+        return v_shift_imm(cpu, d)
+    if op == 0x77:
+        if pp != 0 or d.vvvv != 0:
+            return TU_FAULT_UNDEF
+        i: int = 0
+        while i < 32:
+            cpu.ymm_hi[i] = 0
+            if vl != 0:
+                cpu.xmm[i] = 0
+            i += 1
+        return TU_OK
+    if op == 0x7C or op == 0x7D or op == 0xD0:
+        if pp != 1 and pp != 3:
+            return TU_FAULT_UNDEF
+        code = v_load2(cpu, m, d, bytes)
+        if code != TU_OK:
+            return code
+        lane2: int = 0
+        while lane2 <= vl:
+            at: int = 16 * lane2
+            if op == 0xD0:
+                code = vec_addsub(cpu, d, pp == 1, VEC_A + at, VEC_B + at, VEC_R + at)
+            else:
+                code = vec_horizontal(cpu, d, pp == 1, op == 0x7D, VEC_A + at, VEC_B + at, VEC_R + at)
+            if code != TU_OK:
+                return code
+            lane2 += 1
+        return v_out(cpu, d)
+    if op == 0x6E:
+        if pp != 1 or vl != 0 or d.vvvv != 0:
+            return TU_FAULT_UNDEF
+        code = v_gpr_rm(cpu, m, d, 8 if wide else 4, value)
+        if code != TU_OK:
+            return code
+        vec_zero(VEC_R, 32)
+        mem.write_u64(vec_mem + VEC_R, value[0] if wide else (value[0] & 4294967295))
+        return v_out128(cpu, d.reg)
+    if op == 0x7E and pp == 1:
+        if vl != 0 or d.vvvv != 0:
+            return TU_FAULT_UNDEF
+        vec_reg_in(cpu, d.reg, VEC_R)
+        if d.is_mem:
+            return vec_mem_out(cpu, m, d, VEC_R, 8 if wide else 4, 1)
+        low: int = mem.read_u64(vec_mem + VEC_R)
+        cpu.regs[d.rm] = low if wide else (low & 4294967295)
+        return TU_OK
+    if (op == 0x7E and pp == 2) or (op == 0xD6 and pp == 1):
+        if vl != 0 or d.vvvv != 0:
+            return TU_FAULT_UNDEF
+        vec_zero(VEC_R, 32)
+        if op == 0x7E:
+            if d.is_mem:
+                code = vec_rm_in(cpu, m, d, VEC_R, 8, 1)
+                if code != TU_OK:
+                    return code
+            else:
+                mem.write_u64(vec_mem + VEC_R, cpu.xmm[2 * d.rm])
+            return v_out128(cpu, d.reg)
+        mem.write_u64(vec_mem + VEC_R, cpu.xmm[2 * d.reg])
+        if d.is_mem:
+            return vec_mem_out(cpu, m, d, VEC_R, 8, 1)
+        return v_out128(cpu, d.rm)
+    if op == 0xAE:
+        g2: int = d.reg & 7
+        if pp != 0 or vl != 0 or d.vvvv != 0 or not d.is_mem:
+            return TU_FAULT_UNDEF
+        if g2 == 2:
+            mx: int = x_rd(m, d.ea, 4, TU_PROT_R)
+            if m.faulted:
+                return x_fault(cpu, m)
+            if (mx >> 16) != 0:
+                return TU_FAULT_GP
+            cpu.mxcsr = mx
+            return TU_OK
+        if g2 == 3:
+            if not x_wr(m, d.ea, 4, cpu.mxcsr):
+                return x_fault(cpu, m)
+            return TU_OK
+        return TU_FAULT_UNDEF
+    if op == 0xC2:
+        return v_fp_compare(cpu, m, d)
+    if op == 0xC4:
+        if pp != 1 or vl != 0:
+            return TU_FAULT_UNDEF
+        code = v_gpr_rm(cpu, m, d, 2, value)
+        if code != TU_OK:
+            return code
+        vec_reg_in(cpu, d.vvvv, VEC_R)
+        mem.write_u16(vec_mem + VEC_R + 2 * (d.imm & 7), value[0] & 65535)
+        return v_out128(cpu, d.reg)
+    if op == 0xC5:
+        if pp != 1 or vl != 0 or d.is_mem or d.vvvv != 0:
+            return TU_FAULT_UNDEF
+        vec_reg_in(cpu, d.rm, VEC_B)
+        cpu.regs[d.reg] = mem.read_u16(vec_mem + VEC_B + 2 * (d.imm & 7))
+        return TU_OK
+    if op == 0xC6:
+        return v_shufp(cpu, m, d)
+    if op == 0xF0:
+        if pp != 3 or not d.is_mem:
+            return TU_FAULT_UNDEF
+        return v_full_move(cpu, m, d, False, False)
+    if op == 0xF7:
+        return v_maskmovdqu(cpu, m, d)
+    return v_int_packed(cpu, m, d, op)
+
+
+# ---------------------------------------------------------------- FMA
+
+def v_fma(cpu: TuCpu, m: TuMem, d: TuInsn) -> int:
+    """VFMADD, VFMSUB, VFNMADD, VFNMSUB, VFMADDSUB, VFMSUBADD in the 132, 213 and 231 orders:
+    operands 1 (reg), 2 (vvvv), 3 (r/m)."""
+    op: int = d.op - 512
+    if d.vpp != 1:
+        return TU_FAULT_UNDEF
+    order: int = op >> 4
+    kind: int = op & 15
+    double: bool = d.width == 8
+    w: int = 8 if double else 4
+    scalar: bool = kind >= 8 and (kind & 1) != 0
+    bytes: int = v_bytes(d)
+    vec_reg_in(cpu, d.reg, VEC_A)
+    vec_reg_in(cpu, d.vvvv, VEC_B)
+    code: int = vec_rm_in(cpu, m, d, VEC_C, w if scalar else bytes, 1)
+    if code != TU_OK:
+        return code
+    # x * y + z
+    x: int = VEC_A
+    y: int = VEC_C
+    z: int = VEC_B
+    if order == 0x0A:
+        x = VEC_B
+        y = VEC_A
+        z = VEC_C
+    elif order == 0x0B:
+        x = VEC_B
+        z = VEC_A
+    vec_copy(VEC_R, VEC_A, 32)
+    count: int = 1 if scalar else bytes // w
+    s: int = vec_flags_begin()
+    i: int = 0
+    while i < count:
+        neg_p: bool = kind >= 0x0C
+        neg_z: bool = kind == 0x0A or kind == 0x0B or kind == 0x0E or kind == 0x0F
+        if kind == 6:
+            neg_z = (i & 1) == 0
+        elif kind == 7:
+            neg_z = (i & 1) != 0
+        at: int = i * w
+        a: int = mem.read_u64(vec_mem + x + at) if double else mem.read_u32(vec_mem + x + at)
+        b: int = mem.read_u64(vec_mem + y + at) if double else mem.read_u32(vec_mem + y + at)
+        c: int = mem.read_u64(vec_mem + z + at) if double else mem.read_u32(vec_mem + z + at)
+        r: int = sf_fma(a, b, c, neg_p, neg_z, double, cpu.mxcsr, s)
+        if double:
+            mem.write_u64(vec_mem + VEC_R + at, r)
+        else:
+            mem.write_u32(vec_mem + VEC_R + at, r & 4294967295)
+        i += 1
+    code = vec_flags_end(cpu, d)
+    if code != TU_OK:
+        return code
+    if scalar:
+        return v_out128(cpu, d.reg)
+    return v_out(cpu, d)
+
+
+# ---------------------------------------------------------------- gathers and masked moves
+
+def v_gather(cpu: TuCpu, m: TuMem, d: TuInsn) -> int:
+    """VPGATHERDD/DQ (90), QD/QQ (91), VGATHERDPS/DPD (92), QPS/QPD (93): dest reg, mask vvvv,
+    index register from the SIB byte. A fault leaves the elements gathered so far, with their
+    mask elements cleared, as on hardware."""
+    op: int = d.op - 512
+    if d.vpp != 1 or not d.is_mem or d.vindex < 0:
+        return TU_FAULT_UNDEF
+    dest: int = d.reg
+    mask: int = d.vvvv
+    index: int = d.vindex
+    if dest == mask or dest == index or mask == index:
+        return TU_FAULT_UNDEF
+    iw: int = 8 if (op & 1) != 0 else 4
+    ew: int = 8 if d.width == 8 else 4
+    n: int = (16 << d.vl) // (iw if iw > ew else ew)
+    vec_reg_in(cpu, dest, VEC_R)
+    vec_reg_in(cpu, mask, VEC_A)
+    vec_reg_in(cpu, index, VEC_B)
+    offset: int = d.disp
+    if d.base >= 0:
+        offset = x_add(cpu.regs[d.base], offset)
+    segment: int = 0
+    if d.seg == 0x64:
+        segment = cpu.fs_base
+    elif d.seg == 0x65:
+        segment = cpu.gs_base
+    code: int = TU_OK
+    i: int = 0
+    # The hardware first widens every mask element to all ones or zero; a fault shows that form.
+    while i < n:
+        fill: int = 255 if mem.read_u8(vec_mem + VEC_A + i * ew + ew - 1) >= 128 else 0
+        mem.fill(vec_mem + VEC_A + i * ew, fill, ew)
+        i += 1
+    vec_zero(VEC_A + n * ew, 32 - n * ew)
+    i = 0
+    while i < n:
+        if mem.read_u8(vec_mem + VEC_A + i * ew + ew - 1) >= 128:
+            k: int = 0
+            if iw == 8:
+                k = mem.read_u64(vec_mem + VEC_B + 8 * i)
+            else:
+                k = si_signed(mem.read_u32(vec_mem + VEC_B + 4 * i), 4)
+            at: int = x_add(offset, int(i64(k).wrapping_shl(d.scale)))
+            if d.p67:
+                at = at & 4294967295
+            v: int = x_rd(m, x_add(at, segment), ew, TU_PROT_R)
+            if m.faulted:
+                code = x_fault(cpu, m)
+                break
+            if ew == 8:
+                mem.write_u64(vec_mem + VEC_R + i * ew, v)
+            else:
+                mem.write_u32(vec_mem + VEC_R + i * ew, v)
+        if ew == 8:
+            mem.write_u64(vec_mem + VEC_A + i * ew, 0)
+        else:
+            mem.write_u32(vec_mem + VEC_A + i * ew, 0)
+        i += 1
+    if code == TU_OK:
+        vec_zero(VEC_R + n * ew, 32 - n * ew)
+        vec_zero(VEC_A, 32)
+    vec_ymm_out(cpu, dest, VEC_R, 1)
+    vec_ymm_out(cpu, mask, VEC_A, 1)
+    return code
+
+
+def v_maskmov(cpu: TuCpu, m: TuMem, d: TuInsn, store: bool, w: int) -> int:
+    """VMASKMOVPS/PD and VPMASKMOVD/Q: elements whose mask sign bit (register vvvv) is clear are
+    neither read nor written."""
+    if d.vpp != 1 or not d.is_mem:
+        return TU_FAULT_UNDEF
+    bytes: int = v_bytes(d)
+    vec_reg_in(cpu, d.vvvv, VEC_A)
+    vec_zero(VEC_R, 32)
+    if store:
+        vec_reg_in(cpu, d.reg, VEC_B)
+        i: int = 0
+        while i < bytes:
+            if mem.read_u8(vec_mem + VEC_A + i + w - 1) >= 128:
+                if not x_probe(m, x_add(d.ea, i), w, TU_PROT_W):
+                    return x_fault(cpu, m)
+            i += w
+    j: int = 0
+    while j < bytes:
+        if mem.read_u8(vec_mem + VEC_A + j + w - 1) >= 128:
+            if store:
+                v: int = mem.read_u64(vec_mem + VEC_B + j) if w == 8 else mem.read_u32(vec_mem + VEC_B + j)
+                x_wr(m, x_add(d.ea, j), w, v)
+            else:
+                got: int = x_rd(m, x_add(d.ea, j), w, TU_PROT_R)
+                if m.faulted:
+                    return x_fault(cpu, m)
+                if w == 8:
+                    mem.write_u64(vec_mem + VEC_R + j, got)
+                else:
+                    mem.write_u32(vec_mem + VEC_R + j, got)
+        j += w
+    if store:
+        return TU_OK
+    return v_out(cpu, d)
+
+
+# ---------------------------------------------------------------- map 2 (VEX.0F38)
+
+def v_broadcast_width(op: int) -> int:
+    if op == 0x78:
+        return 1
+    if op == 0x79:
+        return 2
+    if op == 0x18 or op == 0x58:
+        return 4
+    if op == 0x19 or op == 0x59:
+        return 8
+    if op == 0x1A or op == 0x5A:
+        return 16
+    return 0
+
+
+def v_map2(cpu: TuCpu, m: TuMem, d: TuInsn) -> int:
+    op: int = d.op - 512
+    if op >= 0xF2:
+        return tu_bmi(cpu, m, d)
+    if op >= 0x90 and op <= 0x93:
+        return v_gather(cpu, m, d)
+    low: int = op & 15
+    if op >= 0x96 and op <= 0xBF and low >= 6:
+        return v_fma(cpu, m, d)
+    if d.vpp != 1:
+        return TU_FAULT_UNDEF
+    vl: int = d.vl
+    bytes: int = v_bytes(d)
+    wide: bool = d.width == 8
+    code: int = 0
+    i: int = 0
+    widths: int = sv_extend_widths(op)
+    if widths != 0:
+        from_w: int = widths >> 4
+        to_w: int = widths & 15
+        step: int = 16 * from_w // to_w      # source bytes per result lane
+        code = v_load1(cpu, m, d, step << vl)
+        if code != TU_OK:
+            return code
+        while i <= vl:
+            sv_extend(vec_mem + VEC_B + step * i, vec_mem + VEC_R + 16 * i, 16, from_w, to_w, (op >> 4) == 2)
+            i += 1
+        return v_out(cpu, d)
+    w: int = v_broadcast_width(op)
+    if w != 0:
+        if ((op == 0x19 or op == 0x1A or op == 0x5A) and vl == 0) or wide:
+            return TU_FAULT_UNDEF
+        if w == 16 and not d.is_mem:
+            return TU_FAULT_UNDEF
+        code = v_load1(cpu, m, d, w)
+        if code != TU_OK:
+            return code
+        v_broadcast(bytes, w)
+        return v_out(cpu, d)
+    if op == 0x0C or op == 0x0D or op == 0x16 or op == 0x36:
+        # VPERMILPS/PD by vector (data vvvv, control r/m); VPERMPS and VPERMD (indices vvvv,
+        # data r/m) cross the lanes.
+        if wide or (op == 0x16 or op == 0x36) and vl == 0:
+            return TU_FAULT_UNDEF
+        code = v_load2(cpu, m, d, bytes)
+        if code != TU_OK:
+            return code
+        if op == 0x0D:
+            while i < bytes // 8:
+                pick: int = (i & -2) | ((mem.read_u64(vec_mem + VEC_B + 8 * i) >> 1) & 1)
+                si_copy(vec_mem + VEC_R + 8 * i, vec_mem + VEC_A + 8 * pick, 8)
+                i += 1
+        else:
+            while i < bytes // 4:
+                if op == 0x0C:
+                    pick2: int = (i & -4) | (mem.read_u32(vec_mem + VEC_B + 4 * i) & 3)
+                    si_copy(vec_mem + VEC_R + 4 * i, vec_mem + VEC_A + 4 * pick2, 4)
+                else:
+                    pick3: int = mem.read_u32(vec_mem + VEC_A + 4 * i) & 7
+                    si_copy(vec_mem + VEC_R + 4 * i, vec_mem + VEC_B + 4 * pick3, 4)
+                i += 1
+        return v_out(cpu, d)
+    if op == 0x0E or op == 0x0F or op == 0x17:
+        if op != 0x17 and wide:
+            return TU_FAULT_UNDEF
+        code = v_load1(cpu, m, d, bytes)
+        if code != TU_OK:
+            return code
+        vec_reg_in(cpu, d.reg, VEC_A)
+        bits: int = -1
+        if op == 0x0E:
+            bits = -9223372034707292160          # the sign bit of each dword
+        elif op == 0x0F:
+            bits = -9223372036854775807 - 1
+        vec_test_flags(cpu, VEC_A, VEC_B, bytes, bits)
+        return TU_OK
+    if op == 0x13:
+        if wide:
+            return TU_FAULT_UNDEF
+        code = v_load1(cpu, m, d, bytes >> 1)
+        if code != TU_OK:
+            return code
+        s: int = vec_flags_begin()
+        while i < bytes // 4:
+            mem.write_u32(vec_mem + VEC_R + 4 * i, sf_from_half(mem.read_u16(vec_mem + VEC_B + 2 * i), s))
+            i += 1
+        code = vec_flags_end(cpu, d)
+        if code != TU_OK:
+            return code
+        return v_out(cpu, d)
+    if op == 0x2A:
+        if not d.is_mem:
+            return TU_FAULT_UNDEF
+        return v_full_move(cpu, m, d, False, True)
+    if op >= 0x2C and op <= 0x2F:
+        if wide:
+            return TU_FAULT_UNDEF
+        return v_maskmov(cpu, m, d, op >= 0x2E, 8 if (op & 1) != 0 else 4)
+    if op == 0x8C or op == 0x8E:
+        return v_maskmov(cpu, m, d, op == 0x8E, 8 if wide else 4)
+    if op >= 0x45 and op <= 0x47:
+        # VPSRLVD/Q, VPSRAVD, VPSLLVD/Q
+        if op == 0x46 and wide:
+            return TU_FAULT_UNDEF
+        code = v_load2(cpu, m, d, bytes)
+        if code != TU_OK:
+            return code
+        kind: int = 2 if op == 0x45 else (4 if op == 0x46 else 6)
+        sv_shift_variable(vec_mem + VEC_A, vec_mem + VEC_B, vec_mem + VEC_R, bytes, 8 if wide else 4, kind)
+        return v_out(cpu, d)
+    # The in-lane operations: unary (PABS, PHMINPOSUW) take r/m, the others vvvv and r/m.
+    unary: bool = (op >= 0x1C and op <= 0x1E) or op == 0x41
+    if op == 0x41 and vl != 0:
+        return TU_FAULT_UNDEF
+    if unary and d.vvvv != 0:
+        return TU_FAULT_UNDEF
+    code = v_load2(cpu, m, d, bytes)
+    if code != TU_OK:
+        return code
+    while i <= vl:
+        if not sv_lane_66(2, op, vec_mem + VEC_A + 16 * i, vec_mem + VEC_B + 16 * i, vec_mem + VEC_R + 16 * i, 16, 0):
+            return TU_FAULT_UNDEF
+        i += 1
+    return v_out(cpu, d)
+
+
+# ---------------------------------------------------------------- map 3 (VEX.0F3A)
+
+def v_permute2(select: int, to: int) -> None:
+    """One half of VPERM2F128/I128: bit 3 zeroes, else bits 1:0 pick a half of VEC_A:VEC_B."""
+    if (select & 8) != 0:
+        vec_zero(to, 16)
+        return
+    source: int = VEC_A if (select & 2) == 0 else VEC_B
+    vec_copy(to, source + 16 * (select & 1), 16)
+
+
+def v_map3(cpu: TuCpu, m: TuMem, d: TuInsn) -> int:
+    op: int = d.op - 768
+    if op == 0xF0:
+        return tu_bmi(cpu, m, d)
+    if d.vpp != 1:
+        return TU_FAULT_UNDEF
+    vl: int = d.vl
+    bytes: int = v_bytes(d)
+    wide: bool = d.width == 8
+    imm: int = d.imm & 255
+    code: int = 0
+    i: int = 0
+    if op == 0x00 or op == 0x01 or op == 0x04 or op == 0x05:
+        # VPERMQ, VPERMPD (256-bit, W1) and VPERMILPS, VPERMILPD by immediate.
+        if (op <= 0x01 and (vl == 0 or not wide)) or (op >= 0x04 and wide):
+            return TU_FAULT_UNDEF
+        code = v_load1(cpu, m, d, bytes)
+        if code != TU_OK:
+            return code
+        if op <= 0x01:
+            while i < 4:
+                vec_copy(VEC_R + 8 * i, VEC_B + 8 * ((imm >> (2 * i)) & 3), 8)
+                i += 1
+        elif op == 0x04:
+            while i < bytes // 4:
+                vec_copy(VEC_R + 4 * i, VEC_B + 4 * ((i & -4) | ((imm >> (2 * (i & 3))) & 3)), 4)
+                i += 1
+        else:
+            while i < bytes // 8:
+                vec_copy(VEC_R + 8 * i, VEC_B + 8 * ((i & -2) | ((imm >> i) & 1)), 8)
+                i += 1
+        return v_out(cpu, d)
+    if op == 0x06 or op == 0x46:
+        if vl == 0 or wide:
+            return TU_FAULT_UNDEF
+        code = v_load2(cpu, m, d, 32)
+        if code != TU_OK:
+            return code
+        v_permute2(imm & 15, VEC_R)
+        v_permute2(imm >> 4, VEC_R + 16)
+        return v_out(cpu, d)
+    if op >= 0x08 and op <= 0x0B:
+        scalar: bool = op >= 0x0A
+        if not scalar and d.vvvv != 0:
+            return TU_FAULT_UNDEF
+        size: int = bytes
+        if scalar:
+            size = 4 if op == 0x0A else 8
+        code = v_load2(cpu, m, d, size)
+        if code != TU_OK:
+            return code
+        code = x_round(cpu, d, op, bytes)
+        if code != TU_OK:
+            return code
+        if scalar:
+            return v_out128(cpu, d.reg)
+        return v_out(cpu, d)
+    if op == 0x02 or (op >= 0x0C and op <= 0x0F) or op == 0x42:
+        if op == 0x02 and wide:
+            return TU_FAULT_UNDEF
+        code = v_load2(cpu, m, d, bytes)
+        if code != TU_OK:
+            return code
+        while i <= vl:
+            # The blends spread their immediate over both lanes; MPSADBW has three bits per lane.
+            lane_imm: int = imm
+            if op == 0x0C or op == 0x02:
+                lane_imm = imm >> (4 * i)
+            elif op == 0x0D:
+                lane_imm = imm >> (2 * i)
+            elif op == 0x42:
+                lane_imm = imm >> (3 * i)
+            sv_lane_66(3, op, vec_mem + VEC_A + 16 * i, vec_mem + VEC_B + 16 * i, vec_mem + VEC_R + 16 * i, 16, lane_imm)
+            i += 1
+        return v_out(cpu, d)
+    if op >= 0x14 and op <= 0x17:
+        if vl != 0 or d.vvvv != 0:
+            return TU_FAULT_UNDEF
+        return x_extract(cpu, m, d, op)
+    if op >= 0x20 and op <= 0x22:
+        if vl != 0:
+            return TU_FAULT_UNDEF
+        code = x_insert(cpu, m, d, op, d.vvvv)
+        if code != TU_OK:
+            return code
+        return v_out128(cpu, d.reg)
+    if op == 0x18 or op == 0x38:
+        # VINSERTF128, VINSERTI128
+        if vl == 0 or wide:
+            return TU_FAULT_UNDEF
+        code = v_load2(cpu, m, d, 16)
+        if code != TU_OK:
+            return code
+        vec_copy(VEC_R, VEC_A, 32)
+        vec_copy(VEC_R + 16 * (imm & 1), VEC_B, 16)
+        return v_out(cpu, d)
+    if op == 0x19 or op == 0x39:
+        # VEXTRACTF128, VEXTRACTI128: the destination is r/m.
+        if vl == 0 or wide or d.vvvv != 0:
+            return TU_FAULT_UNDEF
+        vec_reg_in(cpu, d.reg, VEC_A)
+        vec_copy(VEC_R, VEC_A + 16 * (imm & 1), 16)
+        if d.is_mem:
+            return vec_mem_out(cpu, m, d, VEC_R, 16, 1)
+        return v_out128(cpu, d.rm)
+    if op == 0x1D:
+        # VCVTPS2PH: the destination is r/m.
+        if wide or d.vvvv != 0:
+            return TU_FAULT_UNDEF
+        vec_reg_in(cpu, d.reg, VEC_A)
+        vec_zero(VEC_R, 32)
+        s: int = vec_flags_begin()
+        while i < bytes // 4:
+            mem.write_u16(vec_mem + VEC_R + 2 * i, sf_to_half(mem.read_u32(vec_mem + VEC_A + 4 * i), imm, cpu.mxcsr, s))
+            i += 1
+        code = vec_flags_end(cpu, d)
+        if code != TU_OK:
+            return code
+        if d.is_mem:
+            return vec_mem_out(cpu, m, d, VEC_R, bytes >> 1, 1)
+        return v_out128(cpu, d.rm)
+    if op == 0x40 or op == 0x41:
+        if op == 0x41 and vl != 0:
+            return TU_FAULT_UNDEF
+        code = v_load2(cpu, m, d, bytes)
+        if code != TU_OK:
+            return code
+        while i <= vl:
+            code = vec_dot(cpu, d, op == 0x41, VEC_A + 16 * i, VEC_B + 16 * i, VEC_R + 16 * i, imm)
+            if code != TU_OK:
+                return code
+            i += 1
+        return v_out(cpu, d)
+    if op >= 0x4A and op <= 0x4C:
+        # VBLENDVPS, VBLENDVPD, VPBLENDVB: the mask register is in imm8[7:4].
+        if wide:
+            return TU_FAULT_UNDEF
+        code = v_load2(cpu, m, d, bytes)
+        if code != TU_OK:
+            return code
+        vec_reg_in(cpu, imm >> 4, VEC_C)
+        w: int = 4 if op == 0x4A else (8 if op == 0x4B else 1)
+        sv_blend_mask(vec_mem + VEC_A, vec_mem + VEC_B, vec_mem + VEC_C, vec_mem + VEC_R, bytes, w)
+        return v_out(cpu, d)
+    if op >= 0x60 and op <= 0x63:
+        if vl != 0 or d.vvvv != 0:
+            return TU_FAULT_UNDEF
+        return x_strings(cpu, m, d, op, True)
+    return TU_FAULT_UNDEF
+
+
+def tu_vex(cpu: TuCpu, m: TuMem, d: TuInsn) -> int:
+    if d.vmap == 1:
+        return v_map1(cpu, m, d)
+    if d.vmap == 2:
+        return v_map2(cpu, m, d)
+    return v_map3(cpu, m, d)

@@ -50,7 +50,10 @@ is safe beside a program thread that allocates and raises (`tests/probes/p33_thr
 ## Correctness rules (`tu_par.tg`)
 
 - A guest thread's registers and a host thread's translator are touched only while that host thread
-  is idle.
+  is idle. This includes the upper YMM halves: translated VEX code reads and writes `cpu.xmm` and
+  `cpu.ymm_hi` through the pointers in its own context (`J_XMM`, `J_YMM`, set at every dispatch).
+- Translated code uses no shared scratch memory. The staging block of the SSE3+/AVX interpreter
+  (`tu_vec.vec_mem`) and the FP stubs are global, and only the program thread runs them.
 - **Mappings and thread exit:** before any system call outside `x_par_safe` (mmap, munmap,
   mprotect, mremap, madvise, brk, clone, fork, execve, exit, and every call not listed) and before a
   thread is removed, all host threads are stopped. `TuMem.gen` then makes each translator drop its
@@ -91,7 +94,8 @@ tests\run_threads_net.ps1 -Engine dbt -Parallel
 `run_parallel.ps1` runs the guests of `tests/guest/par` natively in WSL and under the runtime and
 requires equal output and exit status every time: LOCKed instructions of every kind, store/load
 ordering, mmap/munmap/mprotect under running threads, fork with threads, signals and futexes, and
-thread and process endings.
+thread and process endings. `avx.c` runs AVX2, FMA and BMI from eight threads and keeps all 16 YMM
+registers live across slice ends and signal handlers (skipped without an AVX2 oracle).
 
 ## Measured
 

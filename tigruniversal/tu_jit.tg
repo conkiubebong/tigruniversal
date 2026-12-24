@@ -18,6 +18,7 @@ from tigruniversal.tu_types import TuCpu, TU_OK, TU_PROT_R, TU_PROT_W
 from tigruniversal.tu_gmem import TuMem
 from tigruniversal.tu_decode import TuInsn, x_decode, x_code_stable
 from tigruniversal.tu_fp_host import x_fp_entry, x_fp_map, x_fp_protect
+from tigruniversal.tu_jit_vex import x_cpuid_stub, x_host_has_v3, x_vex_form, x_vex_aligned, x_vex_stores, x_vex_sets_flags, x_vex_body
 
 # Context offsets.
 J_REGS: int = 0
@@ -37,6 +38,8 @@ J_NEED: int = 104       # permission * 256 + size
 J_REFUND: int = 112
 # Set by another host thread to end a `stoppable` translator's run at the next block (tu_par).
 J_STOP: int = 120
+J_YMM: int = 128        # cpu.ymm_hi
+J_HOSTID: int = 136     # four 32-bit words for the start-up CPUID
 J_TLB_R: int = 256      # 1024 tags, then 1024 addends
 J_TLB_RA: int = 8448
 J_TLB_W: int = 16640
@@ -109,6 +112,7 @@ class TuJit:
     retry: int
     live: bool
     stoppable: bool      # every block tests J_STOP
+    vex_ok: bool         # the host can run what tu_jit_vex emits
 
     def __init__(self) -> None:
         self.stoppable = False
@@ -146,6 +150,9 @@ class TuJit:
         self.b([0x41, 0x0F, 0xAE, 0x97])                    # ldmxcsr [r15+J_HOSTMX]
         self.d32(J_HOSTMX)
         self.b([0x41, 0x5F, 0x41, 0x5E, 0x41, 0x5D, 0x41, 0x5C, 0x5F, 0x5E, 0x5D, 0x5B, 0xC3])
+        probe: int = len(self.out)
+        self.b(x_fp_entry())
+        self.b(x_cpuid_stub())
         i: int = 0
         while i < len(self.out):
             mem.write_u8(self.cache + i, self.out[i])
@@ -153,6 +160,9 @@ class TuJit:
         self.base_used = (len(self.out) + 15) // 16 * 16
         self.used = self.base_used
         x_fp_protect(self.cache, J_CACHE, 5)
+        x_jit_invoke(self.cache + probe, self.ctx + J_HOSTID)
+        h: int = self.ctx + J_HOSTID
+        self.vex_ok = x_host_has_v3(mem.read_u32(h), mem.read_u32(h + 4), mem.read_u32(h + 8), mem.read_u32(h + 12))
         self.flush()
 
     def flush(self) -> None:
@@ -1122,13 +1132,48 @@ class TuJit:
             self.b([0x66, 0x0F, op, 0xC0 | ((d.reg & 7) << 3), d.imm & 255])
             self.xmm_store(0, 16, 13, 16 * d.rm)
 
+    # ------------------------------------------------------------ VEX and bit counts (tu_jit_vex)
+
+    def classify_vex(self, d: TuInsn, f: TuInfo) -> None:
+        form: int = x_vex_form(d) if self.vex_ok else -1
+        if form < 0:
+            f.ok = False
+            return
+        f.kills = x_vex_sets_flags(d, form // 100)
+
+    def emit_vex(self, d: TuInsn) -> None:
+        form: int = x_vex_form(d)
+        kind: int = form // 100
+        size: int = form % 100
+        if d.is_mem:
+            self.address(d, True)
+            if x_vex_aligned(d):
+                self.b([0x40, 0xF6, 0xC6, size - 1])        # test sil, size - 1
+                self.step_if(5)
+            self.translate((TU_PROT_R | TU_PROT_W) if x_vex_stores(d, kind) else TU_PROT_R, size)
+        x_vex_body(self.out, d, kind, J_YMM)
+        if x_vex_sets_flags(d, kind):
+            self.flags_out(False)
+
+    def emit_count(self, d: TuInsn) -> None:
+        """POPCNT, TZCNT, LZCNT on the host."""
+        w: int = d.width
+        self.rm_ready(d, TU_PROT_R, w)
+        self.op(0xF3, w, [0x0F, d.op - 256], 2, self.rm_base(d), self.rm_off(d, w))
+        self.flags_out(False)
+        self.store_reg(d, w)
+
     # ------------------------------------------------------------ blocks
 
     def classify(self, d: TuInsn) -> TuInfo:
         f: TuInfo = TuInfo()
         op: int = d.op
         f.exits = d.is_mem
-        if op < 0x40:
+        if d.vex:
+            self.classify_vex(d, f)
+        elif op >= 512:
+            f.ok = False      # the legacy 0F 38 / 0F 3A maps run in the interpreter
+        elif op < 0x40:
             f.kills = True
             f.reads = (op >> 3) == 2 or (op >> 3) == 3
         elif op == 0x80 or op == 0x81 or op == 0x83:
@@ -1221,6 +1266,10 @@ class TuJit:
             f.ok = self.sse_form(d) >= 0 and not d.lock
             if op == 0x2E or op == 0x2F:
                 f.kills = True
+            return
+        if d.rep == 0xF3 and (op == 0xB8 or op == 0xBC or op == 0xBD):
+            f.kills = True      # POPCNT, TZCNT, LZCNT; flags they leave undefined are the host's
+            f.ok = self.vex_ok and not d.lock
             return
         if d.rep != 0 and not (op >= 0x80 and op <= 0x8F) and op != 0x1E and op != 0x1F:
             f.ok = False
@@ -1321,7 +1370,11 @@ class TuJit:
             self.live = live[i]
             self.retry = self.here()
             op: int = d2.op
-            if op >= 0xD2 and op <= 0xD3 and live[i]:
+            if d2.vex:
+                self.emit_vex(d2)
+            elif d2.rep == 0xF3 and (op == 0x1B8 or op == 0x1BC or op == 0x1BD):
+                self.emit_count(d2)
+            elif op >= 0xD2 and op <= 0xD3 and live[i]:
                 self.step_exit(count - i, d2.start)
             elif (op == 0xC0 or op == 0xC1 or op == 0xD1 or op == 0xD0) and live[i] and (d2.reg & 7) < 2 and op < 0xD0 and (d2.imm & 63) != 1:
                 self.step_exit(count - i, d2.start)

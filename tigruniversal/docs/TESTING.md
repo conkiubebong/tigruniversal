@@ -38,6 +38,27 @@ tests\fixtures\record_oracle.ps1     # regenerate, verify natively in WSL2 Debia
 
 WSL is an oracle only. Without it `record_oracle.ps1` exits 3 and leaves `manifest.json` alone.
 
+## x86-64-v2/v3 differential tests
+
+```powershell
+tests\simd\run.ps1 [-Engine interp|dbt] [-Exe path] [-Only name]
+tests\simd\run.ps1 -Exe work\bin\tu_softfp.exe -SoftFp      # a --features softfp build
+```
+
+Each guest in `tests/simd` is built in WSL2 Debian, run natively and under the runtime, and the two outputs must be identical. The host CPU needs AVX2, FMA and BMI2 (otherwise SKIP, exit 3); `libc` also needs gcc with static glibc.
+
+| Guest | Covers |
+|---|---|
+| `sse4` (legacy and VEX builds) | SSE3, SSSE3, SSE4.1, SSE4.2 (PCMPxSTRx with every imm8), POPCNT, CRC32, FISTTP |
+| `avx` | AVX and AVX2, the 32 compare predicates, gathers, masked loads/stores and their faults |
+| `fma` | every FMA form and F16C, with rounding modes, DAZ, FTZ and MXCSR flags |
+| `bmi` | BMI1, BMI2, LZCNT, TZCNT, POPCNT, MOVBE with flags |
+| `state` | CPUID, XGETBV, XSAVE/XRSTOR, YMM state across fork, threads and signals, a gather resumed after a fault |
+| `vexmap` | every VEX encoding of maps 1-3 and the legacy 0F 38 / 0F 3A / SSE3 opcodes: which fault and what the others compute (not AES, PCLMULQDQ and other unreported extensions) |
+| `libc` | a static glibc program built with `-O3 -march=x86-64-v3` |
+
+Differences by design: an unsupported instruction raises SIGILL only when the guest has a handler (otherwise a diagnostic and exit 132); a `softfp` build rounds RCPPS/RSQRTPS correctly instead of approximating; the fault address reported for a masked store varies between CPUs and is not compared.
+
 ## Runner
 
 ```powershell

@@ -1,0 +1,256 @@
+"""Operand transfer shared by the legacy SSE3+ and the VEX instructions, and the FP operations
+they apply to one 128-bit lane.
+
+Operands are staged in a private host block: VEC_A, VEC_B, VEC_C and the result VEC_R, 32 bytes
+each. A register is always staged as all of its 256 bits."""
+import mem
+
+from tigruniversal.tu_types import TuCpu, TU_OK, TU_FAULT_UNDEF, TU_FAULT_GP
+from tigruniversal.tu_gmem import TuMem
+from tigruniversal.tu_decode import TuInsn
+from tigruniversal.tu_fp_base import x_fault, x_load_block, x_store_block
+from tigruniversal.tu_fp_stub import FP_DST, FP_SRC, x_scratch, x_stub, x_run
+
+VEC_A: int = 0
+VEC_B: int = 32
+VEC_C: int = 64
+VEC_R: int = 96
+VEC_T: int = 128      # two 16-byte temporaries for the FP lane operations
+VEC_U: int = 144
+VEC_S: int = 160      # flag block of tu_soft_v3 (the MXCSR flags are the 32-bit word at +48)
+
+vec_mem: int = mem.alloc(256)
+
+
+# ---------------------------------------------------------------- registers and memory
+
+def vec_reg_in(cpu: TuCpu, n: int, at: int) -> None:
+    """Register n (256 bits) into the staging slot `at`."""
+    p: int = vec_mem + at
+    mem.write_u64(p, cpu.xmm[2 * n])
+    mem.write_u64(p + 8, cpu.xmm[2 * n + 1])
+    mem.write_u64(p + 16, cpu.ymm_hi[2 * n])
+    mem.write_u64(p + 24, cpu.ymm_hi[2 * n + 1])
+
+
+def vec_rm_in(cpu: TuCpu, m: TuMem, d: TuInsn, at: int, size: int, align: int) -> int:
+    """Register d.rm, or `size` bytes of memory (the rest of the slot is zero). A memory address
+    that is not a multiple of `align` is #GP."""
+    if not d.is_mem:
+        vec_reg_in(cpu, d.rm, at)
+        return TU_OK
+    if align > 1 and (d.ea & (align - 1)) != 0:
+        return TU_FAULT_GP
+    p: int = vec_mem + at
+    mem.write_u64(p, 0)
+    mem.write_u64(p + 8, 0)
+    mem.write_u64(p + 16, 0)
+    mem.write_u64(p + 24, 0)
+    if not x_load_block(m, d.ea, size, p):
+        return x_fault(cpu, m)
+    return TU_OK
+
+
+def vec_mem_out(cpu: TuCpu, m: TuMem, d: TuInsn, at: int, size: int, align: int) -> int:
+    if align > 1 and (d.ea & (align - 1)) != 0:
+        return TU_FAULT_GP
+    if not x_store_block(m, d.ea, size, vec_mem + at):
+        return x_fault(cpu, m)
+    return TU_OK
+
+
+def vec_xmm_out(cpu: TuCpu, n: int, at: int) -> None:
+    """Legacy SSE destination: the upper half of the register is kept."""
+    p: int = vec_mem + at
+    cpu.xmm[2 * n] = mem.read_u64(p)
+    cpu.xmm[2 * n + 1] = mem.read_u64(p + 8)
+
+
+def vec_ymm_out(cpu: TuCpu, n: int, at: int, vl: int) -> None:
+    """VEX destination: 128-bit results clear the upper half."""
+    vec_xmm_out(cpu, n, at)
+    if vl != 0:
+        cpu.ymm_hi[2 * n] = mem.read_u64(vec_mem + at + 16)
+        cpu.ymm_hi[2 * n + 1] = mem.read_u64(vec_mem + at + 24)
+    else:
+        cpu.ymm_hi[2 * n] = 0
+        cpu.ymm_hi[2 * n + 1] = 0
+
+
+def vec_copy(to: int, fr: int, n: int) -> None:
+    """Between staging slots."""
+    mem.copy(vec_mem + to, vec_mem + fr, n)
+
+
+def vec_zero(at: int, n: int) -> None:
+    mem.fill(vec_mem + at, 0, n)
+
+
+# ---------------------------------------------------------------- flags of integer results
+
+def vec_test_flags(cpu: TuCpu, a: int, b: int, n: int, mask: int) -> None:
+    """PTEST and VTESTPS/PD: ZF from a & b, CF from ~a & b, over the bits of `mask` in every
+    64-bit word."""
+    both: int = 0
+    only: int = 0
+    i: int = 0
+    while i < n:
+        x: int = mem.read_u64(vec_mem + a + i)
+        y: int = mem.read_u64(vec_mem + b + i)
+        both = both | (x & y & mask)
+        only = only | (~x & y & mask)
+        i += 8
+    cpu.zf = both == 0
+    cpu.cf = only == 0
+    cpu.of = False
+    cpu.sf = False
+    cpu.af = False
+    cpu.pf = False
+
+
+# ---------------------------------------------------------------- FP on one lane
+
+def vec_stub(cpu: TuCpu, d: TuInsn, pfx: int, op: int, a: int, b: int, r: int, imm: int) -> int:
+    """The SSE/SSE2 instruction (pfx, 0F op) as the stubs run it, with the staging slot `a` as the
+    destination operand and `b` as the source; the 16-byte result goes to `r`."""
+    s: int = x_scratch()
+    mem.copy(s + FP_DST, vec_mem + a, 16)
+    mem.copy(s + FP_SRC, vec_mem + b, 16)
+    code: int = x_run(cpu, x_stub(False, True, pfx, False, op, 0xC1, imm))
+    if code != TU_OK:
+        d.why = "unmasked SIMD exception"
+        return code
+    mem.copy(vec_mem + r, s + FP_DST, 16)
+    return TU_OK
+
+
+def vec_flags_begin() -> int:
+    """The flag block for tu_soft_v3 operations, cleared."""
+    mem.write_u32(vec_mem + VEC_S + 48, 0)
+    return vec_mem + VEC_S
+
+
+def vec_flags_end(cpu: TuCpu, d: TuInsn) -> int:
+    """Merge the collected flags into MXCSR; an unmasked one is unsupported, as in x_run."""
+    raised: int = mem.read_u32(vec_mem + VEC_S + 48) & 63
+    if (raised & ~(cpu.mxcsr >> 7) & 63) != 0:
+        d.why = "unmasked SIMD exception"
+        return TU_FAULT_UNDEF
+    cpu.mxcsr = cpu.mxcsr | raised
+    return TU_OK
+
+
+def vec_put32(at: int, i: int, from_at: int, from_i: int) -> None:
+    mem.write_u32(vec_mem + at + 4 * i, mem.read_u32(vec_mem + from_at + 4 * from_i))
+
+
+def vec_put64(at: int, i: int, from_at: int, from_i: int) -> None:
+    mem.write_u64(vec_mem + at + 8 * i, mem.read_u64(vec_mem + from_at + 8 * from_i))
+
+
+def vec_horizontal(cpu: TuCpu, d: TuInsn, double: bool, subtract: bool, a: int, b: int, r: int) -> int:
+    """HADDPS/PD and HSUBPS/PD: the pairs of a, then of b, combined by the packed ADD or SUB."""
+    vec_zero(VEC_T, 32)
+    if double:
+        vec_put64(VEC_T, 0, a, 0)
+        vec_put64(VEC_U, 0, a, 1)
+        vec_put64(VEC_T, 1, b, 0)
+        vec_put64(VEC_U, 1, b, 1)
+    else:
+        i: int = 0
+        while i < 2:
+            vec_put32(VEC_T, i, a, 2 * i)
+            vec_put32(VEC_U, i, a, 2 * i + 1)
+            vec_put32(VEC_T, 2 + i, b, 2 * i)
+            vec_put32(VEC_U, 2 + i, b, 2 * i + 1)
+            i += 1
+    return vec_stub(cpu, d, 1 if double else 0, 0x5C if subtract else 0x58, VEC_T, VEC_U, r, -1)
+
+
+def vec_addsub(cpu: TuCpu, d: TuInsn, double: bool, a: int, b: int, r: int) -> int:
+    """ADDSUBPS/PD: subtract in the even lanes, add in the odd ones. The other lanes of each host
+    operation are zeros, which raise no flag; their results are discarded."""
+    lanes: int = 2 if double else 4
+    half: int = 0
+    while half < 2:
+        vec_zero(VEC_T, 32)
+        i: int = half
+        while i < lanes:
+            if double:
+                vec_put64(VEC_T, i, a, i)
+                vec_put64(VEC_U, i, b, i)
+            else:
+                vec_put32(VEC_T, i, a, i)
+                vec_put32(VEC_U, i, b, i)
+            i += 2
+        code: int = vec_stub(cpu, d, 1 if double else 0, 0x58 if half == 1 else 0x5C, VEC_T, VEC_U, VEC_T, -1)
+        if code != TU_OK:
+            return code
+        i = half
+        while i < lanes:
+            if double:
+                vec_put64(r, i, VEC_T, i)
+            else:
+                vec_put32(r, i, VEC_T, i)
+            i += 2
+        half += 1
+    return TU_OK
+
+
+def _swap_dwords(v: int) -> int:
+    return ((v >> 32) & 4294967295) | int(i64(v).wrapping_shl(32))
+
+
+def vec_dot(cpu: TuCpu, d: TuInsn, double: bool, a: int, b: int, r: int, imm: int) -> int:
+    """DPPS/DPPD: imm bits 4..7 select the products, bits 0..3 the result lanes. Unselected
+    products are 0 * 0. The order of the additions decides which NaN each lane gets and follows
+    the hardware: DPPD lane i is p[i] + p[i^1]; DPPS first forms t[i] = p[i^1] + p[i], then lane i
+    is t[i] + t[i^2]."""
+    pfx: int = 1 if double else 0
+    lanes: int = 2 if double else 4
+    vec_zero(VEC_T, 32)
+    i: int = 0
+    while i < lanes:
+        if ((imm >> (4 + i)) & 1) != 0:
+            if double:
+                vec_put64(VEC_T, i, a, i)
+                vec_put64(VEC_U, i, b, i)
+            else:
+                vec_put32(VEC_T, i, a, i)
+                vec_put32(VEC_U, i, b, i)
+        i += 1
+    code: int = vec_stub(cpu, d, pfx, 0x59, VEC_T, VEC_U, VEC_T, -1)
+    if code != TU_OK:
+        return code
+    p0: int = mem.read_u64(vec_mem + VEC_T)
+    p1: int = mem.read_u64(vec_mem + VEC_T + 8)
+    if double:
+        mem.write_u64(vec_mem + VEC_U, p1)
+        mem.write_u64(vec_mem + VEC_U + 8, p0)
+        code = vec_stub(cpu, d, 1, 0x58, VEC_T, VEC_U, VEC_T, -1)
+    else:
+        mem.write_u64(vec_mem + VEC_U, _swap_dwords(p0))
+        mem.write_u64(vec_mem + VEC_U + 8, _swap_dwords(p1))
+        code = vec_stub(cpu, d, 0, 0x58, VEC_U, VEC_T, VEC_T, -1)
+        if code != TU_OK:
+            return code
+        t01: int = mem.read_u64(vec_mem + VEC_T)
+        t23: int = mem.read_u64(vec_mem + VEC_T + 8)
+        mem.write_u64(vec_mem + VEC_U, t23)
+        mem.write_u64(vec_mem + VEC_U + 8, t01)
+        code = vec_stub(cpu, d, 0, 0x58, VEC_T, VEC_U, VEC_T, -1)
+    if code != TU_OK:
+        return code
+    s0: int = mem.read_u64(vec_mem + VEC_T)
+    s1: int = mem.read_u64(vec_mem + VEC_T + 8)
+    vec_zero(r, 16)
+    i = 0
+    while i < lanes:
+        if ((imm >> i) & 1) != 0:
+            if double:
+                mem.write_u64(vec_mem + r + 8 * i, s0 if i == 0 else s1)
+            else:
+                pair: int = s0 if i < 2 else s1
+                mem.write_u32(vec_mem + r + 4 * i, (pair >> (32 * (i & 1))) & 4294967295)
+        i += 1
+    return TU_OK

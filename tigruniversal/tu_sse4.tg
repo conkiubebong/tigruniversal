@@ -1,0 +1,397 @@
+"""SSE3, SSSE3, SSE4.1, SSE4.2, MOVBE and CRC32 in their legacy encodings, and the instruction
+bodies their VEX forms share (tu_avx). `pfx` is 0 none, 1 66, 2 F3, 3 F2."""
+import mem
+
+from tigruniversal.tu_types import TuCpu, TU_OK, TU_FAULT_UNDEF, TU_PROT_R, TU_PROT_W
+from tigruniversal.tu_gmem import TuMem
+from tigruniversal.tu_decode import TuInsn
+from tigruniversal.tu_fp_base import x_rd, x_wr, x_fault
+from tigruniversal.tu_fp_stub import FP_IMG, x_scratch, x_img_load, x_img_save, x_img_pending
+from tigruniversal.tu_soft_state import soft_mm_read, soft_mm_enter, soft_mm_write
+from tigruniversal.tu_soft_int import si_copy, si_get
+from tigruniversal.tu_simd import sv_lane_66, sv_extend, sv_extend_widths, sv_blend_mask
+from tigruniversal.tu_soft_v3 import sf_round_integral
+from tigruniversal.tu_str42 import st_length, st_clamp_length, st_result, st_index, st_mask
+from tigruniversal.tu_vec import VEC_A, VEC_B, VEC_C, VEC_R, vec_mem, vec_reg_in, vec_rm_in, vec_mem_out
+from tigruniversal.tu_vec import vec_xmm_out, vec_ymm_out, vec_copy, vec_zero, vec_test_flags
+from tigruniversal.tu_vec import vec_flags_begin, vec_flags_end, vec_horizontal, vec_addsub, vec_dot
+
+
+def x_pfx(d: TuInsn) -> int:
+    if d.rep == 0xF3:
+        return 2
+    if d.rep == 0xF2:
+        return 3
+    return 1 if d.p66 else 0
+
+
+# ---------------------------------------------------------------- SSE3 (0F map)
+
+def tu_sse3(cpu: TuCpu, m: TuMem, d: TuInsn) -> int:
+    """HADDP, HSUBP, ADDSUBP, LDDQU, MOVDDUP, MOVSLDUP, MOVSHDUP."""
+    op: int = d.op - 256
+    pfx: int = x_pfx(d)
+    r: int = d.reg
+    code: int = 0
+    if op == 0xF0:
+        if pfx != 3 or not d.is_mem:
+            return TU_FAULT_UNDEF
+        code = vec_rm_in(cpu, m, d, VEC_R, 16, 1)
+        if code == TU_OK:
+            vec_xmm_out(cpu, r, VEC_R)
+        return code
+    if op == 0x12 or op == 0x16:
+        double: bool = op == 0x12 and pfx == 3
+        if not double and pfx != 2:
+            return TU_FAULT_UNDEF
+        code = vec_rm_in(cpu, m, d, VEC_B, 8 if double else 16, 1 if double else 16)
+        if code != TU_OK:
+            return code
+        x_duplicate(op, pfx, 16)
+        vec_xmm_out(cpu, r, VEC_R)
+        return TU_OK
+    if pfx != 1 and pfx != 3:
+        return TU_FAULT_UNDEF
+    vec_reg_in(cpu, r, VEC_A)
+    code = vec_rm_in(cpu, m, d, VEC_B, 16, 16)
+    if code != TU_OK:
+        return code
+    if op == 0x7C or op == 0x7D:
+        code = vec_horizontal(cpu, d, pfx == 1, op == 0x7D, VEC_A, VEC_B, VEC_R)
+    else:
+        code = vec_addsub(cpu, d, pfx == 1, VEC_A, VEC_B, VEC_R)
+    if code == TU_OK:
+        vec_xmm_out(cpu, r, VEC_R)
+    return code
+
+
+def x_duplicate(op: int, pfx: int, n: int) -> None:
+    """MOVSLDUP (12 F3), MOVSHDUP (16 F3) and MOVDDUP (12 F2) from VEC_B into VEC_R."""
+    i: int = 0
+    while i < n:
+        if pfx == 3:
+            v: int = mem.read_u64(vec_mem + VEC_B + i)
+            mem.write_u64(vec_mem + VEC_R + i, v)
+            mem.write_u64(vec_mem + VEC_R + i + 8, v)
+            i += 16
+        else:
+            w: int = mem.read_u32(vec_mem + VEC_B + i + (4 if op == 0x16 else 0))
+            mem.write_u32(vec_mem + VEC_R + i, w)
+            mem.write_u32(vec_mem + VEC_R + i + 4, w)
+            i += 8
+
+
+# ---------------------------------------------------------------- shared bodies
+
+def x_extract(cpu: TuCpu, m: TuMem, d: TuInsn, op: int) -> int:
+    """PEXTRB (14), PEXTRW (15), PEXTRD/Q (16) and EXTRACTPS (17): element of register d.reg to
+    r/m."""
+    w: int = 1
+    if op == 0x15:
+        w = 2
+    elif op == 0x16:
+        w = 8 if d.width == 8 else 4
+    elif op == 0x17:
+        w = 4
+    index: int = d.imm & ((16 // w) - 1)
+    vec_reg_in(cpu, d.reg, VEC_A)
+    at: int = vec_mem + VEC_A + index * w
+    v: int = mem.read_u64(at) if w == 8 else si_get(at, w)
+    if d.is_mem:
+        if not x_wr(m, d.ea, w, v):
+            return x_fault(cpu, m)
+    else:
+        cpu.regs[d.rm] = v
+    return TU_OK
+
+
+def x_insert(cpu: TuCpu, m: TuMem, d: TuInsn, op: int, first: int) -> int:
+    """PINSRB (20), INSERTPS (21) and PINSRD/Q (22): register `first` with one element replaced,
+    into VEC_R."""
+    v: int = 0
+    source: int = 0
+    if op == 0x21:
+        if d.is_mem:
+            v = x_rd(m, d.ea, 4, TU_PROT_R)
+            if m.faulted:
+                return x_fault(cpu, m)
+        else:
+            source = (d.imm >> 6) & 3
+            vec_reg_in(cpu, d.rm, VEC_B)
+            v = mem.read_u32(vec_mem + VEC_B + 4 * source)
+        vec_reg_in(cpu, first, VEC_R)
+        mem.write_u32(vec_mem + VEC_R + 4 * ((d.imm >> 4) & 3), v)
+        i: int = 0
+        while i < 4:
+            if ((d.imm >> i) & 1) != 0:
+                mem.write_u32(vec_mem + VEC_R + 4 * i, 0)
+            i += 1
+        return TU_OK
+    w: int = 1
+    if op == 0x22:
+        w = 8 if d.width == 8 else 4
+    if d.is_mem:
+        v = x_rd(m, d.ea, w, TU_PROT_R)
+        if m.faulted:
+            return x_fault(cpu, m)
+    else:
+        v = cpu.regs[d.rm]
+    vec_reg_in(cpu, first, VEC_R)
+    at: int = vec_mem + VEC_R + (d.imm & ((16 // w) - 1)) * w
+    if w == 8:
+        mem.write_u64(at, v)
+    elif w == 4:
+        mem.write_u32(at, v & 4294967295)
+    else:
+        mem.write_u8(at, v & 255)
+    return TU_OK
+
+
+def x_round(cpu: TuCpu, d: TuInsn, op: int, bytes: int) -> int:
+    """ROUNDPS (08), PD (09), SS (0A), SD (0B): VEC_B rounded into VEC_R; the scalar forms keep the
+    rest of VEC_A."""
+    double: bool = (op & 1) != 0
+    w: int = 8 if double else 4
+    count: int = bytes // w
+    if op >= 0x0A:
+        count = 1
+        vec_copy(VEC_R, VEC_A, 16)
+    s: int = vec_flags_begin()
+    i: int = 0
+    while i < count:
+        at: int = vec_mem + VEC_B + i * w
+        v: int = mem.read_u64(at) if double else mem.read_u32(at)
+        out: int = sf_round_integral(v, d.imm, double, cpu.mxcsr, s)
+        if double:
+            mem.write_u64(vec_mem + VEC_R + i * w, out)
+        else:
+            mem.write_u32(vec_mem + VEC_R + i * w, out & 4294967295)
+        i += 1
+    return vec_flags_end(cpu, d)
+
+
+def x_strings(cpu: TuCpu, m: TuMem, d: TuInsn, op: int, vex: bool) -> int:
+    """PCMPESTRM (60), PCMPESTRI (61), PCMPISTRM (62), PCMPISTRI (63). The memory operand needs
+    no alignment."""
+    vec_reg_in(cpu, d.reg, VEC_A)
+    code: int = vec_rm_in(cpu, m, d, VEC_B, 16, 1)
+    if code != TU_OK:
+        return code
+    imm: int = d.imm & 255
+    w: int = 2 if (imm & 1) != 0 else 1
+    n: int = 16 // w
+    la: int = 0
+    lb: int = 0
+    if op < 0x62:
+        wide: bool = d.width == 8
+        la = st_clamp_length(cpu.regs[0], wide, n)
+        lb = st_clamp_length(cpu.regs[2], wide, n)
+    else:
+        la = st_length(vec_mem + VEC_A, n, w)
+        lb = st_length(vec_mem + VEC_B, n, w)
+    result: int = st_result(vec_mem + VEC_A, vec_mem + VEC_B, la, lb, imm)
+    if (op & 1) != 0:
+        cpu.regs[1] = st_index(result, imm)
+    else:
+        st_mask(result, imm, vec_mem + VEC_R)
+        if vex:
+            vec_ymm_out(cpu, 0, VEC_R, 0)
+        else:
+            vec_xmm_out(cpu, 0, VEC_R)
+    cpu.cf = result != 0
+    cpu.zf = lb < n
+    cpu.sf = la < n
+    cpu.of = (result & 1) != 0
+    cpu.af = False
+    cpu.pf = False
+    return TU_OK
+
+
+# ---------------------------------------------------------------- MOVBE and CRC32
+
+def x_crc_table() -> list[int]:
+    out: list[int] = []
+    i: int = 0
+    while i < 256:
+        c: int = i
+        k: int = 0
+        while k < 8:
+            c = (c >> 1) ^ (2197175160 if (c & 1) != 0 else 0)
+            k += 1
+        out.append(c)
+        i += 1
+    return out
+
+
+x_crc: list[int] = x_crc_table()
+
+
+def x_gpr_width(d: TuInsn) -> int:
+    if (d.rex & 8) != 0:
+        return 8
+    return 2 if d.p66 else 4
+
+
+def x_movbe(cpu: TuCpu, m: TuMem, d: TuInsn, store: bool) -> int:
+    if not d.is_mem:
+        return TU_FAULT_UNDEF
+    w: int = x_gpr_width(d)
+    v: int = 0
+    if store:
+        v = cpu.regs[d.reg]
+    else:
+        v = x_rd(m, d.ea, w, TU_PROT_R)
+        if m.faulted:
+            return x_fault(cpu, m)
+    out: int = 0
+    i: int = 0
+    while i < w:
+        out = int(i64(out).wrapping_shl(8)) | ((v >> (8 * i)) & 255)
+        i += 1
+    if store:
+        if not x_wr(m, d.ea, w, out):
+            return x_fault(cpu, m)
+    elif w == 2:
+        cpu.regs[d.reg] = (cpu.regs[d.reg] & ~65535) | out
+    else:
+        cpu.regs[d.reg] = out
+    return TU_OK
+
+
+def x_crc32(cpu: TuCpu, m: TuMem, d: TuInsn) -> int:
+    """CRC32 r, r/m: CRC-32C of the 1 (F0), 2, 4 or 8 source bytes."""
+    w: int = 1
+    if (d.op & 1) != 0:
+        w = x_gpr_width(d)
+    v: int = 0
+    if d.is_mem:
+        v = x_rd(m, d.ea, w, TU_PROT_R)
+        if m.faulted:
+            return x_fault(cpu, m)
+    elif w == 1 and not d.has_rex and d.rm >= 4 and d.rm < 8:
+        v = (cpu.regs[d.rm - 4] >> 8) & 255
+    else:
+        v = cpu.regs[d.rm]
+    c: int = cpu.regs[d.reg] & 4294967295
+    i: int = 0
+    while i < w:
+        c = x_crc[(c ^ (v >> (8 * i))) & 255] ^ (c >> 8)
+        i += 1
+    cpu.regs[d.reg] = c
+    return TU_OK
+
+
+# ---------------------------------------------------------------- MMX forms of SSSE3
+
+def x_mmx_ssse3(cpu: TuCpu, m: TuMem, d: TuInsn, vmap: int, op: int) -> int:
+    vec_zero(VEC_A, 96)
+    if d.is_mem:
+        v: int = x_rd(m, d.ea, 8, TU_PROT_R)
+        if m.faulted:
+            return x_fault(cpu, m)
+        mem.write_u64(vec_mem + VEC_B, v)
+    x_img_load(cpu)
+    if x_img_pending():
+        d.why = "pending unmasked x87 exception"
+        return TU_FAULT_UNDEF
+    s: int = x_scratch()
+    if not d.is_mem:
+        mem.write_u64(vec_mem + VEC_B, soft_mm_read(s, d.rm & 7))
+    mem.write_u64(vec_mem + VEC_A, soft_mm_read(s, d.reg & 7))
+    if not sv_lane_66(vmap, op, vec_mem + VEC_A, vec_mem + VEC_B, vec_mem + VEC_R, 8, d.imm & 255):
+        return TU_FAULT_UNDEF
+    soft_mm_enter(s)
+    soft_mm_write(s, d.reg & 7, mem.read_u64(vec_mem + VEC_R))
+    x_img_save(cpu)
+    return TU_OK
+
+
+# ---------------------------------------------------------------- legacy 0F38 and 0F3A
+
+def x_map38(cpu: TuCpu, m: TuMem, d: TuInsn) -> int:
+    op: int = d.op - 512
+    pfx: int = x_pfx(d)
+    if op == 0xF0 or op == 0xF1:
+        if d.rep == 0xF2:
+            return x_crc32(cpu, m, d)
+        if d.rep != 0:
+            return TU_FAULT_UNDEF
+        return x_movbe(cpu, m, d, op == 0xF1)
+    if d.rep != 0:
+        return TU_FAULT_UNDEF
+    if pfx == 0:
+        if op <= 0x0B or (op >= 0x1C and op <= 0x1E):
+            return x_mmx_ssse3(cpu, m, d, 2, op)
+        return TU_FAULT_UNDEF
+    r: int = d.reg
+    code: int = 0
+    widths: int = sv_extend_widths(op)
+    if widths != 0:
+        from_w: int = widths >> 4
+        to_w: int = widths & 15
+        size: int = 16 * from_w // to_w
+        code = vec_rm_in(cpu, m, d, VEC_B, size, 1)
+        if code != TU_OK:
+            return code
+        sv_extend(vec_mem + VEC_B, vec_mem + VEC_R, 16, from_w, to_w, (op >> 4) == 2)
+        vec_xmm_out(cpu, r, VEC_R)
+        return TU_OK
+    if op == 0x2A and not d.is_mem:
+        return TU_FAULT_UNDEF
+    vec_reg_in(cpu, r, VEC_A)
+    code = vec_rm_in(cpu, m, d, VEC_B, 16, 16)
+    if code != TU_OK:
+        return code
+    if op == 0x17:
+        vec_test_flags(cpu, VEC_A, VEC_B, 16, -1)
+        return TU_OK
+    if op == 0x2A:
+        vec_copy(VEC_R, VEC_B, 16)
+    elif op == 0x10 or op == 0x14 or op == 0x15:
+        vec_reg_in(cpu, 0, VEC_C)
+        w: int = 1 if op == 0x10 else (4 if op == 0x14 else 8)
+        sv_blend_mask(vec_mem + VEC_A, vec_mem + VEC_B, vec_mem + VEC_C, vec_mem + VEC_R, 16, w)
+    elif not sv_lane_66(2, op, vec_mem + VEC_A, vec_mem + VEC_B, vec_mem + VEC_R, 16, 0):
+        return TU_FAULT_UNDEF
+    vec_xmm_out(cpu, r, VEC_R)
+    return TU_OK
+
+
+def x_map3a(cpu: TuCpu, m: TuMem, d: TuInsn) -> int:
+    op: int = d.op - 768
+    pfx: int = x_pfx(d)
+    if d.rep != 0:
+        return TU_FAULT_UNDEF
+    if pfx == 0:
+        if op == 0x0F:
+            return x_mmx_ssse3(cpu, m, d, 3, op)
+        return TU_FAULT_UNDEF
+    r: int = d.reg
+    code: int = 0
+    if op >= 0x14 and op <= 0x17:
+        return x_extract(cpu, m, d, op)
+    if op >= 0x20 and op <= 0x22:
+        code = x_insert(cpu, m, d, op, r)
+        if code == TU_OK:
+            vec_xmm_out(cpu, r, VEC_R)
+        return code
+    if op >= 0x60 and op <= 0x63:
+        return x_strings(cpu, m, d, op, False)
+    size: int = 16
+    align: int = 16
+    if op == 0x0A or op == 0x0B:
+        size = 4 if op == 0x0A else 8
+        align = 1
+    vec_reg_in(cpu, r, VEC_A)
+    code = vec_rm_in(cpu, m, d, VEC_B, size, align)
+    if code != TU_OK:
+        return code
+    if op >= 0x08 and op <= 0x0B:
+        code = x_round(cpu, d, op, 16)
+    elif op == 0x40 or op == 0x41:
+        code = vec_dot(cpu, d, op == 0x41, VEC_A, VEC_B, VEC_R, d.imm & 255)
+    elif not sv_lane_66(3, op, vec_mem + VEC_A, vec_mem + VEC_B, vec_mem + VEC_R, 16, d.imm & 255):
+        return TU_FAULT_UNDEF
+    if code == TU_OK:
+        vec_xmm_out(cpu, r, VEC_R)
+    return code
