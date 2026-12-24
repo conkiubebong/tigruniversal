@@ -1,0 +1,1447 @@
+"""The kernel32 functions of a Windows guest, implemented from the public API contract.
+
+`tw_kernel32` returns False for a function it does not implement. A supported function called
+with an option that is not implemented ends the guest (`tw_unsupported`) or returns a documented
+failure; it never reports success for work it did not do.
+"""
+import mem
+
+from tigruniversal.tu_types import TU_PROT_R, TU_PROT_W, TU_PROT_X
+from tigruniversal.tu_gmem import TuMem, TuRegion, TU_PAGE, tu_accessible, tu_span
+from tigruniversal.tu_host import host_stream_kind, host_monotonic_ns, host_realtime_ns, host_cpu_ns, host_sleep_ms, host_fs_sync
+from tigruniversal.tu_host_api import TU_STREAM_NONE, TU_STREAM_FILE, TU_STREAM_PIPE, TU_STREAM_TERMINAL, TU_NODE_DIR, TuHostStat, TuHostDirent
+from tigruniversal.tu_vfs import TuNode
+from tigruniversal.tu_win_core import TuWin, TwHandle, tw_diag, tw_hex, tw_stop, tw_read, tw_write, tw_write_opt, tw_copy_out, tw_guest_copy, tw_guest_fill, tw_host_ptr, tw_get_bytes, tw_put_bytes, tw_strlen, tw_wcslen, tw_cstr, tw_wstr, tw_units_text, tw_utf8_len, tw_utf16_len, tw_put_cstr, tw_put_wstr, tw_set_error, tw_get_error, tw_arg, tw_u32, tw_i32, tw_heap_alloc, tw_heap_free, tw_heap_realloc, tw_heap_size, tw_page_up, tw_class_of, tw_handle, TW_H_STREAM, TW_H_FILE, TW_H_NUL, TW_H_FIND, TW_H_DIR, TW_SMALL_MAX, TW_EXIT_UNSUPPORTED, TW_TEB, TW_TEB_TLS_SLOTS, TW_TLS_SLOTS, TW_STACK_TOP, TW_DATA, TW_VIRTUAL_BASE, TW_ERROR_FILE_NOT_FOUND, TW_ERROR_ACCESS_DENIED, TW_ERROR_INVALID_HANDLE, TW_ERROR_NOT_ENOUGH_MEMORY, TW_ERROR_NO_MORE_FILES, TW_ERROR_INVALID_PARAMETER, TW_ERROR_BROKEN_PIPE, TW_ERROR_INSUFFICIENT_BUFFER, TW_ERROR_MOD_NOT_FOUND, TW_ERROR_PROC_NOT_FOUND, TW_ERROR_ENVVAR_NOT_FOUND, TW_ERROR_NO_UNICODE_TRANSLATION, TW_ERROR_INVALID_FLAGS, TW_ERROR_INVALID_ADDRESS
+from tigruniversal.tu_win_file import tw_open, tw_close, tw_io_read, tw_io_write, tw_seek, tw_set_end, tw_file_size, tw_stat_handle, tw_attributes, tw_delete, tw_rmdir, tw_mkdir, tw_rename, tw_chdir, tw_full_path, tw_find_open, tw_filetime, tw_resolve, TW_ATTR_INVALID, TW_ATTR_DIRECTORY, TW_ATTR_ARCHIVE
+
+# The process heap "handle" and the module handles of the emulated libraries.
+TW_PROCESS_HEAP: int = 196608
+TW_MODULE_KERNEL32: int = 140720308486144    # 0x7FFC00000000
+TW_MODULE_MSVCRT: int = 140720308551680      # 0x7FFC00010000
+TW_MODULE_NTDLL: int = 140720308617216       # 0x7FFC00020000
+TW_USER_MAX: int = 140737488289791           # 0x7FFFFFFEFFFF
+
+# Names GetProcAddress resolves. tests/win/check_exports.ps1 keeps the list equal to the code.
+TW_KERNEL32_NAMES: str = " AcquireSRWLockExclusive AcquireSRWLockShared AddVectoredExceptionHandler CloseHandle CreateDirectoryA CreateDirectoryW CreateFileA CreateFileW DecodePointer DeleteCriticalSection DeleteFileA DeleteFileW EncodePointer EnterCriticalSection ExitProcess FindClose FindFirstFileA FindFirstFileExW FindFirstFileW FindNextFileA FindNextFileW FlsAlloc FlsFree FlsGetValue FlsSetValue FlushFileBuffers FlushInstructionCache FormatMessageW FreeEnvironmentStringsW FreeLibrary GetACP GetCommandLineA GetCommandLineW GetConsoleCP GetConsoleMode GetConsoleOutputCP GetCurrentDirectoryA GetCurrentDirectoryW GetCurrentProcess GetCurrentProcessId GetCurrentThread GetCurrentThreadId GetEnvironmentStringsW GetEnvironmentVariableA GetEnvironmentVariableW GetFileAttributesA GetFileAttributesExW GetFileAttributesW GetFileInformationByHandle GetFileSize GetFileSizeEx GetFileType GetFullPathNameA GetFullPathNameW GetLastError GetLocalTime GetModuleFileNameA GetModuleFileNameW GetModuleHandleA GetModuleHandleW GetNativeSystemInfo GetOEMCP GetProcAddress GetProcessHeap GetStartupInfoA GetStartupInfoW GetStdHandle GetSystemInfo GetSystemTime GetSystemTimeAsFileTime GetSystemTimePreciseAsFileTime GetTickCount GetTickCount64 GlobalAlloc GlobalFree HeapAlloc HeapFree HeapReAlloc HeapSize InitializeCriticalSection InitializeCriticalSectionAndSpinCount InitializeCriticalSectionEx InitializeSListHead InitializeSRWLock IsDBCSLeadByteEx IsDebuggerPresent IsProcessorFeaturePresent LeaveCriticalSection LoadLibraryA LoadLibraryExA LoadLibraryExW LoadLibraryW LocalAlloc LocalFree MoveFileA MoveFileExA MoveFileExW MoveFileW MultiByteToWideChar OutputDebugStringA OutputDebugStringW QueryPerformanceCounter QueryPerformanceFrequency ReadConsoleA ReadConsoleW ReadFile ReleaseSRWLockExclusive ReleaseSRWLockShared RemoveDirectoryA RemoveDirectoryW RemoveVectoredExceptionHandler SetConsoleCP SetConsoleMode SetConsoleOutputCP SetCurrentDirectoryA SetCurrentDirectoryW SetEndOfFile SetEnvironmentVariableA SetEnvironmentVariableW SetFilePointer SetFilePointerEx SetLastError SetStdHandle SetThreadStackGuarantee SetUnhandledExceptionFilter Sleep TerminateProcess TlsAlloc TlsFree TlsGetValue TlsSetValue TryEnterCriticalSection VirtualAlloc VirtualFree VirtualProtect VirtualQuery WideCharToMultiByte WriteConsoleA WriteConsoleW WriteFile lstrlenA lstrlenW RaiseException "
+
+
+def tw_unsupported(w: TuWin, what: str) -> None:
+    tw_stop(w, TW_EXIT_UNSUPPORTED, "unsupported Windows behaviour: " + what)
+
+
+def tw_ret(w: TuWin, value: int) -> None:
+    w.cpu.regs[0] = value
+
+
+def tw_bool(w: TuWin, ok: bool) -> None:
+    w.cpu.regs[0] = 1 if ok else 0
+
+
+def tw_fail_with(w: TuWin, code: int, result: int) -> None:
+    tw_set_error(w, code)
+    w.cpu.regs[0] = result
+
+
+# ------------------------------------------------------------ text encodings ---
+
+def tw_utf8_units(raw: list[u8], units: list[u16]) -> bool:
+    """Append the UTF-16 form of `raw`; False when something was not UTF-8 (and became U+FFFD)."""
+    ok: bool = True
+    i: int = 0
+    n: int = len(raw)
+    while i < n:
+        b: int = int(raw[i])
+        need: int = 0
+        value: int = 0
+        low: int = 128
+        high: int = 191
+        if b < 128:
+            units.append(u16(b))
+            i += 1
+            continue
+        if b >= 194 and b <= 223:
+            need = 1
+            value = b & 31
+        elif b >= 224 and b <= 239:
+            need = 2
+            value = b & 15
+            if b == 224:
+                low = 160
+            if b == 237:
+                high = 159
+        elif b >= 240 and b <= 244:
+            need = 3
+            value = b & 7
+            if b == 240:
+                low = 144
+            if b == 244:
+                high = 143
+        else:
+            units.append(u16(65533))
+            ok = False
+            i += 1
+            continue
+        i += 1
+        k: int = 0
+        while k < need:
+            if i >= n:
+                break
+            c: int = int(raw[i])
+            if c < low or c > high:
+                break
+            value = (value << 6) | (c & 63)
+            low = 128
+            high = 191
+            i += 1
+            k += 1
+        if k < need:
+            units.append(u16(65533))
+            ok = False
+        elif value >= 65536:
+            value -= 65536
+            units.append(u16(55296 + (value >> 10)))
+            units.append(u16(56320 + (value & 1023)))
+        else:
+            units.append(u16(value))
+    return ok
+
+
+def tw_units_utf8(units: list[u16], out: list[u8]) -> bool:
+    """Append the UTF-8 form of `units`; False when a lone surrogate became U+FFFD."""
+    ok: bool = True
+    i: int = 0
+    n: int = len(units)
+    while i < n:
+        c: int = int(units[i])
+        i += 1
+        if c >= 55296 and c < 57344:
+            d: int = 0
+            if c < 56320 and i < n:
+                d = int(units[i])
+            if d >= 56320 and d < 57344:
+                c = 65536 + ((c - 55296) << 10) + (d - 56320)
+                i += 1
+            else:
+                c = 65533
+                ok = False
+        if c < 128:
+            out.append(u8(c))
+        elif c < 2048:
+            out.append(u8(192 | (c >> 6)))
+            out.append(u8(128 | (c & 63)))
+        elif c < 65536:
+            out.append(u8(224 | (c >> 12)))
+            out.append(u8(128 | ((c >> 6) & 63)))
+            out.append(u8(128 | (c & 63)))
+        else:
+            out.append(u8(240 | (c >> 18)))
+            out.append(u8(128 | ((c >> 12) & 63)))
+            out.append(u8(128 | ((c >> 6) & 63)))
+            out.append(u8(128 | (c & 63)))
+    return ok
+
+
+def tw_get_units(w: TuWin, addr: int, count: int) -> list[u16]:
+    out: list[u16] = []
+    if count > 0 and not tu_accessible(w.m, addr, 2 * count, TU_PROT_R):
+        tw_read(w, addr, 1)
+        tw_stop(w, 3221225477, "access violation in a system function at " + tw_hex(addr))
+        return out
+    i: int = 0
+    while i < count:
+        out.append(u16(w.m.load(addr + 2 * i, 2)))
+        i += 1
+    return out
+
+
+def tw_put_units(w: TuWin, addr: int, units: list[u16]) -> None:
+    n: int = len(units)
+    block: int = mem.alloc(2 * n + 2)
+    i: int = 0
+    while i < n:
+        mem.write_u16(block + 2 * i, int(units[i]))
+        i += 1
+    tw_copy_out(w, addr, block, 2 * n)
+    mem.free(block)
+
+
+def tw_code_page_ok(w: TuWin, page: int) -> bool:
+    """The guest's ANSI and OEM code pages are UTF-8."""
+    if page == 0 or page == 1 or page == 3 or page == 65001:
+        return True
+    tw_diag("code page " + str(page) + " is not supported (only UTF-8)")
+    tw_set_error(w, TW_ERROR_INVALID_PARAMETER)
+    return False
+
+
+def tw_multi_to_wide(w: TuWin) -> None:
+    page: int = tw_u32(w, 0)
+    flags: int = tw_u32(w, 1)
+    src: int = tw_arg(w, 2)
+    count: int = tw_i32(w, 3)
+    dst: int = tw_arg(w, 4)
+    room: int = tw_i32(w, 5)
+    tw_ret(w, 0)
+    if not tw_code_page_ok(w, page):
+        return
+    if src == 0 or count == 0 or count < -1 or room < 0 or (room > 0 and dst == 0):
+        tw_set_error(w, TW_ERROR_INVALID_PARAMETER)
+        return
+    if count == -1:
+        count = tw_strlen(w, src) + 1
+    units: list[u16] = []
+    valid: bool = tw_utf8_units(tw_get_bytes(w, src, count), units)
+    if not valid and (flags & 8) != 0:
+        tw_set_error(w, TW_ERROR_NO_UNICODE_TRANSLATION)
+        return
+    if room != 0:
+        if len(units) > room:
+            tw_set_error(w, TW_ERROR_INSUFFICIENT_BUFFER)
+            return
+        tw_put_units(w, dst, units)
+    tw_ret(w, len(units))
+
+
+def tw_wide_to_multi(w: TuWin) -> None:
+    page: int = tw_u32(w, 0)
+    flags: int = tw_u32(w, 1)
+    src: int = tw_arg(w, 2)
+    count: int = tw_i32(w, 3)
+    dst: int = tw_arg(w, 4)
+    room: int = tw_i32(w, 5)
+    default_char: int = tw_arg(w, 6)
+    used_default: int = tw_arg(w, 7)
+    tw_ret(w, 0)
+    if not tw_code_page_ok(w, page):
+        return
+    if src == 0 or count == 0 or count < -1 or room < 0 or (room > 0 and dst == 0):
+        tw_set_error(w, TW_ERROR_INVALID_PARAMETER)
+        return
+    # CP_UTF8 takes no default character; CP_ACP (which is UTF-8 here) never needs one.
+    if page == 65001 and (default_char != 0 or used_default != 0):
+        tw_set_error(w, TW_ERROR_INVALID_PARAMETER)
+        return
+    if count == -1:
+        count = tw_wcslen(w, src) + 1
+    out: list[u8] = []
+    valid: bool = tw_units_utf8(tw_get_units(w, src, count), out)
+    if not valid and (flags & 128) != 0:
+        tw_set_error(w, TW_ERROR_NO_UNICODE_TRANSLATION)
+        return
+    tw_write_opt(w, used_default, 4, 0)
+    if room != 0:
+        if len(out) > room:
+            tw_set_error(w, TW_ERROR_INSUFFICIENT_BUFFER)
+            return
+        tw_put_bytes(w, dst, out, len(out))
+    tw_ret(w, len(out))
+
+
+def tw_string_arg(w: TuWin, i: int, wide: bool) -> str:
+    """String argument `i`; NULL gives ""."""
+    at: int = tw_arg(w, i)
+    if at == 0:
+        return ""
+    if wide:
+        return tw_wstr(w, at)
+    return tw_cstr(w, at)
+
+
+def tw_return_text(w: TuWin, buffer: int, room: int, text: str, wide: bool) -> None:
+    """The result convention of GetEnvironmentVariable and friends: the length when it fits, else
+    the size needed including the NUL."""
+    n: int = tw_utf8_len(text)
+    if wide:
+        n = tw_utf16_len(text)
+    if n >= room:
+        tw_ret(w, n + 1)
+        return
+    if wide:
+        tw_put_wstr(w, buffer, text)
+    else:
+        tw_put_cstr(w, buffer, text)
+    tw_ret(w, n)
+
+
+# ------------------------------------------------------------------ memory ---
+
+def tw_prot_of(protect: int) -> int:
+    """Page permissions of a PAGE_* constant, or -1."""
+    p: int = protect & 255
+    if (protect & ~255) != 0:
+        return -1
+    if p == 1:
+        return 0
+    if p == 2:
+        return TU_PROT_R
+    if p == 4 or p == 8:
+        return TU_PROT_R | TU_PROT_W
+    if p == 16:
+        return TU_PROT_X
+    if p == 32:
+        return TU_PROT_R | TU_PROT_X
+    if p == 64 or p == 128:
+        return TU_PROT_R | TU_PROT_W | TU_PROT_X
+    return -1
+
+
+def tw_protect_of(prot: int) -> int:
+    if (prot & TU_PROT_X) != 0:
+        if (prot & TU_PROT_W) != 0:
+            return 64
+        if (prot & TU_PROT_R) != 0:
+            return 32
+        return 16
+    if (prot & TU_PROT_W) != 0:
+        return 4
+    if (prot & TU_PROT_R) != 0:
+        return 2
+    return 1
+
+
+def tw_reservation(w: TuWin, addr: int, size: int) -> int:
+    """Index of the VirtualAlloc reservation holding the whole range, or -1."""
+    i: int = 0
+    while i < len(w.reserve_base):
+        if addr >= w.reserve_base[i] and addr - w.reserve_base[i] <= w.reserve_size[i] - size:
+            return i
+        i += 1
+    return -1
+
+
+def tw_overlaps_reservation(w: TuWin, addr: int, size: int) -> bool:
+    i: int = 0
+    while i < len(w.reserve_base):
+        if addr < w.reserve_base[i] + w.reserve_size[i] and w.reserve_base[i] < addr + size:
+            return True
+        i += 1
+    return False
+
+
+def tw_commit(w: TuWin, addr: int, size: int, prot: int) -> bool:
+    """Map the pages of the range that are not mapped yet and re-protect the others."""
+    at: int = addr
+    end: int = addr + size
+    while at < end:
+        i: int = w.m.find(at)
+        if i >= 0:
+            r: TuRegion = w.m.regions[i]
+            take: int = min(end, r.base + r.size) - at
+            if r.prot != prot and not w.m.protect(at, take, prot):
+                return False
+            at += take
+            continue
+        stop: int = at + TU_PAGE
+        while stop < end and w.m.find(stop) < 0:
+            stop += TU_PAGE
+        if not w.m.map(at, stop - at, prot):
+            return False
+        at = stop
+    return True
+
+
+def tw_decommit(w: TuWin, addr: int, size: int) -> None:
+    at: int = addr
+    end: int = addr + size
+    while at < end:
+        i: int = w.m.find(at)
+        if i < 0:
+            at += TU_PAGE
+            continue
+        r: TuRegion = w.m.regions[i]
+        take: int = min(end, r.base + r.size) - at
+        w.m.unmap(at, take)
+        at += take
+
+
+def tw_virtual_alloc(w: TuWin) -> None:
+    addr: int = tw_arg(w, 0)
+    size: int = tw_arg(w, 1)
+    kind: int = tw_u32(w, 2)
+    prot: int = tw_prot_of(tw_u32(w, 3))
+    commit: bool = (kind & 4096) != 0
+    reserve: bool = (kind & 8192) != 0
+    # MEM_TOP_DOWN only changes where the block goes.
+    if (kind & ~(4096 | 8192 | 1048576)) != 0 or not (commit or reserve):
+        tw_diag("VirtualAlloc type " + tw_hex(kind) + " is not supported")
+        tw_fail_with(w, TW_ERROR_INVALID_PARAMETER, 0)
+        return
+    if prot < 0:
+        tw_diag("VirtualAlloc protection " + tw_hex(tw_u32(w, 3)) + " is not supported")
+        tw_fail_with(w, TW_ERROR_INVALID_PARAMETER, 0)
+        return
+    if size <= 0 or size > 1099511627776 or addr < 0 or addr > TW_USER_MAX - size:
+        tw_fail_with(w, TW_ERROR_INVALID_PARAMETER, 0)
+        return
+    base: int = 0
+    total: int = 0
+    if addr == 0:
+        total = tw_page_up(size)
+        base = w.virtual_next
+        w.virtual_next = base + (total + 65535) // 65536 * 65536 + 65536
+        w.reserve_base.append(base)
+        w.reserve_size.append(total)
+        w.reserve_prot.append(tw_u32(w, 3))
+    else:
+        base = addr - addr % TU_PAGE
+        total = tw_page_up(addr + size) - base
+        if reserve:
+            base = addr - addr % 65536
+            total = tw_page_up(addr + size) - base
+            if tw_overlaps_reservation(w, base, total) or w.m.overlaps(base, total) or not w.m.valid_range(base, min(total, TU_PAGE)):
+                tw_fail_with(w, TW_ERROR_INVALID_ADDRESS, 0)
+                return
+            w.reserve_base.append(base)
+            w.reserve_size.append(total)
+            w.reserve_prot.append(tw_u32(w, 3))
+        elif tw_reservation(w, base, total) < 0:
+            tw_fail_with(w, TW_ERROR_INVALID_ADDRESS, 0)
+            return
+    if commit and not tw_commit(w, base, total, prot):
+        tw_fail_with(w, TW_ERROR_NOT_ENOUGH_MEMORY, 0)
+        return
+    tw_ret(w, base)
+
+
+def tw_virtual_free(w: TuWin) -> None:
+    addr: int = tw_arg(w, 0)
+    size: int = tw_arg(w, 1)
+    kind: int = tw_u32(w, 2)
+    base: int = addr - addr % TU_PAGE
+    if kind == 32768:
+        i: int = tw_reservation(w, addr, 1)
+        if size != 0 or i < 0 or w.reserve_base[i] != addr:
+            tw_fail_with(w, TW_ERROR_INVALID_PARAMETER, 0)
+            return
+        tw_decommit(w, addr, w.reserve_size[i])
+        w.reserve_base.pop(i)
+        w.reserve_size.pop(i)
+        w.reserve_prot.pop(i)
+        tw_ret(w, 1)
+        return
+    if kind == 16384:
+        r: int = tw_reservation(w, addr, max(size, 1))
+        if r < 0 or (size == 0 and w.reserve_base[r] != addr):
+            tw_fail_with(w, TW_ERROR_INVALID_ADDRESS, 0)
+            return
+        total: int = w.reserve_size[r]
+        if size != 0:
+            total = tw_page_up(addr + size) - base
+        tw_decommit(w, base, total)
+        tw_ret(w, 1)
+        return
+    tw_fail_with(w, TW_ERROR_INVALID_PARAMETER, 0)
+
+
+def tw_virtual_protect(w: TuWin) -> None:
+    addr: int = tw_arg(w, 0)
+    size: int = tw_arg(w, 1)
+    prot: int = tw_prot_of(tw_u32(w, 2))
+    old: int = tw_arg(w, 3)
+    if prot < 0 or size <= 0 or old == 0 or addr < 0 or size > TW_USER_MAX - addr:
+        tw_fail_with(w, TW_ERROR_INVALID_PARAMETER, 0)
+        return
+    base: int = addr - addr % TU_PAGE
+    total: int = tw_page_up(addr + size) - base
+    i: int = w.m.find(base)
+    if i < 0:
+        tw_fail_with(w, TW_ERROR_INVALID_ADDRESS, 0)
+        return
+    before: int = tw_protect_of(w.m.regions[i].prot)
+    if not w.m.protect(base, total, prot):
+        tw_fail_with(w, TW_ERROR_INVALID_ADDRESS, 0)
+        return
+    tw_write(w, old, 4, before)
+    tw_ret(w, 1)
+
+
+def tw_virtual_query(w: TuWin) -> None:
+    addr: int = tw_arg(w, 0)
+    out: int = tw_arg(w, 1)
+    room: int = tw_arg(w, 2)
+    if addr < 0 or addr > TW_USER_MAX:
+        tw_fail_with(w, TW_ERROR_INVALID_PARAMETER, 0)
+        return
+    if room < 48:
+        tw_fail_with(w, TW_ERROR_INSUFFICIENT_BUFFER, 0)
+        return
+    page: int = addr - addr % TU_PAGE
+    r: int = tw_reservation(w, page, 1)
+    i: int = w.m.find(page)
+    allocation: int = 0
+    state: int = 65536       # MEM_FREE
+    protect: int = 1
+    allocation_protect: int = 0
+    kind: int = 0
+    end: int = page + TU_PAGE
+    if i >= 0:
+        prot: int = w.m.regions[i].prot
+        end = w.m.regions[i].base + w.m.regions[i].size
+        while True:
+            k: int = w.m.find(end)
+            if k < 0 or w.m.regions[k].prot != prot:
+                break
+            end = w.m.regions[k].base + w.m.regions[k].size
+        state = 4096
+        protect = tw_protect_of(prot)
+        allocation = w.m.regions[i].base
+        allocation_protect = protect
+        kind = 131072
+        if page >= w.image_base and page - w.image_base < w.image_size:
+            allocation = w.image_base
+            allocation_protect = 128
+            kind = 16777216
+            end = min(end, w.image_base + w.image_size)
+        elif r >= 0:
+            allocation = w.reserve_base[r]
+            allocation_protect = w.reserve_prot[r]
+            end = min(end, w.reserve_base[r] + w.reserve_size[r])
+    elif r >= 0:
+        state = 8192
+        protect = 0
+        allocation = w.reserve_base[r]
+        allocation_protect = w.reserve_prot[r]
+        kind = 131072
+        limit: int = w.reserve_base[r] + w.reserve_size[r]
+        while end < limit and w.m.find(end) < 0:
+            end += TU_PAGE
+    else:
+        # The free run ends at the next mapping.
+        k2: int = w.m.position(page) - 1
+        end = TW_USER_MAX + 1
+        if k2 >= 0 and k2 < len(w.m.keys):
+            end = w.m.keys[k2]
+    tw_guest_fill(w, out, 0, 48)
+    tw_write(w, out, 8, page)
+    tw_write(w, out + 8, 8, allocation)
+    tw_write(w, out + 16, 4, allocation_protect)
+    tw_write(w, out + 24, 8, end - page)
+    tw_write(w, out + 32, 4, state)
+    tw_write(w, out + 36, 4, protect)
+    tw_write(w, out + 40, 4, kind)
+    tw_ret(w, 48)
+
+
+# ------------------------------------------------------------------ files ---
+
+def tw_slot_arg(w: TuWin, i: int) -> int:
+    """The handle argument `i` as a slot; -1 sets ERROR_INVALID_HANDLE."""
+    slot: int = tw_handle(w, tw_arg(w, i))
+    if slot < 0:
+        tw_set_error(w, TW_ERROR_INVALID_HANDLE)
+    return slot
+
+
+def tw_stream_of(w: TuWin, value: int) -> int:
+    """The standard stream behind a handle, or -1."""
+    slot: int = tw_handle(w, value)
+    if slot < 0 or w.handles[slot].kind != TW_H_STREAM:
+        return -1
+    return w.handles[slot].stream
+
+
+def tw_read_write(w: TuWin, writing: bool) -> None:
+    buffer: int = tw_arg(w, 1)
+    count: int = tw_u32(w, 2)
+    done: int = tw_arg(w, 3)
+    tw_write_opt(w, done, 4, 0)
+    if tw_arg(w, 4) != 0:
+        tw_unsupported(w, "overlapped file I/O")
+        return
+    slot: int = tw_slot_arg(w, 0)
+    if slot < 0:
+        tw_ret(w, 0)
+        return
+    total: int = 0
+    failed: bool = False
+    if writing:
+        if count > 0 and not tu_accessible(w.m, buffer, count, TU_PROT_R):
+            tw_fail_with(w, 998, 0)
+            return
+        while total < count:
+            take: int = min(tu_span(w.m, buffer + total, TU_PROT_R), count - total)
+            n: int = tw_io_write(w, slot, tw_host_ptr(w, buffer + total, TU_PROT_R), take)
+            if n < 0:
+                failed = True
+                break
+            total += n
+    else:
+        if count > 0 and not tu_accessible(w.m, buffer, count, TU_PROT_W):
+            tw_fail_with(w, 998, 0)
+            return
+        stream: bool = w.handles[slot].kind == TW_H_STREAM
+        while total < count:
+            take2: int = min(tu_span(w.m, buffer + total, TU_PROT_W), count - total)
+            got: int = tw_io_read(w, slot, tw_host_ptr(w, buffer + total, TU_PROT_W), take2)
+            if got < 0:
+                failed = True
+                break
+            total += got
+            # A pipe or terminal returns what it has; asking again could block.
+            if got < take2 or stream:
+                break
+        # The other end of a pipe was closed.
+        if stream and not failed and total == 0 and count > 0 and host_stream_kind(w.handles[slot].stream) == TU_STREAM_PIPE:
+            tw_set_error(w, TW_ERROR_BROKEN_PIPE)
+            failed = True
+    tw_write_opt(w, done, 4, total)
+    tw_bool(w, not failed)
+
+
+def tw_create_file(w: TuWin, wide: bool) -> None:
+    path: str = tw_string_arg(w, 0, wide)
+    access: int = tw_u32(w, 1)
+    disposition: int = tw_u32(w, 4)
+    flags: int = tw_u32(w, 5)
+    if (flags & 1073741824) != 0:
+        tw_unsupported(w, "FILE_FLAG_OVERLAPPED")
+        return
+    generic_write: bool = (access & 1073741824) != 0 or (access & 268435456) != 0
+    readable: bool = (access & 2147483648) != 0 or (access & 268435456) != 0 or (access & 1) != 0
+    writable: bool = generic_write or (access & 6) != 0
+    value: int = tw_open(w, path, readable, writable, disposition, (flags & 33554432) != 0, (flags & 67108864) != 0)
+    if value >= 0 and (access & 4) != 0 and (access & 2) == 0 and not generic_write:
+        w.handles[tw_handle(w, value)].append = True
+    tw_ret(w, value)
+
+
+def tw_find_data(w: TuWin, slot: int, out: int, wide: bool) -> None:
+    """Fill a WIN32_FIND_DATA with the next entry of a search."""
+    h: TwHandle = w.handles[slot]
+    e: TuHostDirent = h.entries[h.next]
+    attributes: int = TW_ATTR_ARCHIVE
+    if e.kind == TU_NODE_DIR:
+        attributes = TW_ATTR_DIRECTORY
+    total: int = 320
+    if wide:
+        total = 592
+    tw_guest_fill(w, out, 0, total)
+    tw_write(w, out, 4, attributes)
+    stamp: int = tw_filetime(h.times[h.next])
+    tw_write(w, out + 4, 8, stamp)
+    tw_write(w, out + 12, 8, stamp)
+    tw_write(w, out + 20, 8, stamp)
+    tw_write(w, out + 28, 4, h.sizes[h.next] >> 32)
+    tw_write(w, out + 32, 4, h.sizes[h.next] & 4294967295)
+    name: str = e.name
+    if wide:
+        if tw_utf16_len(name) < 260:
+            tw_put_wstr(w, out + 44, name)
+    elif tw_utf8_len(name) < 260:
+        tw_put_cstr(w, out + 44, name)
+    h.next += 1
+
+
+def tw_find_first(w: TuWin, pattern: str, out: int, wide: bool) -> None:
+    value: int = tw_find_open(w, pattern)
+    if value >= 0:
+        tw_find_data(w, tw_handle(w, value), out, wide)
+    tw_ret(w, value)
+
+
+def tw_find_next(w: TuWin, wide: bool) -> None:
+    slot: int = tw_slot_arg(w, 0)
+    if slot < 0 or w.handles[slot].kind != TW_H_FIND:
+        tw_fail_with(w, TW_ERROR_INVALID_HANDLE, 0)
+        return
+    if w.handles[slot].next >= len(w.handles[slot].entries):
+        tw_fail_with(w, TW_ERROR_NO_MORE_FILES, 0)
+        return
+    tw_find_data(w, slot, tw_arg(w, 1), wide)
+    tw_ret(w, 1)
+
+
+def tw_attributes_ex(w: TuWin, wide: bool) -> None:
+    path: str = tw_string_arg(w, 0, wide)
+    out: int = tw_arg(w, 2)
+    if tw_u32(w, 1) != 0:
+        tw_fail_with(w, TW_ERROR_INVALID_PARAMETER, 0)
+        return
+    attributes: int = tw_attributes(w, path)
+    if attributes == TW_ATTR_INVALID:
+        tw_ret(w, 0)
+        return
+    n: TuNode = tw_resolve(w, path)
+    size: int = 0
+    if attributes != TW_ATTR_DIRECTORY:
+        size = n.stat.size
+    tw_guest_fill(w, out, 0, 36)
+    tw_write(w, out, 4, attributes)
+    tw_write(w, out + 4, 8, tw_filetime(n.stat.ctime))
+    tw_write(w, out + 12, 8, tw_filetime(n.stat.atime))
+    tw_write(w, out + 20, 8, tw_filetime(n.stat.mtime))
+    tw_write(w, out + 28, 4, size >> 32)
+    tw_write(w, out + 32, 4, size & 4294967295)
+    tw_ret(w, 1)
+
+
+def tw_information_by_handle(w: TuWin) -> None:
+    slot: int = tw_slot_arg(w, 0)
+    out: int = tw_arg(w, 1)
+    st: TuHostStat = TuHostStat()
+    if slot < 0 or not tw_stat_handle(w, slot, st):
+        tw_fail_with(w, TW_ERROR_INVALID_HANDLE, 0)
+        return
+    tw_guest_fill(w, out, 0, 52)
+    tw_write(w, out, 4, TW_ATTR_ARCHIVE)
+    tw_write(w, out + 4, 8, tw_filetime(st.ctime))
+    tw_write(w, out + 12, 8, tw_filetime(st.atime))
+    tw_write(w, out + 20, 8, tw_filetime(st.mtime))
+    tw_write(w, out + 28, 4, st.dev & 4294967295)
+    tw_write(w, out + 32, 4, st.size >> 32)
+    tw_write(w, out + 36, 4, st.size & 4294967295)
+    tw_write(w, out + 40, 4, st.nlink)
+    tw_write(w, out + 44, 4, st.ino >> 32)
+    tw_write(w, out + 48, 4, st.ino & 4294967295)
+    tw_ret(w, 1)
+
+
+def tw_set_pointer(w: TuWin) -> None:
+    slot: int = tw_slot_arg(w, 0)
+    low: int = tw_i32(w, 1)
+    high_at: int = tw_arg(w, 2)
+    if slot < 0:
+        tw_ret(w, 4294967295)
+        return
+    offset: int = low
+    if high_at != 0:
+        offset = (tw_read(w, high_at, 4) << 32) | (low & 4294967295)
+    at: int = tw_seek(w, slot, offset, tw_u32(w, 3))
+    if at < 0:
+        tw_ret(w, 4294967295)
+        return
+    tw_write_opt(w, high_at, 4, at >> 32)
+    tw_set_error(w, 0)
+    tw_ret(w, at & 4294967295)
+
+
+def tw_full_path_name(w: TuWin, wide: bool) -> None:
+    path: str = tw_string_arg(w, 0, wide)
+    room: int = tw_u32(w, 1)
+    buffer: int = tw_arg(w, 2)
+    part: int = tw_arg(w, 3)
+    if path == "":
+        tw_fail_with(w, TW_ERROR_INVALID_PARAMETER, 0)
+        return
+    full: str = tw_full_path(w, path)
+    tw_return_text(w, buffer, room, full, wide)
+    if part != 0 and w.cpu.regs[0] < room:
+        at: int = full.rfind("\\")
+        value: int = 0
+        if at + 1 < len(full):
+            head: str = full[0:at + 1]
+            if wide:
+                value = buffer + 2 * tw_utf16_len(head)
+            else:
+                value = buffer + tw_utf8_len(head)
+        tw_write(w, part, 8, value)
+
+
+def tw_current_directory(w: TuWin, wide: bool) -> None:
+    tw_return_text(w, tw_arg(w, 1), tw_u32(w, 0), "C:\\" + "\\".join(w.cwd), wide)
+
+
+# ----------------------------------------------------------- process, modules ---
+
+def tw_env_find(w: TuWin, name: str) -> int:
+    """Index in `w.env` of a variable (names ignore case), or -1."""
+    wanted: str = name.upper() + "="
+    i: int = 0
+    while i < len(w.env):
+        if w.env[i].upper().startswith(wanted):
+            return i
+        i += 1
+    return -1
+
+
+def tw_get_env(w: TuWin, wide: bool) -> None:
+    name: str = tw_string_arg(w, 0, wide)
+    i: int = tw_env_find(w, name)
+    if i < 0 or name == "":
+        tw_fail_with(w, TW_ERROR_ENVVAR_NOT_FOUND, 0)
+        return
+    entry: str = w.env[i]
+    tw_return_text(w, tw_arg(w, 1), tw_u32(w, 2), entry[entry.find("=") + 1:len(entry)], wide)
+
+
+def tw_set_env(w: TuWin, wide: bool) -> None:
+    name: str = tw_string_arg(w, 0, wide)
+    if name == "" or name.find("=") >= 0:
+        tw_fail_with(w, TW_ERROR_INVALID_PARAMETER, 0)
+        return
+    i: int = tw_env_find(w, name)
+    if tw_arg(w, 1) == 0:
+        if i < 0:
+            tw_fail_with(w, TW_ERROR_ENVVAR_NOT_FOUND, 0)
+            return
+        w.env.pop(i)
+    else:
+        entry: str = name + "=" + tw_string_arg(w, 1, wide)
+        if i < 0:
+            w.env.append(entry)
+        else:
+            w.env[i] = entry
+    tw_ret(w, 1)
+
+
+def tw_environment_block(w: TuWin) -> None:
+    """A fresh UTF-16 block: entries, each NUL terminated, then one more NUL."""
+    units: list[u16] = []
+    for entry in w.env:
+        tw_utf8_units(entry.encode_utf8z(), units)
+    if len(w.env) == 0:
+        units.append(u16(0))
+    units.append(u16(0))
+    at: int = tw_heap_alloc(w, 2 * len(units), False)
+    if at != 0:
+        tw_put_units(w, at, units)
+    tw_ret(w, at)
+
+
+def tw_module_of(name: str) -> int:
+    """Handle of an emulated library, or 0."""
+    n: str = name.replace("\\", "/").lower()
+    n = n[n.rfind("/") + 1:len(n)]
+    if n.endswith(".dll"):
+        n = n[0:len(n) - 4]
+    if n == "kernel32" or n == "kernelbase" or n.startswith("api-ms-win-core-"):
+        return TW_MODULE_KERNEL32
+    if n == "msvcrt":
+        return TW_MODULE_MSVCRT
+    if n == "ntdll":
+        return TW_MODULE_NTDLL
+    return 0
+
+
+def tw_module_handle(w: TuWin, wide: bool, loading: bool) -> None:
+    if tw_arg(w, 0) == 0 and not loading:
+        tw_ret(w, w.image_base)
+        return
+    name: str = tw_string_arg(w, 0, wide)
+    handle: int = tw_module_of(name)
+    if handle == 0:
+        base: str = w.program_path[w.program_path.rfind("\\") + 1:len(w.program_path)]
+        if name.lower() == base.lower():
+            tw_ret(w, w.image_base)
+            return
+        if loading:
+            tw_diag("LoadLibrary: " + name + " is not available (guest DLLs are not loaded)")
+        tw_fail_with(w, TW_ERROR_MOD_NOT_FOUND, 0)
+        return
+    tw_ret(w, handle)
+
+
+def tw_module_file_name(w: TuWin, wide: bool) -> None:
+    module: int = tw_arg(w, 0)
+    buffer: int = tw_arg(w, 1)
+    room: int = tw_u32(w, 2)
+    if module != 0 and module != w.image_base:
+        tw_fail_with(w, TW_ERROR_MOD_NOT_FOUND, 0)
+        return
+    n: int = tw_utf8_len(w.program_path)
+    if wide:
+        n = tw_utf16_len(w.program_path)
+    if n >= room:
+        # Truncated, with a NUL, as Windows does.
+        if room > 0:
+            if wide:
+                units: list[u16] = []
+                tw_utf8_units(w.program_path.encode_utf8z(), units)
+                while len(units) >= room:
+                    units.pop()
+                units.append(u16(0))
+                tw_put_units(w, buffer, units)
+            else:
+                raw: list[u8] = w.program_path.encode_utf8z()
+                tw_put_bytes(w, buffer, raw, room - 1)
+                tw_write(w, buffer + room - 1, 1, 0)
+        tw_fail_with(w, TW_ERROR_INSUFFICIENT_BUFFER, room)
+        return
+    if wide:
+        tw_put_wstr(w, buffer, w.program_path)
+    else:
+        tw_put_cstr(w, buffer, w.program_path)
+    tw_set_error(w, 0)
+    tw_ret(w, n)
+
+
+def tw_startup_info(w: TuWin) -> None:
+    out: int = tw_arg(w, 0)
+    tw_guest_fill(w, out, 0, 104)
+    tw_write(w, out, 4, 104)
+
+
+def tw_system_info(w: TuWin) -> None:
+    out: int = tw_arg(w, 0)
+    tw_guest_fill(w, out, 0, 48)
+    tw_write(w, out, 2, 9)
+    tw_write(w, out + 4, 4, TU_PAGE)
+    tw_write(w, out + 8, 8, 65536)
+    tw_write(w, out + 16, 8, TW_USER_MAX)
+    tw_write(w, out + 24, 8, 1)
+    tw_write(w, out + 32, 4, 1)
+    tw_write(w, out + 36, 4, 8664)
+    tw_write(w, out + 40, 4, 65536)
+    tw_write(w, out + 44, 2, 6)
+
+
+def tw_message_text(code: int) -> str:
+    if code == 2:
+        return "The system cannot find the file specified."
+    if code == 3:
+        return "The system cannot find the path specified."
+    if code == 5:
+        return "Access is denied."
+    if code == 6:
+        return "The handle is invalid."
+    if code == 8:
+        return "Not enough memory resources are available to process this command."
+    if code == 18:
+        return "There are no more files."
+    if code == 32:
+        return "The process cannot access the file because it is being used by another process."
+    if code == 80:
+        return "The file exists."
+    if code == 87:
+        return "The parameter is incorrect."
+    if code == 109:
+        return "The pipe has been ended."
+    if code == 112:
+        return "There is not enough space on the disk."
+    if code == 123:
+        return "The filename, directory name, or volume label syntax is incorrect."
+    if code == 126:
+        return "The specified module could not be found."
+    if code == 127:
+        return "The specified procedure could not be found."
+    if code == 145:
+        return "The directory is not empty."
+    if code == 183:
+        return "Cannot create a file when that file already exists."
+    if code == 267:
+        return "The directory name is invalid."
+    return ""
+
+
+def tw_format_message(w: TuWin) -> None:
+    flags: int = tw_u32(w, 0)
+    code: int = tw_u32(w, 2)
+    buffer: int = tw_arg(w, 4)
+    room: int = tw_u32(w, 5)
+    text: str = tw_message_text(code)
+    # Only system messages without inserts.
+    if (flags & 4096) == 0 or (flags & 1024) != 0 or text == "":
+        tw_fail_with(w, 317, 0)
+        return
+    if (flags & 255) != 255:
+        text = text + " \r\n"
+    n: int = tw_utf16_len(text)
+    if (flags & 256) != 0:
+        at: int = tw_heap_alloc(w, 2 * n + 2, False)
+        if at == 0:
+            tw_fail_with(w, TW_ERROR_NOT_ENOUGH_MEMORY, 0)
+            return
+        tw_put_wstr(w, at, text)
+        tw_write(w, buffer, 8, at)
+    else:
+        if n >= room:
+            tw_fail_with(w, TW_ERROR_INSUFFICIENT_BUFFER, 0)
+            return
+        tw_put_wstr(w, buffer, text)
+    tw_ret(w, n)
+
+
+def tw_civil_time(w: TuWin, out: int) -> None:
+    """SYSTEMTIME of the current time (the guest's local time is UTC)."""
+    ns: int = host_realtime_ns()
+    seconds: int = ns // 1000000000
+    days: int = seconds // 86400
+    rest: int = seconds - days * 86400
+    z: int = days + 719468
+    era: int = z // 146097
+    doe: int = z - era * 146097
+    yoe: int = (doe - doe // 1460 + doe // 36524 - doe // 146096) // 365
+    doy: int = doe - (365 * yoe + yoe // 4 - yoe // 100)
+    mp: int = (5 * doy + 2) // 153
+    day: int = doy - (153 * mp + 2) // 5 + 1
+    month: int = mp + 3
+    if mp >= 10:
+        month = mp - 9
+    year: int = yoe + era * 400
+    if month <= 2:
+        year += 1
+    fields: list[int] = [year, month, (days + 4) % 7, day, rest // 3600, rest // 60 % 60, rest % 60, ns // 1000000 % 1000]
+    i: int = 0
+    while i < 8:
+        tw_write(w, out + 2 * i, 2, fields[i])
+        i += 1
+
+
+def tw_tls_index(w: TuWin) -> int:
+    """The index argument of TlsGetValue and friends, or -1 with the error set."""
+    i: int = tw_u32(w, 0)
+    if i >= TW_TLS_SLOTS:
+        tw_set_error(w, TW_ERROR_INVALID_PARAMETER)
+        return -1
+    return i
+
+
+# ----------------------------------------------------------------- dispatch ---
+
+def tw_kernel32(w: TuWin, name: str) -> bool:
+    """Run one kernel32 function; False when it is not implemented."""
+    # The calls a busy program makes come first.
+    if name == "HeapAlloc":
+        tw_ret(w, tw_heap_alloc(w, tw_arg(w, 2), (tw_u32(w, 1) & 8) != 0))
+    elif name == "HeapFree":
+        tw_bool(w, tw_heap_free(w, tw_arg(w, 2)))
+    elif name == "WriteFile":
+        tw_read_write(w, True)
+    elif name == "ReadFile":
+        tw_read_write(w, False)
+    elif name == "GetProcessHeap":
+        tw_ret(w, TW_PROCESS_HEAP)
+    elif name == "GetStdHandle":
+        which: int = tw_u32(w, 0)
+        if which >= 4294967284 and which <= 4294967286:
+            tw_ret(w, w.std_handles[4294967286 - which])
+        else:
+            tw_fail_with(w, TW_ERROR_INVALID_HANDLE, -1)
+    elif name == "HeapReAlloc":
+        flags: int = tw_u32(w, 1)
+        at: int = tw_arg(w, 2)
+        size: int = tw_arg(w, 3)
+        old: int = tw_heap_size(w, at)
+        in_place: bool = old >= 0 and size >= 0 and size <= TW_SMALL_MAX and old <= TW_SMALL_MAX and tw_class_of(size) == tw_class_of(old)
+        if (flags & 16) != 0 and not in_place:
+            tw_fail_with(w, TW_ERROR_NOT_ENOUGH_MEMORY, 0)
+        else:
+            tw_ret(w, tw_heap_realloc(w, at, size, (flags & 8) != 0))
+    elif name == "MultiByteToWideChar":
+        tw_multi_to_wide(w)
+    elif name == "WideCharToMultiByte":
+        tw_wide_to_multi(w)
+    elif name == "GetLastError":
+        tw_ret(w, tw_get_error(w))
+    elif name == "SetLastError":
+        tw_set_error(w, tw_u32(w, 0))
+    elif name == "TlsGetValue":
+        i: int = tw_tls_index(w)
+        if i >= 0:
+            tw_ret(w, tw_read(w, TW_TEB + TW_TEB_TLS_SLOTS + 8 * i, 8))
+            tw_set_error(w, 0)
+        else:
+            tw_ret(w, 0)
+    elif name == "TlsSetValue":
+        k: int = tw_tls_index(w)
+        if k >= 0:
+            tw_write(w, TW_TEB + TW_TEB_TLS_SLOTS + 8 * k, 8, tw_arg(w, 1))
+        tw_bool(w, k >= 0)
+    elif name == "EnterCriticalSection" or name == "LeaveCriticalSection" or name == "DeleteCriticalSection":
+        # One thread: nothing can contend.
+        tw_ret(w, 0)
+    elif name == "QueryPerformanceCounter":
+        tw_write(w, tw_arg(w, 0), 8, host_monotonic_ns() // 100)
+        tw_ret(w, 1)
+    elif name == "QueryPerformanceFrequency":
+        tw_write(w, tw_arg(w, 0), 8, 10000000)
+        tw_ret(w, 1)
+    elif name == "GetTickCount":
+        tw_ret(w, (host_monotonic_ns() // 1000000) & 4294967295)
+    elif name == "GetTickCount64":
+        tw_ret(w, host_monotonic_ns() // 1000000)
+    elif name == "GetSystemTimeAsFileTime" or name == "GetSystemTimePreciseAsFileTime":
+        tw_write(w, tw_arg(w, 0), 8, tw_filetime(host_realtime_ns()))
+    elif name == "GetSystemTime" or name == "GetLocalTime":
+        tw_civil_time(w, tw_arg(w, 0))
+    elif name == "Sleep":
+        ms: int = tw_u32(w, 0)
+        if ms == 4294967295:
+            tw_unsupported(w, "Sleep(INFINITE) with no other thread")
+        else:
+            host_sleep_ms(ms)
+    elif name == "CreateFileW":
+        tw_create_file(w, True)
+    elif name == "CreateFileA":
+        tw_create_file(w, False)
+    elif name == "CloseHandle":
+        value: int = tw_arg(w, 0)
+        # The pseudo handles of the process and thread close as a no-op.
+        if value == -1 or value == -2:
+            tw_ret(w, 1)
+        else:
+            slot: int = tw_slot_arg(w, 0)
+            if slot >= 0 and w.handles[slot].kind == TW_H_FIND:
+                slot = -1
+                tw_set_error(w, TW_ERROR_INVALID_HANDLE)
+            if slot >= 0:
+                tw_close(w, slot)
+            tw_bool(w, slot >= 0)
+    elif name == "GetFileSizeEx":
+        s1: int = tw_slot_arg(w, 0)
+        size1: int = -1
+        if s1 >= 0:
+            size1 = tw_file_size(w, s1)
+        if size1 >= 0:
+            tw_write(w, tw_arg(w, 1), 8, size1)
+        tw_bool(w, size1 >= 0)
+    elif name == "GetFileSize":
+        s2: int = tw_slot_arg(w, 0)
+        size2: int = -1
+        if s2 >= 0:
+            size2 = tw_file_size(w, s2)
+        if size2 >= 0:
+            tw_write_opt(w, tw_arg(w, 1), 4, size2 >> 32)
+            tw_set_error(w, 0)
+            tw_ret(w, size2 & 4294967295)
+        else:
+            tw_ret(w, 4294967295)
+    elif name == "SetFilePointerEx":
+        s3: int = tw_slot_arg(w, 0)
+        at3: int = -1
+        if s3 >= 0:
+            at3 = tw_seek(w, s3, tw_arg(w, 1), tw_u32(w, 3))
+        if at3 >= 0:
+            tw_write_opt(w, tw_arg(w, 2), 8, at3)
+        tw_bool(w, at3 >= 0)
+    elif name == "SetFilePointer":
+        tw_set_pointer(w)
+    elif name == "SetEndOfFile":
+        s4: int = tw_slot_arg(w, 0)
+        tw_bool(w, s4 >= 0 and tw_set_end(w, s4))
+    elif name == "FlushFileBuffers":
+        s5: int = tw_slot_arg(w, 0)
+        flushed: bool = s5 >= 0
+        if flushed and w.handles[s5].kind == TW_H_FILE and w.handles[s5].writable:
+            flushed = host_fs_sync(w.handles[s5].host) >= 0
+        tw_bool(w, flushed)
+    elif name == "GetFileType":
+        s6: int = tw_slot_arg(w, 0)
+        kind: int = 0
+        if s6 >= 0:
+            if w.handles[s6].kind == TW_H_FILE or w.handles[s6].kind == TW_H_DIR:
+                kind = 1
+            elif w.handles[s6].kind == TW_H_NUL:
+                kind = 2
+            else:
+                stream_kind: int = host_stream_kind(w.handles[s6].stream)
+                if stream_kind == TU_STREAM_FILE:
+                    kind = 1
+                elif stream_kind == TU_STREAM_PIPE:
+                    kind = 3
+                elif stream_kind != TU_STREAM_NONE:
+                    kind = 2
+            tw_set_error(w, 0)
+        tw_ret(w, kind)
+    elif name == "GetConsoleMode":
+        stream: int = tw_stream_of(w, tw_arg(w, 0))
+        if stream >= 0 and host_stream_kind(stream) == TU_STREAM_TERMINAL:
+            tw_write(w, tw_arg(w, 1), 4, 503 if stream == 0 else 3)
+            tw_ret(w, 1)
+        else:
+            tw_fail_with(w, TW_ERROR_INVALID_HANDLE, 0)
+    elif name == "SetConsoleMode":
+        # The host console's modes are never changed.
+        tw_fail_with(w, TW_ERROR_INVALID_PARAMETER, 0)
+    elif name == "GetConsoleCP" or name == "GetConsoleOutputCP" or name == "GetACP" or name == "GetOEMCP":
+        tw_ret(w, 65001)
+    elif name == "SetConsoleCP" or name == "SetConsoleOutputCP":
+        if tw_u32(w, 0) == 65001:
+            tw_ret(w, 1)
+        else:
+            tw_fail_with(w, TW_ERROR_INVALID_PARAMETER, 0)
+    elif name == "WriteConsoleW" or name == "WriteConsoleA":
+        tw_write_console(w, name == "WriteConsoleW")
+    elif name == "ReadConsoleW" or name == "ReadConsoleA":
+        tw_read_console(w, name == "ReadConsoleW")
+    elif name == "SetStdHandle":
+        which2: int = tw_u32(w, 0)
+        if which2 >= 4294967284 and which2 <= 4294967286:
+            w.std_handles[4294967286 - which2] = tw_arg(w, 1)
+            tw_ret(w, 1)
+        else:
+            tw_fail_with(w, TW_ERROR_INVALID_HANDLE, 0)
+    elif name == "GetFileAttributesW" or name == "GetFileAttributesA":
+        tw_ret(w, tw_attributes(w, tw_string_arg(w, 0, name == "GetFileAttributesW")))
+    elif name == "GetFileAttributesExW":
+        tw_attributes_ex(w, True)
+    elif name == "GetFileInformationByHandle":
+        tw_information_by_handle(w)
+    elif name == "DeleteFileW" or name == "DeleteFileA":
+        tw_bool(w, tw_delete(w, tw_string_arg(w, 0, name == "DeleteFileW")))
+    elif name == "CreateDirectoryW" or name == "CreateDirectoryA":
+        tw_bool(w, tw_mkdir(w, tw_string_arg(w, 0, name == "CreateDirectoryW")))
+    elif name == "RemoveDirectoryW" or name == "RemoveDirectoryA":
+        tw_bool(w, tw_rmdir(w, tw_string_arg(w, 0, name == "RemoveDirectoryW")))
+    elif name == "MoveFileW" or name == "MoveFileA":
+        wide: bool = name == "MoveFileW"
+        tw_bool(w, tw_rename(w, tw_string_arg(w, 0, wide), tw_string_arg(w, 1, wide), False))
+    elif name == "MoveFileExW" or name == "MoveFileExA":
+        wide2: bool = name == "MoveFileExW"
+        if tw_arg(w, 1) == 0:
+            tw_unsupported(w, "MoveFileEx with no target (delete at reboot)")
+        else:
+            tw_bool(w, tw_rename(w, tw_string_arg(w, 0, wide2), tw_string_arg(w, 1, wide2), (tw_u32(w, 2) & 1) != 0))
+    elif name == "FindFirstFileW" or name == "FindFirstFileA":
+        wide3: bool = name == "FindFirstFileW"
+        tw_find_first(w, tw_string_arg(w, 0, wide3), tw_arg(w, 1), wide3)
+    elif name == "FindFirstFileExW":
+        if tw_u32(w, 3) != 0:
+            tw_unsupported(w, "FindFirstFileEx search operation " + str(tw_u32(w, 3)))
+        else:
+            tw_find_first(w, tw_string_arg(w, 0, True), tw_arg(w, 2), True)
+    elif name == "FindNextFileW" or name == "FindNextFileA":
+        tw_find_next(w, name == "FindNextFileW")
+    elif name == "FindClose":
+        s7: int = tw_slot_arg(w, 0)
+        found: bool = s7 >= 0 and w.handles[s7].kind == TW_H_FIND
+        if found:
+            tw_close(w, s7)
+        else:
+            tw_set_error(w, TW_ERROR_INVALID_HANDLE)
+        tw_bool(w, found)
+    elif name == "SetCurrentDirectoryW" or name == "SetCurrentDirectoryA":
+        tw_bool(w, tw_chdir(w, tw_string_arg(w, 0, name == "SetCurrentDirectoryW")))
+    elif name == "GetCurrentDirectoryW" or name == "GetCurrentDirectoryA":
+        tw_current_directory(w, name == "GetCurrentDirectoryW")
+    elif name == "GetFullPathNameW" or name == "GetFullPathNameA":
+        tw_full_path_name(w, name == "GetFullPathNameW")
+    elif name == "ExitProcess":
+        w.exited = True
+        w.exit_code = tw_u32(w, 0)
+    elif name == "TerminateProcess":
+        if tw_arg(w, 0) != -1:
+            tw_fail_with(w, TW_ERROR_INVALID_HANDLE, 0)
+        else:
+            w.exited = True
+            w.exit_code = tw_u32(w, 1)
+            # Nothing is flushed, unlike ExitProcess.
+            w.no_flush = True
+    elif name == "GetCurrentProcess":
+        tw_ret(w, -1)
+    elif name == "GetCurrentThread":
+        tw_ret(w, -2)
+    elif name == "GetCurrentProcessId":
+        tw_ret(w, w.pid)
+    elif name == "GetCurrentThreadId":
+        tw_ret(w, w.pid + 4)
+    elif name == "GetCommandLineW":
+        tw_ret(w, w.command_line_w)
+    elif name == "GetCommandLineA":
+        tw_ret(w, w.command_line_a)
+    elif name == "GetEnvironmentStringsW":
+        tw_environment_block(w)
+    elif name == "FreeEnvironmentStringsW":
+        tw_bool(w, tw_heap_free(w, tw_arg(w, 0)))
+    elif name == "GetEnvironmentVariableW" or name == "GetEnvironmentVariableA":
+        tw_get_env(w, name == "GetEnvironmentVariableW")
+    elif name == "SetEnvironmentVariableW" or name == "SetEnvironmentVariableA":
+        tw_set_env(w, name == "SetEnvironmentVariableW")
+    elif name == "GetModuleHandleW" or name == "GetModuleHandleA":
+        tw_module_handle(w, name == "GetModuleHandleW", False)
+    elif name == "LoadLibraryW" or name == "LoadLibraryA" or name == "LoadLibraryExW" or name == "LoadLibraryExA":
+        tw_module_handle(w, name == "LoadLibraryW" or name == "LoadLibraryExW", True)
+    elif name == "FreeLibrary":
+        tw_bool(w, True)
+    elif name == "GetModuleFileNameW" or name == "GetModuleFileNameA":
+        tw_module_file_name(w, name == "GetModuleFileNameW")
+    elif name == "GetStartupInfoW" or name == "GetStartupInfoA":
+        tw_startup_info(w)
+    elif name == "GetSystemInfo" or name == "GetNativeSystemInfo":
+        tw_system_info(w)
+    elif name == "IsDebuggerPresent":
+        tw_ret(w, 0)
+    elif name == "OutputDebugStringA" or name == "OutputDebugStringW":
+        # There is no debugger to receive it.
+        tw_ret(w, 0)
+    elif name == "IsProcessorFeaturePresent":
+        feature_number: int = tw_u32(w, 0)
+        # Compare exchange 8/16, MMX, SSE, RDTSC, SSE2, NX.
+        tw_bool(w, feature_number == 2 or feature_number == 3 or feature_number == 6 or feature_number == 8 or feature_number == 10 or feature_number == 12 or feature_number == 14)
+    elif name == "IsDBCSLeadByteEx":
+        tw_ret(w, 0)
+    elif name == "lstrlenA":
+        if tw_arg(w, 0) == 0:
+            tw_ret(w, 0)
+        else:
+            tw_ret(w, tw_strlen(w, tw_arg(w, 0)))
+    elif name == "lstrlenW":
+        if tw_arg(w, 0) == 0:
+            tw_ret(w, 0)
+        else:
+            tw_ret(w, tw_wcslen(w, tw_arg(w, 0)))
+    elif name == "FormatMessageW":
+        tw_format_message(w)
+    elif name == "EncodePointer" or name == "DecodePointer":
+        tw_ret(w, tw_arg(w, 0))
+    elif name == "HeapSize":
+        size4: int = tw_heap_size(w, tw_arg(w, 2))
+        tw_ret(w, size4)
+    elif name == "LocalAlloc" or name == "GlobalAlloc":
+        if (tw_u32(w, 0) & 2) != 0:
+            tw_unsupported(w, name + " of movable memory")
+        else:
+            tw_ret(w, tw_heap_alloc(w, tw_arg(w, 1), (tw_u32(w, 0) & 64) != 0))
+    elif name == "LocalFree" or name == "GlobalFree":
+        tw_heap_free(w, tw_arg(w, 0))
+        tw_ret(w, 0)
+    elif name == "VirtualAlloc":
+        tw_virtual_alloc(w)
+    elif name == "VirtualFree":
+        tw_virtual_free(w)
+    elif name == "VirtualProtect":
+        tw_virtual_protect(w)
+    elif name == "VirtualQuery":
+        tw_virtual_query(w)
+    elif name == "FlushInstructionCache":
+        tw_ret(w, 1)
+    elif name == "InitializeCriticalSection" or name == "InitializeCriticalSectionAndSpinCount" or name == "InitializeCriticalSectionEx":
+        tw_guest_fill(w, tw_arg(w, 0), 0, 40)
+        tw_ret(w, 1)
+    elif name == "TryEnterCriticalSection":
+        tw_ret(w, 1)
+    elif name == "InitializeSRWLock":
+        tw_write(w, tw_arg(w, 0), 8, 0)
+    elif name == "AcquireSRWLockExclusive" or name == "AcquireSRWLockShared" or name == "ReleaseSRWLockExclusive" or name == "ReleaseSRWLockShared":
+        tw_ret(w, 0)
+    elif name == "InitializeSListHead":
+        tw_guest_fill(w, tw_arg(w, 0), 0, 16)
+    elif name == "TlsAlloc":
+        free_slot: int = -1
+        j: int = 0
+        while j < TW_TLS_SLOTS and free_slot < 0:
+            if not w.tls_used[j]:
+                free_slot = j
+            j += 1
+        if free_slot < 0:
+            tw_fail_with(w, TW_ERROR_NOT_ENOUGH_MEMORY, 4294967295)
+        else:
+            w.tls_used[free_slot] = True
+            tw_write(w, TW_TEB + TW_TEB_TLS_SLOTS + 8 * free_slot, 8, 0)
+            tw_ret(w, free_slot)
+    elif name == "TlsFree":
+        t: int = tw_tls_index(w)
+        if t >= 0:
+            w.tls_used[t] = False
+        tw_bool(w, t >= 0)
+    elif name == "FlsAlloc":
+        if tw_arg(w, 0) != 0:
+            tw_diag("warning: FlsAlloc callbacks are not run")
+        f: int = 0
+        while f < TW_TLS_SLOTS and w.fls_used[f]:
+            f += 1
+        if f >= TW_TLS_SLOTS:
+            tw_fail_with(w, TW_ERROR_NOT_ENOUGH_MEMORY, 4294967295)
+        else:
+            w.fls_used[f] = True
+            w.fls_values[f] = 0
+            tw_ret(w, f)
+    elif name == "FlsFree" or name == "FlsGetValue" or name == "FlsSetValue":
+        x: int = tw_tls_index(w)
+        if x < 0 or not w.fls_used[x]:
+            tw_fail_with(w, TW_ERROR_INVALID_PARAMETER, 0)
+        elif name == "FlsGetValue":
+            tw_set_error(w, 0)
+            tw_ret(w, w.fls_values[x])
+        elif name == "FlsSetValue":
+            w.fls_values[x] = tw_arg(w, 1)
+            tw_ret(w, 1)
+        else:
+            w.fls_used[x] = False
+            tw_ret(w, 1)
+    elif name == "SetUnhandledExceptionFilter":
+        previous: int = w.top_filter
+        w.top_filter = tw_arg(w, 0)
+        tw_ret(w, previous)
+    elif name == "AddVectoredExceptionHandler":
+        handler: int = tw_arg(w, 1)
+        if tw_u32(w, 0) != 0:
+            w.veh.append(handler)
+            last: int = len(w.veh) - 1
+            while last > 0:
+                w.veh[last] = w.veh[last - 1]
+                last -= 1
+            w.veh[0] = handler
+        else:
+            w.veh.append(handler)
+        tw_ret(w, handler)
+    elif name == "RemoveVectoredExceptionHandler":
+        h: int = tw_arg(w, 0)
+        removed: bool = False
+        v: int = 0
+        while v < len(w.veh) and not removed:
+            if w.veh[v] == h:
+                w.veh.pop(v)
+                removed = True
+            v += 1
+        tw_bool(w, removed)
+    elif name == "SetThreadStackGuarantee":
+        tw_ret(w, 1)
+    else:
+        return False
+    return True
+
+
+def tw_write_console(w: TuWin, wide: bool) -> None:
+    stream: int = tw_stream_of(w, tw_arg(w, 0))
+    src: int = tw_arg(w, 1)
+    count: int = tw_u32(w, 2)
+    done: int = tw_arg(w, 3)
+    # WriteConsole works on a console only, never on a redirected handle.
+    if stream < 0 or host_stream_kind(stream) != TU_STREAM_TERMINAL:
+        tw_fail_with(w, TW_ERROR_INVALID_HANDLE, 0)
+        return
+    if count > 1048576:
+        tw_fail_with(w, TW_ERROR_NOT_ENOUGH_MEMORY, 0)
+        return
+    raw: list[u8] = []
+    if wide:
+        tw_units_utf8(tw_get_units(w, src, count), raw)
+    else:
+        raw = tw_get_bytes(w, src, count)
+    n: int = len(raw)
+    block: int = mem.alloc(n + 1)
+    i: int = 0
+    while i < n:
+        mem.write_u8(block + i, int(raw[i]))
+        i += 1
+    ok: bool = tw_io_write(w, tw_handle(w, tw_arg(w, 0)), block, n) >= 0
+    mem.free(block)
+    tw_write_opt(w, done, 4, count if ok else 0)
+    tw_bool(w, ok)
+
+
+def tw_read_console(w: TuWin, wide: bool) -> None:
+    stream: int = tw_stream_of(w, tw_arg(w, 0))
+    dst: int = tw_arg(w, 1)
+    room: int = tw_u32(w, 2)
+    done: int = tw_arg(w, 3)
+    if stream != 0 or host_stream_kind(stream) != TU_STREAM_TERMINAL:
+        tw_fail_with(w, TW_ERROR_INVALID_HANDLE, 0)
+        return
+    # A unit takes at most 3 bytes; leave room for the CR added before a LF.
+    want: int = min(max(room - 1, 1), 16384)
+    block: int = mem.alloc(want)
+    got: int = tw_io_read(w, tw_handle(w, tw_arg(w, 0)), block, want)
+    raw: list[u8] = []
+    i: int = 0
+    while i < got:
+        b: int = mem.read_u8(block + i)
+        if b == 10 and (len(raw) == 0 or int(raw[len(raw) - 1]) != 13):
+            raw.append(u8(13))
+        raw.append(u8(b))
+        i += 1
+    mem.free(block)
+    count: int = 0
+    if wide:
+        units: list[u16] = []
+        tw_utf8_units(raw, units)
+        while len(units) > room:
+            units.pop()
+        count = len(units)
+        tw_put_units(w, dst, units)
+    else:
+        count = min(len(raw), room)
+        tw_put_bytes(w, dst, raw, count)
+    tw_write_opt(w, done, 4, count)
+    tw_bool(w, got >= 0)
