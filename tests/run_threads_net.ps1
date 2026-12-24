@@ -12,7 +12,10 @@ param(
     [string]$OutDir,
     [int]$CaseTimeoutSec = 120,
     [switch]$Native,
-    [int]$Repeat = 1
+    [int]$Repeat = 1,
+    # Run guest threads on several host threads (needs -Engine dbt); -Workers limits their number.
+    [switch]$Parallel,
+    [int]$Workers = 0
 )
 $ErrorActionPreference = 'Stop'
 $root = Split-Path $PSScriptRoot -Parent
@@ -161,6 +164,8 @@ foreach ($case in $cases) {
     $want = if ($case.expect) { [Text.Encoding]::UTF8.GetBytes($case.expect) } else { $oracle.out }
     $wantCode = if ($case.expect) { 0 } else { $oracle.code }
     $options = @('run', '--engine', $Engine)
+    if ($Parallel) { $options += '--parallel' }
+    if ($Workers -gt 0) { $options += '--workers', "$Workers" }
     if ($case.net) { $options += '--net' }
     if ($case.options) { $options += $case.options }
     $arguments = @(); if ($case.args) { $arguments = @($case.args) }
