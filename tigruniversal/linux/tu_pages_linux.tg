@@ -1,4 +1,7 @@
 """Host blocks for guest memory on Linux: zeroed, and 0 instead of a trap when memory runs out."""
+#if feature("android-host")
+from tigruniversal.android.tu_libc_android import libc_calloc, libc_free
+#else
 @extern("C", dll="libc.so.6", name="calloc")
 def libc_calloc(count: int, size: int) -> int:
     pass
@@ -7,6 +10,7 @@ def libc_calloc(count: int, size: int) -> int:
 @extern("C", dll="libc.so.6", name="free")
 def libc_free(block: int) -> None:
     pass
+#endif
 
 
 def tu_block_alloc(size: int) -> int:

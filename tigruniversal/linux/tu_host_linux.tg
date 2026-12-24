@@ -9,6 +9,19 @@ from tigruniversal.tu_host_api import TU_HOST_EIO, TU_HOST_EPIPE, TU_HOST_EBADF,
 from tigruniversal.tu_host_api import TU_HOST_EACCES, TU_HOST_EEXIST, TU_HOST_ENOTDIR, TU_HOST_EISDIR, TU_HOST_ENOTEMPTY, TU_HOST_ENOSPC, TU_HOST_EBUSY, TU_HOST_EXDEV, TU_HOST_ENAMETOOLONG
 from tigruniversal.tu_host_api import TU_NODE_FILE, TU_NODE_DIR, TU_NODE_LINK, TU_NODE_OTHER, TU_HOST_O_READ, TU_HOST_O_WRITE, TU_HOST_O_CREATE, TU_HOST_O_EXCL, TU_HOST_O_TRUNC, TuHostStat, TuHostDirent, TuHostRoot
 
+# AArch64 numbers two open(2) flags differently; with the x86-64 values O_NOFOLLOW would not hold.
+#if feature("arm64-host")
+TU_L_O_DIRECTORY: int = 16384
+TU_L_O_NOFOLLOW: int = 32768
+#else
+TU_L_O_DIRECTORY: int = 65536
+TU_L_O_NOFOLLOW: int = 131072
+#endif
+
+#if feature("android-host")
+from tigruniversal.android.tu_libc_android import libc_read, libc_write, libc_open, libc_close, libc_lseek, libc_statx, libc_isatty, libc_ioctl, libc_getrandom, libc_clock_gettime, libc_nanosleep, libc_getpid, libc_signal, libc_errno_location
+from tigruniversal.android.tu_libc_android import libc_openat, libc_canonical, libc_free, libc_pread, libc_pwrite, libc_ftruncate, libc_fsync, libc_fdopendir, libc_readdir, libc_closedir, libc_mkdirat, libc_unlinkat, libc_renameat, libc_renameat2
+#else
 @extern("C", dll="libc.so.6", name="read")
 def libc_read(fd: i32, buffer: int, count: int) -> int:
     pass
@@ -64,6 +77,7 @@ def libc_signal(number: i32, handler: int) -> int:
 @extern("C", dll="libc.so.6", name="__errno_location")
 def libc_errno_location() -> int:
     pass
+#endif
 
 
 # A write to a closed pipe must return EPIPE (the runtime turns it into the guest's SIGPIPE), not
@@ -255,6 +269,7 @@ def host_read_file(path: str, limit: int) -> TuHostFile:
 # A path is walked one name at a time with openat and O_NOFOLLOW, so no symbolic link below the
 # root is ever followed and names match case-sensitively. A token is a file descriptor.
 
+#if not feature("android-host")
 @extern("C", dll="libc.so.6", name="openat64")
 def libc_openat(dirfd: i32, name: list[u8], flags: i32, mode: u32) -> i32:
     pass
@@ -311,6 +326,7 @@ def libc_renameat(from_fd: i32, from_name: list[u8], to_fd: i32, to_name: list[u
 @extern("C", dll="libc.so.6", name="renameat2")
 def libc_renameat2(from_fd: i32, from_name: list[u8], to_fd: i32, to_name: list[u8], flags: u32) -> i32:
     pass
+#endif
 
 
 def host_error() -> int:
@@ -349,7 +365,7 @@ def host_openat(dirfd: int, name: str, flags: int) -> int:
         return TU_HOST_EINVAL
     raw: list[u8] = name.encode_utf8z()
     # O_NOFOLLOW | O_CLOEXEC; new files get 0666 less the umask.
-    fd: int = int(libc_openat(i32(dirfd), raw, i32(flags | 131072 | 524288), u32(438)))
+    fd: int = int(libc_openat(i32(dirfd), raw, i32(flags | TU_L_O_NOFOLLOW | 524288), u32(438)))
     if fd < 0:
         return host_error()
     return fd
@@ -394,7 +410,7 @@ def host_walk(root: str, parts: list[str], count: int) -> int:
     """A descriptor (O_PATH) of the directory `count` names below `root`, or a TU_HOST_E* code."""
     name: list[u8] = root.encode_utf8z()
     # O_PATH | O_DIRECTORY | O_CLOEXEC.
-    fd: int = int(libc_open(name, i32(2097152 | 65536 | 524288)))
+    fd: int = int(libc_open(name, i32(2097152 | TU_L_O_DIRECTORY | 524288)))
     if fd < 0:
         return host_error()
     i: int = 0
@@ -543,7 +559,7 @@ def host_fs_list(root: str, parts: list[str], out: list[TuHostDirent]) -> int:
     if path_fd < 0:
         return path_fd
     # O_DIRECTORY: an O_PATH descriptor cannot be read.
-    fd: int = host_openat(path_fd, ".", 65536)
+    fd: int = host_openat(path_fd, ".", TU_L_O_DIRECTORY)
     libc_close(i32(path_fd))
     if fd < 0:
         return fd

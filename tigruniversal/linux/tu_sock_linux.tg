@@ -10,6 +10,10 @@ import mem
 from tigruniversal.tu_host_api import TuSockAddr, TU_SOCK_IP4, TU_SOCK_IP6, TU_SOCK_STREAM, TU_SOCK_DGRAM, TU_POLL_IN, TU_POLL_OUT, TU_POLL_ERR
 
 
+#if feature("android-host")
+from tigruniversal.android.tu_libc_android import tu_sl_socket, tu_sl_close, tu_sl_connect, tu_sl_bind, tu_sl_listen, tu_sl_accept4, tu_sl_send, tu_sl_recv, tu_sl_sendto, tu_sl_recvfrom
+from tigruniversal.android.tu_libc_android import tu_sl_getsockname, tu_sl_getpeername, tu_sl_setsockopt, tu_sl_getsockopt, tu_sl_shutdown, tu_sl_poll, tu_sl_ioctl, tu_sl_clock, tu_sl_errno_location
+#else
 @extern("C", dll="libc.so.6", name="socket")
 def tu_sl_socket(af: i32, kind: i32, proto: i32) -> i32:
     pass
@@ -85,6 +89,7 @@ def tu_sl_clock(clock: i32, out: int) -> i32:
 @extern("C", dll="libc.so.6", name="__errno_location")
 def tu_sl_errno_location() -> int:
     pass
+#endif
 
 
 # One entry per handle in each list; tu_sl_fd is -1 for a free entry.

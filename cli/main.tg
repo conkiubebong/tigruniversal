@@ -167,6 +167,10 @@ def tu_execute(p: TuProc, manifest: str, max_insns: int) -> int:
     if manifest != "":
         tu_diag("--ffi-manifest needs a Windows host")
         return 125
+#if feature("arm64-host")
+    if p.cpu.engine == TU_ENGINE_DBT:
+        tu_diag("--engine dbt is not available on an ARM64 host; using the interpreter")
+#endif
     return tu_run_guest(p, max_insns)
 #else
 def tu_execute(p: TuProc, manifest: str, max_insns: int) -> int:
@@ -274,6 +278,10 @@ def tu_main(args: list[str]) -> int:
     return tu_usage()
 
 
+#if feature("android-host")
+# An Android native binary's sys.argv starts with the program name, unlike a Linux x64 one.
+sys.exit(tu_main(sys.argv))
+#else
 #if feature("linux-host")
 # A Linux native binary's sys.argv starts at the first argument, without the program name
 # (Tigr specs/application-arguments.md).
@@ -283,4 +291,5 @@ for argument in sys.argv:
 sys.exit(tu_main(argv))
 #else
 sys.exit(tu_main(sys.argv))
+#endif
 #endif
