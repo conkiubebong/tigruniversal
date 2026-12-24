@@ -60,6 +60,11 @@ foreach ($engine in 'interp', 'dbt') {
     Show-Result "threads-net $engine" ($LASTEXITCODE -eq 0) ($out | Select-Object -Last 1)
     if ($LASTEXITCODE -ne 0) { $out | Where-Object { $_ -match 'FAIL|DIFF|TIMEOUT' } | Select-Object -First 15 }
 }
+$out = & powershell -NoProfile -ExecutionPolicy Bypass -File tests\run_threads_net.ps1 -Exe work\bin\tigruniversal.exe -Engine dbt -Parallel
+Show-Result 'threads-net parallel' ($LASTEXITCODE -eq 0) ($out | Select-Object -Last 1)
+$out = & powershell -NoProfile -ExecutionPolicy Bypass -File tests\run_parallel.ps1 -Exe work\bin\tigruniversal.exe
+Show-Result 'parallel stress' ($LASTEXITCODE -eq 0) ($out | Select-Object -Last 1)
+if ($LASTEXITCODE -ne 0) { $out | Where-Object { $_ -match 'FAIL' } | Select-Object -First 15 }
 $out = & powershell -NoProfile -ExecutionPolicy Bypass -File tests\unit\run_threads.ps1
 Show-Result 'guest threads (musl, glibc)' ($LASTEXITCODE -eq 0) ($out | Select-Object -Last 1)
 foreach ($name in 'sse', 'vec', 'libc', 'misc', 'x87') {

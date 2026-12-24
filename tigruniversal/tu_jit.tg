@@ -35,6 +35,8 @@ J_GS: int = 88
 J_ADDR: int = 96
 J_NEED: int = 104       # permission * 256 + size
 J_REFUND: int = 112
+# Set by another host thread to end a `stoppable` translator's run at the next block (tu_par).
+J_STOP: int = 120
 J_TLB_R: int = 256      # 1024 tags, then 1024 addends
 J_TLB_RA: int = 8448
 J_TLB_W: int = 16640
@@ -106,8 +108,10 @@ class TuJit:
     step_at: list[int]   # (position of rel32, refund, rip) per conditional interpreter exit
     retry: int
     live: bool
+    stoppable: bool      # every block tests J_STOP
 
     def __init__(self) -> None:
+        self.stoppable = False
         self.ctx = mem.alloc(J_SIZE)
         mem.fill(self.ctx, 0, J_SIZE)
         self.cache = x_fp_map(J_CACHE)
@@ -290,6 +294,12 @@ class TuJit:
     def rm_off(self, d: TuInsn, w: int) -> int:
         return 0 if d.is_mem else self.reg_off(d, d.rm, w)
 
+    def lock_prefix(self, d: TuInsn) -> None:
+        """LOCK on the host instruction that follows, when the guest's had it (XCHG with memory
+        locks by itself). Guest threads may be running on other host threads (tu_par)."""
+        if d.lock:
+            self.d8(0xF0)
+
     # ------------------------------------------------------------ flags
 
     def flags_in(self) -> None:
@@ -453,6 +463,7 @@ class TuJit:
         if kind == 2 or kind == 3:
             self.flags_in()
         if form == 0:
+            self.lock_prefix(d)
             self.op(0, w, [kind * 8 + wide], 2, self.rm_base(d), self.rm_off(d, w))
             self.flags_out(logic)
             if kind != 7:
@@ -464,6 +475,7 @@ class TuJit:
                 self.store_reg(d, w)
         else:
             code: int = d.op
+            self.lock_prefix(d)
             self.op(0, w, [code], kind, self.rm_base(d), self.rm_off(d, w))
             if code == 0x81:
                 self.imm_for(d, w)
@@ -548,9 +560,11 @@ class TuJit:
             self.imm_for(d, w)
             self.flags_out(True)
         elif kind == 2:
+            self.lock_prefix(d)
             self.op(0, w, [0xF6 + wide], 2, base, off)
             self.done_rm(d, w)
         elif kind == 3:
+            self.lock_prefix(d)
             self.op(0, w, [0xF6 + wide], 3, base, off)
             self.flags_out(False)
             self.done_rm(d, w)
@@ -602,6 +616,7 @@ class TuJit:
         if kind < 2:
             self.rm_ready(d, TU_PROT_R | TU_PROT_W, w)
             self.flags_in()
+            self.lock_prefix(d)
             self.op(0, w, [0xFE if w == 1 else 0xFF], kind, self.rm_base(d), self.rm_off(d, w))
             self.flags_out(False)
             self.done_rm(d, w)
@@ -834,6 +849,9 @@ class TuJit:
         w: int = d.width
         if op == 0x0D or (op >= 0x18 and op <= 0x1F):
             return
+        if op == 0xAE:
+            self.b([0x0F, 0xAE, 0xC0 | ((d.reg & 7) << 3)])
+            return
         if op >= 0x40 and op <= 0x4F:
             self.rm_ready(d, TU_PROT_R, w)
             self.flags_in()
@@ -870,6 +888,7 @@ class TuJit:
             self.rm_ready(d, TU_PROT_R | TU_PROT_W, w)
             self.load_reg(d, w)
             self.load(0, 0)
+            self.lock_prefix(d)
             self.op(0, w, [0x0F, op], 2, self.rm_base(d), self.rm_off(d, w))
             self.b([0x48, 0x89, 0xC3, 0x9F, 0x0F, 0x90, 0xC0])      # mov rbx, rax; lahf; seto al
             self.op(0, 2, [0x89], 0, 15, J_FLAGS)
@@ -927,6 +946,7 @@ class TuJit:
                 w = 1
             self.rm_ready(d, TU_PROT_R | TU_PROT_W, w)
             self.load_reg(d, w)
+            self.lock_prefix(d)
             self.op(0, w, [0x0F, op], 2, self.rm_base(d), self.rm_off(d, w))
             self.flags_out(False)
             if d.is_mem:
@@ -1205,7 +1225,11 @@ class TuJit:
         if d.rep != 0 and not (op >= 0x80 and op <= 0x8F) and op != 0x1E and op != 0x1F:
             f.ok = False
             return
-        if op == 0x0D or (op >= 0x18 and op <= 0x1F):
+        if op == 0xAE:
+            # LFENCE, MFENCE, SFENCE; the rest of the group is the interpreter's.
+            f.ok = not d.is_mem and not d.p66 and not d.lock and (d.reg & 7) >= 5
+            f.exits = False
+        elif op == 0x0D or (op >= 0x18 and op <= 0x1F):
             f.exits = False
         elif op >= 0x40 and op <= 0x4F:
             f.reads = True
@@ -1282,6 +1306,13 @@ class TuJit:
         self.b([0x0F, 0x8C])                                # jl spent
         spent: int = len(self.out)
         self.d32(0)
+        stop: int = -1
+        if self.stoppable:
+            self.b([0x41, 0x80, 0xBF])                      # cmp byte [r15+J_STOP], 0
+            self.d32(J_STOP)
+            self.b([0x00, 0x0F, 0x85])                      # jne spent
+            stop = len(self.out)
+            self.d32(0)
         i = 0
         while i < count:
             d2: TuInsn = insns[i]
@@ -1306,6 +1337,8 @@ class TuJit:
                 self.step_exit(0, after)
 
         self.patch(spent)
+        if stop >= 0:
+            self.patch(stop)
         self.op(0, 8, [0x83], 0, 15, J_BUDGET)
         self.d8(count)
         self.set_context(J_REASON, J_SPENT)

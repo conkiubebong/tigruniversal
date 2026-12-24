@@ -6,6 +6,7 @@
 | Load an ELF64 program into a guest process | `tu_load` | `tu_linux.tg` |
 | Mounted file system, pipes, processes for the guest | (through `tu_linux`) | `tu_vfs*.tg` |
 | Guest threads and futex | (through `tu_linux`) | `tu_linux.tg` |
+| Guest threads on several host threads (Windows x64, `dbt`) | `tu_par_run_guest`, `tu_par_workers` | `tu_par.tg`, `windows/tu_threads_windows.tg` |
 | Sockets, epoll, select, eventfd (off unless allowed) | `tu_net_allow` | `tu_net.tg`, `tu_sock.tg`, `*/tu_sock_*.tg` |
 | Block translator for faster execution | `p.cpu.engine = TU_ENGINE_DBT` | `tu_jit.tg` |
 | Guest calls into listed host DLL functions | `tu_ffi_load`, `tu_ffi_run_guest` | `tu_ffi*.tg` |
@@ -32,4 +33,4 @@
 None besides the Tigr compiler built-ins.
 
 ## Not supported
-Parallel execution of guest threads (they share one host thread), AF_UNIX path sockets, SSE3 and later, AVX, ARM64 Mach-O programs and Mach-O programs that need more than a few libSystem functions, Linux ARM64 and Android hosts. The Linux x64 host works only in `--debug` builds. The native macOS ARM64 host needs DaoMai 0.2.39 or later. Linux and macOS hosts have no `dbt`, FFI or MCP server.
+Parallel execution of guest threads on Linux and macOS hosts or with the interpreter (they share one host thread), AF_UNIX path sockets, SSE3 and later, AVX, ARM64 Mach-O programs and Mach-O programs that need more than a few libSystem functions, Linux ARM64 and Android hosts. The Linux x64 host works only in `--debug` builds. The native macOS ARM64 host needs DaoMai 0.2.39 or later. Linux and macOS hosts have no `dbt`, FFI or MCP server.

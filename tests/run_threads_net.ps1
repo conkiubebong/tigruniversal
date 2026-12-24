@@ -14,7 +14,10 @@ param(
     [switch]$Native,
     [int]$Repeat = 1,
     # Every run of the runtime gets --sandbox; what the guests see must not change.
-    [switch]$Sandbox
+    [switch]$Sandbox,
+    # Run guest threads on several host threads (needs -Engine dbt); -Workers limits their number.
+    [switch]$Parallel,
+    [int]$Workers = 0
 )
 $ErrorActionPreference = 'Stop'
 $root = Split-Path $PSScriptRoot -Parent
@@ -164,6 +167,8 @@ foreach ($case in $cases) {
     $wantCode = if ($case.expect) { 0 } else { $oracle.code }
     $options = @('run', '--engine', $Engine)
     if ($Sandbox) { $options += '--sandbox' }
+    if ($Parallel) { $options += '--parallel' }
+    if ($Workers -gt 0) { $options += '--workers', "$Workers" }
     if ($case.net) { $options += '--net' }
     if ($case.options) { $options += $case.options }
     $arguments = @(); if ($case.args) { $arguments = @($case.args) }

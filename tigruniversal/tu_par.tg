@@ -1,0 +1,442 @@
+"""Guest threads on several host threads (`run --parallel`; Windows x64, `--engine dbt`).
+
+The program thread is the only one that runs Tigr code: it schedules, translates, interprets and
+performs every system call, exactly as the cooperative scheduler does. The other host threads only
+execute translated blocks (tu_threads_windows.tg), each with its own translator: context, TLB and
+code cache. So guest processes, signals, futexes and descriptors need no locks.
+
+What keeps it correct:
+- A guest thread's registers, and a host thread's translator, are touched only while that host
+  thread is idle (`TuHost.busy` false).
+- Guest host blocks move or go away only in calls outside `x_par_safe`. Before one of those, and
+  before a thread or process is removed, `x_stop_all` ends every running slice. The mapping
+  generation then tells each translator to drop its TLB, region table and stale code.
+- A LOCKed instruction the translator does not have runs in the interpreter with every other
+  thread stopped. The translator emits LOCK for the ones it has (XCHG locks by itself).
+- Guest code runs on x86-64, so plain loads and stores keep x86 ordering; handing a slice over
+  and back orders the program thread's accesses with the worker's.
+"""
+import mem
+
+from tigruniversal.tu_types import TuCpu, TU_OK, TU_SYSCALL
+from tigruniversal.tu_gmem import TuMem, TuRegion
+from tigruniversal.tu_decode import TuInsn, x_decode, x_code_reset
+from tigruniversal.tu_jit import TuJit, J_BUDGET, J_REASON, J_REFUND, J_STOP, J_MISS, J_SPENT, J_STEP, J_BLOCK_MAX
+from tigruniversal.tu_interp import tu_step, x_load_context, x_save_context
+from tigruniversal.tu_net import tu_net_handles
+from tigruniversal.tu_host import host_monotonic_ns
+from tigruniversal.tu_linux import TuProc, x_procs, tu_begin_run, tu_end_run, tu_end_round, tu_idle, tu_syscall, tu_cpu_fault, tu_interrupt, tu_reap, tu_wake_order, tu_diag, tu_hex, tu_set_cpus, tu_host_may_wake
+from tigruniversal.windows.tu_threads_windows import TU_BOX_TABLE, TU_BOX_IDLE, TU_BOX_GO, TU_BOX_DONE, tu_thread_processors, tu_event_new, tu_event_wait, tu_event_close, tu_box_start, tu_box_set, tu_box_stop
+
+# Instructions a host thread runs before the program thread looks at it again, and the same when
+# more guest threads could run than there are host threads (a spinning one must give way).
+TU_PAR_SLICE: int = 2000000
+TU_PAR_SHARE: int = 50000
+# Each host thread has its own 16 MiB code cache.
+TU_PAR_MAX_HOSTS: int = 62
+
+
+class TuHost:
+    """One host thread. All fields belong to the program thread."""
+
+    box: int
+    jit: TuJit
+    space: TuMem              # the address space its translator serves
+    gen: int                  # that space's generation when the TLB and table were made
+    code: list[TuRegion]      # mappings translated code came from
+    table: int
+    thread: TuProc            # the guest thread it runs, or ran last
+    busy: bool
+    budget: int
+    capped: bool              # the budget is what is left of --max-insns
+
+    def __init__(self, done_event: int) -> None:
+        self.jit = TuJit()
+        self.jit.stoppable = True
+        self.space = TuMem()
+        self.gen = -1
+        self.code = []
+        self.table = 0
+        self.thread = TuProc()
+        self.busy = False
+        self.budget = 0
+        self.capped = False
+        self.box = tu_box_start(done_event, self.jit.ctx, self.jit.enter)
+
+
+class TuPar:
+    hosts: list[TuHost]
+    limit: int
+    done_event: int
+    insns: int                # executed, plus the budgets of running slices
+    calls: int
+    max_insns: int
+    ticket: int
+    progressed: bool
+    crowded: bool             # more threads could run than there are host threads
+    insn: TuInsn
+
+    def __init__(self, limit: int, max_insns: int) -> None:
+        self.hosts = []
+        self.limit = limit
+        self.done_event = tu_event_new()
+        self.insns = 0
+        self.calls = 0
+        self.max_insns = max_insns
+        self.ticket = 0
+        self.progressed = False
+        self.crowded = False
+        self.insn = TuInsn()
+
+
+def x_par_safe(nr: int) -> bool:
+    """System calls that move or drop no mapping and end no thread, so other threads may keep
+    running. Anything not listed stops them first."""
+    # Files and descriptors.
+    if (nr >= 0 and nr <= 8) or (nr >= 16 and nr <= 23) or nr == 32 or nr == 33 or nr == 72:
+        return True
+    if (nr >= 74 and nr <= 95) or nr == 217 or (nr >= 257 and nr <= 271) or nr == 292 or nr == 293:
+        return True
+    # Signals (a fatal one is acted on by tu_reap, which the scheduler guards itself).
+    if nr == 13 or nr == 14 or nr == 15 or nr == 62 or nr == 127 or nr == 130 or nr == 200 or nr == 234:
+        return True
+    # Waiting (pause and rt_sigtimedwait are retried while they wait), time, identity.
+    if nr == 34 or nr == 73 or nr == 128:
+        return True
+    if nr == 24 or nr == 35 or nr== 39 or nr == 61 or nr == 63 or nr == 96 or nr == 102 or nr == 104:
+        return True
+    if nr == 107 or nr == 108 or nr == 110 or nr == 186 or nr == 201 or nr == 202 or nr == 204:
+        return True
+    if nr == 218 or nr == 228 or nr == 229 or nr == 230 or nr == 247 or nr == 273 or nr == 318:
+        return True
+    return tu_net_handles(nr)
+
+
+# ----------------------------------------------------------- host threads ---
+
+def x_running(s: TuPar) -> bool:
+    for h in s.hosts:
+        if h.busy:
+            return True
+    return False
+
+
+def x_collect(s: TuPar, i: int) -> None:
+    """Take a finished slice back: registers, flags and why it ended."""
+    h: TuHost = s.hosts[i]
+    q: TuProc = h.thread
+    ctx: int = h.jit.ctx
+    reason: int = mem.read_i64(ctx + J_REASON)
+    used: int = h.budget - mem.read_i64(ctx + J_BUDGET)
+    if reason == J_MISS:
+        used -= mem.read_i64(ctx + J_REFUND)
+    x_save_context(h.jit, q.cpu)
+    q.cpu.insns += used
+    s.insns -= h.budget - used
+    # A miss the table could not serve, an instruction the translator leaves to the interpreter,
+    # or the last instructions before --max-insns.
+    if reason == J_MISS or reason == J_STEP or (reason == J_SPENT and h.capped and h.budget - used < J_BLOCK_MAX):
+        q.need_step = True
+    q.worker = -1
+    h.busy = False
+    mem.write_u64(ctx + J_STOP, 0)
+    mem.atomic_store(h.box, TU_BOX_IDLE)
+
+
+def x_collect_done(s: TuPar) -> None:
+    i: int = 0
+    while i < len(s.hosts):
+        if s.hosts[i].busy and mem.atomic_load(s.hosts[i].box) == TU_BOX_DONE:
+            x_collect(s, i)
+        i += 1
+
+
+def x_stop_all(s: TuPar) -> None:
+    """End every running slice; on return no host thread is executing guest code."""
+    for h in s.hosts:
+        if h.busy:
+            mem.write_u64(h.jit.ctx + J_STOP, 1)
+    i: int = 0
+    while i < len(s.hosts):
+        if s.hosts[i].busy:
+            spins: int = 0
+            while mem.atomic_load(s.hosts[i].box) != TU_BOX_DONE:
+                if spins < 20000:
+                    spins += 1
+                else:
+                    tu_event_wait(s.done_event, 1)
+            x_collect(s, i)
+        i += 1
+
+
+def x_table(h: TuHost, m: TuMem) -> None:
+    """The region table the worker fills its TLB from, ascending by base."""
+    count: int = len(m.keys)
+    if h.table != 0:
+        mem.free(h.table)
+    h.table = mem.alloc(8 + 32 * count)
+    mem.write_u64(h.table, count)
+    i: int = 0
+    while i < count:
+        r: TuRegion = m.regions[m.slots[count - 1 - i]]
+        row: int = h.table + 8 + 32 * i
+        mem.write_u64(row, r.base)
+        mem.write_u64(row + 8, r.base + r.size)
+        mem.write_u64(row + 16, r.prot)
+        mem.write_u64(row + 24, r.host - r.base)
+        i += 1
+    mem.write_u64(h.box + TU_BOX_TABLE, h.table)
+
+
+def x_code_moved(h: TuHost, m: TuMem) -> bool:
+    for r in h.code:
+        i: int = m.find(r.base)
+        if i < 0 or not (m.regions[i] is r):
+            return True
+    return False
+
+
+def x_block(h: TuHost, q: TuProc) -> int:
+    """The translation of the block at q's rip in the idle host thread's translator, or 0 when
+    the interpreter has to execute that instruction."""
+    m: TuMem = q.m
+    if not (h.space is m):
+        h.jit.flush()
+        h.code = []
+        h.space = m
+        h.gen = -1
+    if h.gen != m.gen:
+        if x_code_moved(h, m):
+            h.jit.flush()
+            h.code = []
+        h.jit.flush_tlb()
+        x_table(h, m)
+        h.gen = m.gen
+        x_code_reset(m)
+    rip: int = q.cpu.rip
+    entry: int = h.jit.blocks.get(rip, -1)
+    if entry < 0:
+        entry = h.jit.compile(q.cpu, m, rip)
+        if entry != 0:
+            k: int = m.find(rip)
+            r: TuRegion = m.regions[k]
+            known: bool = False
+            for have in h.code:
+                if have is r:
+                    known = True
+            if not known:
+                h.code.append(r)
+    if entry != 0:
+        h.jit.link(rip, entry)
+    return entry
+
+
+def x_pick(s: TuPar, q: TuProc) -> int:
+    """An idle host thread for `q`, preferably the one that ran it; -1 when all are busy."""
+    best: int = -1
+    score: int = -1
+    i: int = 0
+    while i < len(s.hosts):
+        h: TuHost = s.hosts[i]
+        if not h.busy:
+            mine: int = 0
+            if h.thread is q:
+                mine = 2
+            elif h.space is q.m:
+                mine = 1
+            if mine > score:
+                best = i
+                score = mine
+        i += 1
+    if best < 0 and len(s.hosts) < s.limit:
+        # Host threads are made as guest threads need them; an idle one keeps its translations.
+        s.hosts.append(TuHost(s.done_event))
+        return len(s.hosts) - 1
+    return best
+
+
+def x_dispatch(s: TuPar, i: int, q: TuProc, entry: int, budget: int) -> None:
+    h: TuHost = s.hosts[i]
+    x_load_context(h.jit, q.cpu, entry, budget)
+    mem.write_u64(h.jit.ctx + J_STOP, 0)
+    h.thread = q
+    h.budget = budget
+    h.busy = True
+    q.worker = i
+    s.ticket += 1
+    q.ran_at = s.ticket
+    s.insns += budget
+    tu_box_set(h.box, TU_BOX_GO)
+
+
+# ------------------------------------------------- the program thread's part ---
+
+def x_call(s: TuPar, q: TuProc) -> None:
+    """One system call of `q`, or another try of the one it waits in."""
+    nr: int = q.cpu.regs[0]
+    if not x_par_safe(nr):
+        x_stop_all(s)
+        # MADV_DONTNEED rewrites a mapping in place: no translation of this space survives.
+        if nr == 28:
+            for h in s.hosts:
+                if h.space is q.m:
+                    h.jit.flush()
+                    h.code = []
+    tu_syscall(q)
+    # A signal for a thread that is running: end its slice so it is delivered.
+    for h in s.hosts:
+        if h.busy and (h.thread.sig_pending & ~h.thread.sig_mask) != 0:
+            mem.write_u64(h.jit.ctx + J_STOP, 1)
+
+
+def x_interpret(s: TuPar, q: TuProc) -> int:
+    """One instruction of `q` on the program thread; returns the exit code of the run, or -1."""
+    q.m.faulted = False
+    d: TuInsn = s.insn
+    if x_decode(d, q.cpu, q.m) == TU_OK and (d.lock or ((d.op == 0x86 or d.op == 0x87) and d.is_mem)):
+        x_stop_all(s)
+    q.m.faulted = False
+    code: int = tu_step(q.cpu, q.m)
+    s.insns += 1
+    if code == TU_SYSCALL:
+        s.calls += 1
+        q.syscalls += 1
+        x_call(s, q)
+    elif code != TU_OK:
+        return tu_cpu_fault(q, code)
+    return -1
+
+
+def x_advance(s: TuPar, q: TuProc) -> int:
+    """Take `q`, which no host thread runs, as far as the program thread has to: retry a waiting
+    call, interpret, or hand it to a host thread. Returns the run's exit code, or -1."""
+    if q.blocked:
+        q.cpu.rip += 2
+        x_call(s, q)
+        if q.blocked:
+            return -1
+        s.progressed = True
+    steps: int = 0
+    while not q.exited and q.vfork_child == 0:
+        left: int = s.max_insns - s.insns - s.calls
+        if left <= 0:
+            if x_running(s):
+                return -1
+            tu_diag("instruction limit reached, rip " + tu_hex(q.cpu.rip))
+            return 124
+        if q.need_step:
+            # Others are waiting too.
+            if steps >= 64:
+                return -1
+            steps += 1
+            q.need_step = False
+            s.progressed = True
+            result: int = x_interpret(s, q)
+            if result >= 0:
+                return result
+            if q.blocked:
+                return -1
+            if q.yielded:
+                q.yielded = False
+                return -1
+            continue
+        i: int = x_pick(s, q)
+        if i < 0:
+            return -1
+        entry: int = x_block(s.hosts[i], q)
+        # Unmasked FP exceptions are reported by the interpreter only.
+        if entry == 0 or (q.cpu.mxcsr & 8064) != 8064:
+            q.need_step = True
+            continue
+        slice: int = TU_PAR_SLICE
+        if s.crowded:
+            slice = TU_PAR_SHARE
+        s.hosts[i].capped = left < slice
+        x_dispatch(s, i, q, entry, min(left, slice))
+        return -1
+    return -1
+
+
+def x_wait(s: TuPar) -> None:
+    """Nothing to do until a slice ends, a deadline passes or a socket becomes ready."""
+    spins: int = 0
+    while spins < 200:
+        for h in s.hosts:
+            if h.busy and mem.atomic_load(h.box) == TU_BOX_DONE:
+                return
+        spins += 1
+    wait: int = 50
+    now: int = host_monotonic_ns()
+    for q in x_procs:
+        if q.zombie or q.done or q.worker >= 0:
+            continue
+        for d in [q.deadline, q.wait.deadline]:
+            if d > 0:
+                wait = min(wait, max(0, (d - now + 999999) // 1000000))
+        if q.blocked and tu_host_may_wake(q.blocked_nr):
+            wait = min(wait, 1)
+    tu_event_wait(s.done_event, wait)
+
+
+def tu_par_workers() -> int:
+    """Host threads used when the caller does not say."""
+    return max(1, min(32, tu_thread_processors() - 1))
+
+
+def tu_par_run_guest(p: TuProc, max_insns: int, workers: int) -> int:
+    """tu_run_guest with up to `workers` host threads running guest threads."""
+    tu_begin_run(p)
+    s: TuPar = TuPar(max(1, min(TU_PAR_MAX_HOSTS, workers)), max_insns)
+    tu_set_cpus(s.limit)
+    result: int = -1
+    while result < 0:
+        x_collect_done(s)
+        turn: list[TuProc] = []
+        for q in x_procs:
+            if not q.zombie and not q.done and q.worker < 0:
+                # The longest waiting first, so that no thread starves when host threads are few.
+                turn.append(q)
+                k: int = len(turn) - 1
+                while k > 0 and turn[k - 1].ran_at > q.ran_at:
+                    turn[k] = turn[k - 1]
+                    turn[k - 1] = q
+                    k -= 1
+        if len(turn) == 0 and not x_running(s):
+            result = p.exit_code
+            break
+        s.progressed = False
+        ready: int = 0
+        for q in x_procs:
+            if not q.zombie and not q.done and not q.blocked and q.vfork_child == 0:
+                ready += 1
+        s.crowded = ready > s.limit
+        tu_wake_order(turn)
+        for q in turn:
+            if q.zombie or q.gone or q.worker >= 0 or result >= 0:
+                continue
+            q.moved = False
+            tu_interrupt(q)
+            if q.vfork_child == 0:
+                result = x_advance(s, q)
+                if q.moved:
+                    s.progressed = True
+            if q.exited and result < 0:
+                if not q.gone:
+                    x_stop_all(s)
+                    tu_reap(q)
+                s.progressed = True
+        tu_end_round()
+        if result >= 0 or s.progressed:
+            continue
+        if x_running(s):
+            x_wait(s)
+        else:
+            result = tu_idle()
+    x_stop_all(s)
+    for h in s.hosts:
+        tu_box_stop(h.box)
+        if h.table != 0:
+            mem.free(h.table)
+    tu_event_close(s.done_event)
+    tu_end_run(p)
+    return result

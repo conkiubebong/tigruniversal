@@ -6,6 +6,8 @@ Fixed before parallel work. Change it only through the lead.
 - Guest threads are cooperative: all run on one host thread, preempted by instruction quantum at
   instruction (interpreter) or block (DBT) boundaries. Reason: Tigr exceptions crash across threads
   and reference counts are not atomic (CAPABILITIES.md). No multi-core speedup.
+- Opt-in exception, proposed to the lead with the `agent/threads` branch: `run --parallel` runs
+  translated code on more host threads that touch no Tigr object ([THREADS.md](THREADS.md)).
 - Owner: `tu_linux.tg`, `tu_types.tg` (clone threads, clone3 or ENOSYS, futex, tid, exit vs
   exit_group, signals per thread, scheduler).
 

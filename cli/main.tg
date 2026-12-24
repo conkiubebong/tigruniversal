@@ -21,6 +21,7 @@ from tigruniversal.tu_win import tu_win_run
 #if feature("linux-host")
 #else
 from tigruniversal.tu_ffi import TuFfi, tu_ffi_load, tu_ffi_run_guest
+from tigruniversal.tu_par import tu_par_run_guest, tu_par_workers
 #endif
 #endif
 
@@ -36,7 +37,7 @@ def tu_read_error(status: int, path: str) -> str:
 
 
 def tu_usage() -> int:
-    tu_stderr("usage: tigruniversal inspect <elf|pe|macho> [--json]\n       tigruniversal check <elf|macho|exe>\n       tigruniversal run [--engine interp|dbt] [--net] [--max-insns N] [--env K=V]... [--mount GUEST=HOST]... [--mount-rw GUEST=HOST]... [--ffi-manifest PATH] [--sandbox [--sandbox-memory MB] [--sandbox-cpu SECONDS]] <elf|macho|exe> [guest args...]\n       tigruniversal test --suite smoke --json\n")
+    tu_stderr("usage: tigruniversal inspect <elf|pe|macho> [--json]\n       tigruniversal check <elf|macho|exe>\n       tigruniversal run [--engine interp|dbt] [--parallel] [--workers N] [--net] [--max-insns N] [--env K=V]... [--mount GUEST=HOST]... [--mount-rw GUEST=HOST]... [--ffi-manifest PATH] [--sandbox [--sandbox-memory MB] [--sandbox-cpu SECONDS]] <elf|macho|exe> [guest args...]\n       tigruniversal test --suite smoke --json\n")
     return 2
 
 
@@ -157,8 +158,11 @@ def tu_mount_all(p: TuProc, mounts: list[str], writable: list[bool]) -> bool:
     return True
 
 
+# `workers` is 0 without --parallel, else the most host threads to use (-1: chosen here).
 #if feature("macos-host")
-def tu_execute(p: TuProc, manifest: str, max_insns: int) -> int:
+def tu_execute(p: TuProc, manifest: str, max_insns: int, workers: int) -> int:
+    if workers != 0:
+        tu_diag("--parallel needs a Windows host; guest threads share one host thread")
     if manifest != "":
         tu_diag("--ffi-manifest needs a Windows host")
         return 125
@@ -167,13 +171,22 @@ def tu_execute(p: TuProc, manifest: str, max_insns: int) -> int:
     return tu_run_guest(p, max_insns)
 #else
 #if feature("linux-host")
-def tu_execute(p: TuProc, manifest: str, max_insns: int) -> int:
+def tu_execute(p: TuProc, manifest: str, max_insns: int, workers: int) -> int:
+    if workers != 0:
+        tu_diag("--parallel needs a Windows host; guest threads share one host thread")
     if manifest != "":
         tu_diag("--ffi-manifest needs a Windows host")
         return 125
     return tu_run_guest(p, max_insns)
 #else
-def tu_execute(p: TuProc, manifest: str, max_insns: int) -> int:
+def tu_execute(p: TuProc, manifest: str, max_insns: int, workers: int) -> int:
+    if workers != 0:
+        if p.cpu.engine != TU_ENGINE_DBT or manifest != "":
+            tu_diag("--parallel needs --engine dbt and no --ffi-manifest")
+            return 2
+        if workers < 0:
+            workers = tu_par_workers()
+        return tu_par_run_guest(p, max_insns, workers)
     if manifest == "":
         return tu_run_guest(p, max_insns)
     # Host calls run in this process, outside any sandbox: only the listed functions are callable.
@@ -186,7 +199,7 @@ def tu_execute(p: TuProc, manifest: str, max_insns: int) -> int:
 #endif
 
 
-def tu_cmd_run(path: str, guest_args: list[str], env: list[str], mounts: list[str], writable: list[bool], max_insns: int, engine: int, execute: bool, manifest: str) -> int:
+def tu_cmd_run(path: str, guest_args: list[str], env: list[str], mounts: list[str], writable: list[bool], max_insns: int, engine: int, execute: bool, manifest: str, workers: int) -> int:
     f: TuHostFile = host_read_file(path, TU_FILE_LIMIT)
     if f.status != 0:
         tu_diag(tu_read_error(f.status, path))
@@ -213,7 +226,7 @@ def tu_cmd_run(path: str, guest_args: list[str], env: list[str], mounts: list[st
     tu_keep_image(f.data, f.size)
     code: int = 0
     if execute:
-        code = tu_execute(p, manifest, max_insns)
+        code = tu_execute(p, manifest, max_insns, workers)
     p.fs.release()
     p.m.release()
     mem.free(f.data)
@@ -238,7 +251,7 @@ def tu_main(args: list[str]) -> int:
         no_env: list[str] = []
         no_mounts: list[str] = []
         no_flags: list[bool] = []
-        return tu_cmd_run(args[2], check_args, no_env, no_mounts, no_flags, 0, TU_ENGINE_INTERP, False, "")
+        return tu_cmd_run(args[2], check_args, no_env, no_mounts, no_flags, 0, TU_ENGINE_INTERP, False, "", 0)
     if command == "run":
         i: int = 2
         max_insns: int = 9223372036854775807
@@ -253,6 +266,7 @@ def tu_main(args: list[str]) -> int:
         sandbox: bool = False
         child: str = ""
         spec: TuSandboxSpec = TuSandboxSpec()
+        workers: int = 0
         while i < n and args[i].startswith("--"):
             at: int = i
             if args[i] == "--engine" and i + 1 < n and (args[i + 1] == "interp" or args[i + 1] == "dbt"):
@@ -264,6 +278,13 @@ def tu_main(args: list[str]) -> int:
                 tu_net_allow(True)
                 spec.net = True
                 i += 1
+            elif args[i] == "--parallel":
+                if workers == 0:
+                    workers = -1
+                i += 1
+            elif args[i] == "--workers" and i + 1 < n and tu_count(args[i + 1]) > 0:
+                workers = tu_count(args[i + 1])
+                i += 2
             elif args[i] == "--max-insns" and i + 1 < n and tu_count(args[i + 1]) >= 0:
                 max_insns = tu_count(args[i + 1])
                 i += 2
@@ -322,7 +343,7 @@ def tu_main(args: list[str]) -> int:
             done: int = tu_sandbox_start(spec)
             if done >= 0:
                 return done
-        return tu_cmd_run(args[i], guest_args, env, mounts, writable, max_insns, engine, True, manifest)
+        return tu_cmd_run(args[i], guest_args, env, mounts, writable, max_insns, engine, True, manifest, workers)
     if command == "test":
         tu_diag("the test suite is run by tests\\run_tests.ps1, not by this executable")
         return 2

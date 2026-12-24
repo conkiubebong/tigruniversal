@@ -1266,7 +1266,8 @@ def x_step_cached(cpu: TuCpu, m: TuMem) -> int:
 
 # ---------------------------------------------------------------- translated execution
 
-def x_enter(j: TuJit, cpu: TuCpu, entry: int, budget: int) -> None:
+def x_load_context(j: TuJit, cpu: TuCpu, entry: int, budget: int) -> None:
+    """Fill the translator's context from `cpu`, to run the translated block at `entry`."""
     c: int = j.ctx
     f: int = 2
     if cpu.cf:
@@ -1288,8 +1289,12 @@ def x_enter(j: TuJit, cpu: TuCpu, entry: int, budget: int) -> None:
     mem.write_u64(c + J_MXCSR, cpu.mxcsr & 65535)
     mem.write_u64(c + J_FS, cpu.fs_base)
     mem.write_u64(c + J_GS, cpu.gs_base)
-    x_jit_invoke(j.enter, c)
-    f = mem.read_u16(c + J_FLAGS)
+
+
+def x_save_context(j: TuJit, cpu: TuCpu) -> None:
+    """Take flags, rip and MXCSR back from the context."""
+    c: int = j.ctx
+    f: int = mem.read_u16(c + J_FLAGS)
     cpu.of = (f & 1) != 0
     cpu.cf = (f & 256) != 0
     cpu.pf = (f & 1024) != 0
@@ -1298,6 +1303,12 @@ def x_enter(j: TuJit, cpu: TuCpu, entry: int, budget: int) -> None:
     cpu.sf = (f & 32768) != 0
     cpu.rip = mem.read_i64(c + J_RIP)
     cpu.mxcsr = mem.read_u32(c + J_MXCSR)
+
+
+def x_enter(j: TuJit, cpu: TuCpu, entry: int, budget: int) -> None:
+    x_load_context(j, cpu, entry, budget)
+    x_jit_invoke(j.enter, j.ctx)
+    x_save_context(j, cpu)
 
 
 def x_run_dbt(cpu: TuCpu, m: TuMem, max_insns: int) -> int:

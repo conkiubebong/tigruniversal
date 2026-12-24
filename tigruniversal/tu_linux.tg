@@ -128,6 +128,11 @@ class TuProc:
     futex_woken: bool
     yielded: bool
     wait: TuWait
+    # tu_par: the host thread running this one (-1 none), an instruction waiting for the
+    # interpreter, and when it was last given a host thread.
+    worker: int
+    need_step: bool
+    ran_at: int
 
     def __init__(self) -> None:
         self.cpu = TuCpu()
@@ -186,6 +191,9 @@ class TuProc:
         self.futex_woken = False
         self.yielded = False
         self.wait = TuWait()
+        self.worker = -1
+        self.need_step = False
+        self.ran_at = 0
 
 
 # The threads of the running guest, the first one being the command line program's leader.
@@ -199,6 +207,13 @@ x_calls: int = 0
 # The image of the command line program, for /proc/self/exe.
 x_image: int = 0
 x_image_size: int = 0
+# Processors sched_getaffinity reports: the host threads guest threads run on.
+x_cpus: int = 1
+
+
+def tu_set_cpus(count: int) -> None:
+    global x_cpus
+    x_cpus = count
 
 
 def tu_keep_image(data: int, size: int) -> None:
@@ -2036,10 +2051,10 @@ def tu_sys_limits(p: TuProc, nr: int, a0: int, a1: int, a2: int, a3: int) -> int
             return -TU_EFAULT
         return 0
     if nr == 204:
-        # sched_getaffinity: one processor.
+        # sched_getaffinity: x_cpus processors (at most 62).
         if a1 < 8:
             return -TU_EINVAL
-        if not tu_put(p.m, a2, 8, 1):
+        if not tu_put(p.m, a2, 8, (1 << x_cpus) - 1):
             return -TU_EFAULT
         return 8
     # prctl: PR_SET_NAME 15, PR_GET_NAME 16.
@@ -2387,6 +2402,38 @@ def tu_fault_exit(p: TuProc, sig: int, status: int) -> int:
     return -1
 
 
+def tu_cpu_fault(p: TuProc, code: int) -> int:
+    """A stop code of the CPU engine other than a system call: the guest's handler takes it, or it
+    ends the process. Returns the exit code of the whole run, or -1 to go on."""
+    global x_calls
+    fatal: int = -1
+    if code == TU_FAULT_PAGE:
+        # SEGV_MAPERR 1, SEGV_ACCERR 2.
+        reason: int = 1
+        if p.m.find(p.cpu.fault_addr) >= 0:
+            reason = 2
+        x_calls += 1
+        if not tu_fault_signal(p, TU_SIGSEGV, reason, p.cpu.fault_addr):
+            tu_diag("page fault at " + tu_hex(p.cpu.fault_addr) + ", rip " + tu_hex(p.cpu.rip))
+            fatal = tu_fault_exit(p, TU_SIGSEGV, 139)
+    elif code == TU_FAULT_GP:
+        x_calls += 1
+        # SI_KERNEL.
+        if not tu_fault_signal(p, TU_SIGSEGV, 128, 0):
+            tu_diag("general protection fault, rip " + tu_hex(p.cpu.rip))
+            fatal = tu_fault_exit(p, TU_SIGSEGV, 139)
+    elif code == TU_FAULT_UNDEF:
+        tu_diag("unsupported instruction at " + tu_hex(p.cpu.rip) + ": " + p.cpu.fault_info)
+        fatal = tu_fault_exit(p, TU_SIGILL, 132)
+    elif code == TU_FAULT_DIVIDE:
+        x_calls += 1
+        # FPE_INTDIV.
+        if not tu_fault_signal(p, TU_SIGFPE, 1, p.cpu.rip):
+            tu_diag("divide error, rip " + tu_hex(p.cpu.rip))
+            fatal = tu_fault_exit(p, TU_SIGFPE, 136)
+    return fatal
+
+
 def tu_turn(p: TuProc, max_insns: int) -> int:
     """Run `p` for one quantum; -1 to go on, else the exit code of the whole run."""
     global x_insns, x_calls
@@ -2413,7 +2460,6 @@ def tu_turn(p: TuProc, max_insns: int) -> int:
         done: int = p.cpu.insns - before
         x_insns += done
         used += done
-        fatal: int = -1
         if code == TU_SYSCALL:
             used += 1
             p.syscalls += 1
@@ -2427,32 +2473,10 @@ def tu_turn(p: TuProc, max_insns: int) -> int:
             if p.yielded:
                 p.yielded = False
                 return -1
-        elif code == TU_FAULT_PAGE:
-            # SEGV_MAPERR 1, SEGV_ACCERR 2.
-            reason: int = 1
-            if p.m.find(p.cpu.fault_addr) >= 0:
-                reason = 2
-            x_calls += 1
-            if not tu_fault_signal(p, TU_SIGSEGV, reason, p.cpu.fault_addr):
-                tu_diag("page fault at " + tu_hex(p.cpu.fault_addr) + ", rip " + tu_hex(p.cpu.rip))
-                fatal = tu_fault_exit(p, TU_SIGSEGV, 139)
-        elif code == TU_FAULT_GP:
-            x_calls += 1
-            # SI_KERNEL.
-            if not tu_fault_signal(p, TU_SIGSEGV, 128, 0):
-                tu_diag("general protection fault, rip " + tu_hex(p.cpu.rip))
-                fatal = tu_fault_exit(p, TU_SIGSEGV, 139)
-        elif code == TU_FAULT_UNDEF:
-            tu_diag("unsupported instruction at " + tu_hex(p.cpu.rip) + ": " + p.cpu.fault_info)
-            fatal = tu_fault_exit(p, TU_SIGILL, 132)
-        elif code == TU_FAULT_DIVIDE:
-            x_calls += 1
-            # FPE_INTDIV.
-            if not tu_fault_signal(p, TU_SIGFPE, 1, p.cpu.rip):
-                tu_diag("divide error, rip " + tu_hex(p.cpu.rip))
-                fatal = tu_fault_exit(p, TU_SIGFPE, 136)
-        if fatal >= 0:
-            return fatal
+        else:
+            fatal: int = tu_cpu_fault(p, code)
+            if fatal >= 0:
+                return fatal
     return -1
 
 
@@ -2482,9 +2506,39 @@ def tu_wake_order(turn: list[TuProc]) -> None:
         i += 1
 
 
-def tu_run_guest(p: TuProc, max_insns: int) -> int:
-    """Run `p` and the processes it starts until all have exited, or a fault or the instruction
-    limit ends the run; returns the CLI exit code (that of `p`)."""
+def tu_idle() -> int:
+    """Every thread waits: for time, for the host's input or sockets, or forever. Waits, and
+    returns -1, or the exit code when nothing can ever wake the guest."""
+    global x_stdin_now
+    wake: int = 0
+    wants: bool = False
+    external: bool = False
+    for q in x_procs:
+        if q.zombie or q.done:
+            continue
+        for d in [q.deadline, q.wait.deadline]:
+            if d > 0 and (wake == 0 or d < wake):
+                wake = d
+        if q.wants_stdin:
+            wants = True
+        if q.blocked and tu_host_may_wake(q.blocked_nr):
+            external = True
+    if wake > 0:
+        left: int = wake - host_monotonic_ns()
+        if left > 0:
+            ms: int = min(50, (left + 999999) // 1000000)
+            if not (external and tu_net_idle(ms)):
+                host_sleep_ms(ms)
+    elif wants:
+        x_stdin_now = True
+    elif not (external and tu_net_idle(50)):
+        tu_diag("every thread is blocked; stopping")
+        return 124
+    return -1
+
+
+def tu_begin_run(p: TuProc) -> None:
+    """Make `p` the only thread, of the first process."""
     global x_next_pid, x_stdin_now, x_insns, x_calls
     # Changed in place: the compiler never frees the old value of a reassigned global list.
     tu_clear_procs()
@@ -2494,6 +2548,26 @@ def tu_run_guest(p: TuProc, max_insns: int) -> int:
     x_stdin_now = False
     x_insns = 0
     x_calls = 0
+
+
+def tu_end_round() -> None:
+    """The host's input was offered for one round."""
+    global x_stdin_now
+    x_stdin_now = False
+
+
+def tu_end_run(p: TuProc) -> None:
+    """Release whatever is left when a run ends early."""
+    for q in x_procs:
+        if q.pid != p.pid and q.tid == q.pid and not q.zombie:
+            q.fs.release()
+    tu_clear_procs()
+
+
+def tu_run_guest(p: TuProc, max_insns: int) -> int:
+    """Run `p` and the processes it starts until all have exited, or a fault or the instruction
+    limit ends the run; returns the CLI exit code (that of `p`)."""
+    tu_begin_run(p)
     result: int = -1
     while result < 0:
         turn: list[TuProc] = []
@@ -2518,37 +2592,9 @@ def tu_run_guest(p: TuProc, max_insns: int) -> int:
                 if not q.gone:
                     tu_reap(q)
                 progressed = True
-        x_stdin_now = False
+        tu_end_round()
         if result >= 0 or progressed:
             continue
-        # Everything waits: for time, for the host's input or sockets, or forever.
-        wake: int = 0
-        wants: bool = False
-        external: bool = False
-        for q in x_procs:
-            if q.zombie or q.done:
-                continue
-            for d in [q.deadline, q.wait.deadline]:
-                if d > 0 and (wake == 0 or d < wake):
-                    wake = d
-            if q.wants_stdin:
-                wants = True
-            if q.blocked and tu_host_may_wake(q.blocked_nr):
-                external = True
-        if wake > 0:
-            left: int = wake - host_monotonic_ns()
-            if left > 0:
-                ms: int = min(50, (left + 999999) // 1000000)
-                if not (external and tu_net_idle(ms)):
-                    host_sleep_ms(ms)
-        elif wants:
-            x_stdin_now = True
-        elif not (external and tu_net_idle(50)):
-            tu_diag("every thread is blocked; stopping")
-            result = 124
-    # Whatever is left when a run ends early.
-    for q in x_procs:
-        if q.pid != p.pid and q.tid == q.pid and not q.zombie:
-            q.fs.release()
-    tu_clear_procs()
+        result = tu_idle()
+    tu_end_run(p)
     return result

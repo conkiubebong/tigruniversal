@@ -1,0 +1,55 @@
+import mem
+
+# The pattern --parallel relies on: threads that touch only ints and raw memory (no Tigr object, no
+# global, no allocation) while the program thread allocates, frees and raises. Expect mismatches 0.
+
+
+@callback("C")
+def worker(box: int) -> int:
+    i: int = 0
+    wrong: int = 0
+    while i < 50000000:
+        mem.write_u64(box + 16, i)
+        if mem.read_i64(box + 16) != i:
+            wrong += 1
+        i += 1
+    mem.atomic_add(box, 1)
+    mem.atomic_add(box + 8, wrong)
+    return 0
+
+
+def churn(i: int) -> int:
+    xs: list[str] = [str(i), "x" + str(i)]
+    if i % 3 == 0:
+        raise ValueError(xs[1])
+    return len(xs[0])
+
+
+boxes: list[int] = []
+handles: list[int] = []
+n: int = 0
+while n < 8:
+    box: int = mem.alloc(64)
+    boxes.append(box)
+    handles.append(mem.thread_create(callback_address(worker), box))
+    n += 1
+caught: int = 0
+i: int = 0
+done: int = 0
+while done < 8:
+    try:
+        churn(i)
+    except ValueError:
+        caught += 1
+    i += 1
+    if i % 1000 == 0:
+        done = 0
+        for b in boxes:
+            done += mem.atomic_load(b)
+mismatches: int = 0
+n = 0
+while n < 8:
+    mem.thread_join(handles[n])
+    mismatches += mem.atomic_load(boxes[n] + 8)
+    n += 1
+print("mismatches", mismatches, "program thread iterations", i > 1000, caught > 0)
