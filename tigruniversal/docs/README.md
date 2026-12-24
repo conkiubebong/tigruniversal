@@ -38,7 +38,7 @@ Check that the file exists before `fs.read_bytes`: a missing file traps.
 ## Command line
 ```
 daomai build cli\main.tg -o tigruniversal.exe --path . --release
-tigruniversal run [--engine dbt] [--mount GUEST=HOST] [--mount-rw GUEST=HOST] [--net] app.elf [args...]
+tigruniversal run [--engine dbt] [--parallel] [--workers N] [--mount GUEST=HOST] [--mount-rw GUEST=HOST] [--net] app.elf [args...]
 tigruniversal inspect file [--json]
 ```
 Dynamic programs need their loader and libraries inside a mounted tree. No host file is visible unless mounted.
@@ -46,7 +46,7 @@ Dynamic programs need their loader and libraries inside a mounted tree. No host 
 
 ## Limits
 - Not a security sandbox: run trusted programs only.
-- Guest threads take turns on one host thread: no multi-core speedup.
+- Guest threads take turns on one host thread, so no multi-core speedup, unless `--parallel` (opt-in; Windows x64 and `--engine dbt` only, see [THREADS.md](THREADS.md)).
 - `--net` gives the guest the whole network of the host, not only loopback. Without it `socket()` fails.
 - No AF_UNIX path sockets, netlink, raw sockets or PI futexes; `clone3` is not implemented.
 - The default interpreter is slow for CPU-heavy programs; `--engine dbt` is faster (Windows only).
@@ -64,6 +64,7 @@ Dynamic programs need their loader and libraries inside a mounted tree. No host 
 | [PORTING.md](PORTING.md) | Linux host |
 | [SANDBOX.md](SANDBOX.md) | MCP worker sandbox and its gaps |
 | [THREADS_NET.md](THREADS_NET.md) | Guest threads and sockets |
+| [THREADS.md](THREADS.md) | Guest threads on several host threads |
 | [FFI.md](FFI.md) | Guest to host calls |
 | [FORMATS.md](FORMATS.md) | PE and Mach-O loaders |
 | [FUZZ.md](FUZZ.md) | Fuzzing and findings |
