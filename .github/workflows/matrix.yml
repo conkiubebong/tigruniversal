@@ -203,6 +203,9 @@ jobs:
       - name: Guest programs against native Linux
         if: always()
         shell: bash
+        env:
+          # fp-x87 in software takes about two minutes on the ARM64 runner.
+          GUEST_LIMIT: ${{ matrix.host == 'android-arm64' && '600' || '120' }}
         run: |
           tar -xf guests.tar
           exe=out/${{ matrix.host }}/tigruniversal

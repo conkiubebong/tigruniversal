@@ -36,7 +36,8 @@ Linux (test oracle only), guest programs as in `tests/run_cross_guests.sh`:
 | glibc guests | 39/39 | `fp-x87` 40 min |
 
 Emulated software floating point is slow. On the ARM64 CI runner (run 51597151645) all 17 unit
-tests and all 39 guests of each libc passed within the limits.
+tests and all 39 guests of each libc passed. `fp-x87` is close to 120 s there and exceeded it in a
+later run, so CI allows 600 s per program on this host.
 
 ## Linux ARM64
 

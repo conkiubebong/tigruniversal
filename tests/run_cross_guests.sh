@@ -11,7 +11,8 @@
 set -u
 mode=$1
 dir=$2
-limit() { perl -e 'alarm 120; exec @ARGV' "$@"; }
+# Seconds allowed for one program; a host that emulates floating point in software needs more.
+limit() { perl -e 'alarm shift; exec @ARGV' "${GUEST_LIMIT:-120}" "$@"; }
 
 if [ "$mode" = record ]; then
   for libc in musl glibc; do
