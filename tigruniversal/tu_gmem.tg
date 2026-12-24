@@ -47,6 +47,8 @@ class TuMem:
     used: int
     faulted: bool
     fault_addr: int
+    # Changes with every mapping change (tu_par keeps translations and TLBs by it).
+    gen: int
 
     def __init__(self) -> None:
         self.regions = []
@@ -56,6 +58,7 @@ class TuMem:
         self.used = 0
         self.faulted = False
         self.fault_addr = 0
+        self.gen = 0
 
     def position(self, addr: int) -> int:
         """First position in `keys` whose base is at most `addr` (len(keys) if none)."""
@@ -98,6 +101,7 @@ class TuMem:
         self.keys[k] = base
         self.slots[k] = len(self.regions)
         self.regions.append(TuRegion(base, size, prot, host))
+        self.gen += 1
 
     def drop_at(self, k: int) -> None:
         """Forget the region at position `k` of `keys` (its host block is the caller's business)."""
@@ -113,6 +117,7 @@ class TuMem:
         if slot < len(self.regions):
             self.slots[self.position(moved.base)] = slot
             self.regions[slot] = moved
+        self.gen += 1
 
     def valid_range(self, addr: int, size: int) -> bool:
         if size <= 0 or size > TU_MEM_LIMIT or addr < TU_ADDR_MIN:
@@ -345,6 +350,7 @@ class TuMem:
         self.keys = []
         self.slots = []
         self.used = 0
+        self.gen += 1
 
 # ------------------------------------------------- guest memory for syscalls ---
 # Range checked access on behalf of the kernel side; False / 0 means -EFAULT, never a fault.
