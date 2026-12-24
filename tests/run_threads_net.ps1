@@ -12,7 +12,9 @@ param(
     [string]$OutDir,
     [int]$CaseTimeoutSec = 120,
     [switch]$Native,
-    [int]$Repeat = 1
+    [int]$Repeat = 1,
+    # Every run of the runtime gets --sandbox; what the guests see must not change.
+    [switch]$Sandbox
 )
 $ErrorActionPreference = 'Stop'
 $root = Split-Path $PSScriptRoot -Parent
@@ -161,6 +163,7 @@ foreach ($case in $cases) {
     $want = if ($case.expect) { [Text.Encoding]::UTF8.GetBytes($case.expect) } else { $oracle.out }
     $wantCode = if ($case.expect) { 0 } else { $oracle.code }
     $options = @('run', '--engine', $Engine)
+    if ($Sandbox) { $options += '--sandbox' }
     if ($case.net) { $options += '--net' }
     if ($case.options) { $options += $case.options }
     $arguments = @(); if ($case.args) { $arguments = @($case.args) }
