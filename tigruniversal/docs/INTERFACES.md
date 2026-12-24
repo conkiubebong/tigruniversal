@@ -51,8 +51,10 @@ daomai build cli\main.tg -o work\bin\tigruniversal.exe --path . --release
 - Trả host: MXCSR và control word x87 được khôi phục, stack x87 rỗng (Win64/SysV).
 - Exception FP **unmasked** không giao cho guest: stub luôn mask trên host; nếu lệnh bật cờ mà guest đã unmask thì dừng `TU_FAULT_UNDEF` kèm lý do, trạng thái không đổi. Ngoại lệ biên: underflow unmasked với kết quả tiny chính xác không bị phát hiện ở SSE.
 - Phần phụ thuộc host chỉ ở `tu_fp_host.tg`: cấp/bảo vệ trang (`mem.map/protect`) và cách vào stub (Win64 nhận scratch ở RCX; host SysV thêm `mov rcx, rdi`). Chỉ host x86-64; ARM64 cần cách khác.
-- `CPUID` (`tu_fp_cpuid.tg`) chỉ báo tính năng đã có: FPU, TSC, CX8, CMOV, CLFSH, MMX, FXSR, SSE, SSE2, CX16, POPCNT, LAHF, LZCNT, SYSCALL, NX, LM. Không SSE3+, AVX, XSAVE. `TU_HWCAP` = EDX lá 1 (dùng cho `AT_HWCAP`). `RDTSC` dựa trên số lệnh đã chạy (đơn điệu, tất định).
-- Cho ABI: `TuCpu.copy_fp(other)` khi tạo thread; `x_fxsave/x_fxrstor(cpu, m, addr)` (`tu_fp_x87.tg`) cho fpstate của signal frame.
+- `CPUID` (`tu_fp_cpuid.tg`) chỉ báo tính năng đã có: mức x86-64-v3 (SSE3, SSSE3, SSE4.1/4.2, POPCNT, MOVBE, XSAVE/OSXSAVE, AVX, F16C, FMA, AVX2, BMI1/2, LZCNT), XCR0 = 7, vùng XSAVE chuẩn 832 byte. Không AVX-512, AES, PCLMULQDQ, RDRAND, XSAVEOPT/XSAVEC. `TU_HWCAP` = EDX lá 1 (dùng cho `AT_HWCAP`). `RDTSC` dựa trên số lệnh đã chạy (đơn điệu, tất định).
+- SSE3 trở lên (`tu_sse4`, `tu_avx`, `tu_bmi`): phép số nguyên tính bằng Tigr; phép FP của VEX chạy từng làn 128 bit qua stub SSE cũ; FMA, ROUND, so sánh, F16C tính bằng phần mềm. Interpreter vì vậy không đòi AVX ở host. `TuCpu.ymm_hi` giữ bit 255:128; SSE cũ giữ nguyên, VEX.128 xoá.
+- `dbt` (`tu_jit_vex`): lệnh VEX trong danh sách được chạy đúng lệnh đó trên host có AVX2/FMA/BMI2; mã hoá khác (kể cả sai) để interpreter xử lý.
+- Cho ABI: `TuCpu.copy_fp(other)` khi tạo thread; `x_fxsave/x_fxrstor(cpu, m, addr)` (`tu_fp_x87.tg`) cho phần FXSAVE của signal frame; signal frame theo bố cục XSAVE của kernel (magic1 ở 464, header ở 512, nửa trên YMM ở 576).
 
 ## Host layer (ADR, Loader/ABI)
 **Quyết định.** Mọi lời gọi HĐH host đi qua một lớp: `tu_host.tg` (mặt tiền, chọn backend) → `tu_host_windows.tg` (nơi duy nhất có `@extern` của runtime); hằng số và kiểu trung lập ở `tu_host_api.tg`. Port HĐH khác = thêm `tu_host_<os>.tg` cùng chữ ký và đổi một dòng import (kiểu `tigr_fs`: mỗi nền tảng một module). Hiện chỉ có Windows x64, không có stub.

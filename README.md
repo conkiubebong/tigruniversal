@@ -13,10 +13,10 @@ Download from the [latest release](https://github.com/conkiubebong/tigruniversal
 Build: `daomai build cli\main.tg -o tigruniversal.exe --path . --release` (DaoMai 0.2.36 or later; macOS ARM64 needs 0.2.39). Library: `daomai install tigruniversal`. License: MIT or Apache-2.0, at your option ([tigruniversal/](tigruniversal/)).
 
 ## Status (2026-12-24, DaoMai 0.2.39)
-- Works: static and dynamic Linux x64 programs (musl and glibc), BusyBox and its shell, fork/execve/pipes, files through explicit mounts, SSE2 and x87. Interpreter by default; `--engine dbt` translates blocks and is much faster.
+- Works: static and dynamic Linux x64 programs (musl and glibc), BusyBox and its shell, fork/execve/pipes, files through explicit mounts, x87, SSE through SSE4.2, AVX, AVX2, FMA, F16C and BMI1/2 (the x86-64-v3 set; CPUID reports no AVX-512, AES or carry-less multiply). Interpreter by default; `--engine dbt` translates blocks and is much faster (AVX and BMI instructions only when the host CPU has AVX2, FMA and BMI2; otherwise they are interpreted).
 - Also: opt-in FFI to listed Windows DLL functions, and `inspect` for PE and Mach-O (those programs do not run).
 - Threads and sockets: pthread programs run, but all guest threads share one host thread (no multi-core speedup). TCP and UDP over IPv4/IPv6, epoll, select, eventfd and socketpair; networking is off unless `run --net`.
-- Not yet: SSE3/AVX (so programs built for x86-64-v3 do not run), running Windows or macOS programs, Linux ARM64 and Android hosts.
+- Not yet: running Windows or macOS programs, Linux ARM64 and Android hosts.
 - Linux and macOS hosts run the interpreter only, without FFI or the MCP server ([tigruniversal/docs/PORTING.md](tigruniversal/docs/PORTING.md)). What each host passes: [tigruniversal/docs/CROSS_MATRIX.md](tigruniversal/docs/CROSS_MATRIX.md).
 - Only the MCP worker is sandboxed ([tigruniversal/docs/SANDBOX.md](tigruniversal/docs/SANDBOX.md)); the command line tool is not. Run trusted programs only.
 - Build and test: [tigruniversal/docs/TESTING.md](tigruniversal/docs/TESTING.md). Design: [tigruniversal/docs/INTERFACES.md](tigruniversal/docs/INTERFACES.md).

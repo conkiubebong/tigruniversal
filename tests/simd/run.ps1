@@ -1,7 +1,8 @@
 param(
     [string]$Exe = 'work\bin\tigruniversal.exe',
     [string]$Engine = 'interp',
-    [string]$Only = '*'
+    [string]$Only = '*',
+    [switch]$SoftFp          # -Exe is a --features softfp build: skip the RCP/RSQRT approximations
 )
 # Build the x86-64-v2/v3 guests in WSL (the hardware oracle, needs an AVX2/FMA/BMI2 CPU), run each
 # natively and under TigrUniversal and compare the output exactly. Exit 0 = all equal, 3 = SKIP.
@@ -35,6 +36,13 @@ foreach ($c in $cases) {
     $sec = (Measure-Command { cmd /c "$Exe run --engine $Engine $base > $base.tu 2> $base.err" }).TotalSeconds
     $code = $LASTEXITCODE
     $same = (Get-FileHash "$base.native").Hash -eq (Get-FileHash "$base.tu").Hash
+    if ($SoftFp -and -not $same) {
+        # tu_soft_float returns correctly rounded values where the CPU returns a table approximation
+        $approx = 'rcp|rsqrt|^1 5[23] '
+        $want = @(Get-Content "$base.native") -notmatch $approx
+        $got = @(Get-Content "$base.tu") -notmatch $approx
+        $same = ($want -join '|') -ceq ($got -join '|')
+    }
     $lines = (Get-Content "$base.native").Count
     if ($same -and $code -eq 0) {
         "PASS {0} ({1} lines, {2:N1} s)" -f $c.id, $lines, $sec

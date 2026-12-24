@@ -59,6 +59,11 @@ foreach ($name in 'sse', 'vec', 'libc', 'misc', 'x87') {
         $match = @($out | Where-Object { $_ -match ': MATCH ' }).Count
         Show-Result "fp $name $engine" ($match -eq $levels.Count) "$match/$($levels.Count) MATCH"
     }}
+foreach ($engine in 'interp', 'dbt') {     # x86-64-v2/v3; needs an AVX2 oracle (exit 3 = SKIP)
+    $out = & powershell -NoProfile -ExecutionPolicy Bypass -File tests\simd\run.ps1 -Engine $engine 2>$null
+    Show-Result "simd $engine" ($LASTEXITCODE -eq 0 -or $LASTEXITCODE -eq 3) ($out | Select-Object -Last 1)
+    if ($LASTEXITCODE -eq 1) { $out | Where-Object { $_ -match 'FAIL' } | Select-Object -First 15 }
+}
 $out = & .\work\bin\test_mcp.exe work\bin\tigruniversal-mcp.exe work\bin\test_mcp_stubworker.exe
 Show-Result 'mcp' ($LASTEXITCODE -eq 0) ($out | Select-Object -Last 1)
 

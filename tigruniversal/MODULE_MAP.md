@@ -12,7 +12,7 @@
 | Parse and map PE32+ and Mach-O 64 files | `tu_pe_parse`, `tu_macho_parse` | `tu_pe*.tg`, `tu_macho*.tg` |
 | Run a loaded process (exit code of the guest) | `tu_run_guest` | `tu_linux.tg` |
 | Parse ELF64 headers and segments | `tu_elf_parse`, `TuElf` | `tu_elf64.tg` |
-| Execute x86-64 instructions (integer, MMX, SSE, SSE2, x87) | `tu_step`, `tu_run`, `TuCpu` | `tu_interp.tg` |
+| Execute x86-64 instructions (integer, x87, MMX, SSE to SSE4.2, AVX, AVX2, FMA, F16C, BMI1/2) | `tu_step`, `tu_run`, `TuCpu` | `tu_interp.tg` |
 | Guest address space with page permissions | `TuMem` | `tu_gmem.tg` |
 
 ## Internal files
@@ -20,7 +20,10 @@
 |---|---|
 | `tu_types.tg` | CPU state, stop codes, permissions |
 | `tu_decode.tg` | instruction decoder |
-| `tu_fp_*.tg` | FP/SIMD/x87, cpuid; `tu_fp_host.tg` is the only host-ABI dependent part |
+| `tu_fp_*.tg` | FP/SIMD/x87, cpuid, XSAVE/XRSTOR; `tu_fp_host.tg` is the only host-ABI dependent part |
+| `tu_sse4.tg`, `tu_avx.tg`, `tu_bmi.tg` | SSE3 to SSE4.2; the VEX encodings (AVX, AVX2, FMA, F16C); BMI1/BMI2 |
+| `tu_simd.tg`, `tu_str42.tg`, `tu_soft_v3.tg`, `tu_vec.tg` | vector lane operations, PCMPxSTRx, software FMA/rounding/half floats, vector operand staging |
+| `tu_jit_vex.tg` | VEX and bit-count instructions in the block translator |
 | `tu_soft*.tg` | the same instructions computed in software (`--features softfp`, for non-x64 hosts) |
 | `tu_host.tg`, `tu_host_api.tg`, `tu_gmem_pages.tg` | OS-neutral interface; they select a backend |
 | `windows/`, `linux/`, `macos/` | the files with OS calls |
@@ -29,4 +32,4 @@
 None besides the Tigr compiler built-ins.
 
 ## Not supported
-Parallel execution of guest threads (they share one host thread), AF_UNIX path sockets, SSE3 and later, AVX, running PE or Mach-O programs, Linux ARM64 and Android hosts. The Linux x64 host works only in `--debug` builds. The native macOS ARM64 host needs DaoMai 0.2.39 or later. Linux and macOS hosts have no `dbt`, FFI or MCP server.
+Parallel execution of guest threads (they share one host thread), AF_UNIX path sockets, AVX-512, AES, PCLMULQDQ, SHA, GFNI, running PE or Mach-O programs, Linux ARM64 and Android hosts. The Linux x64 host works only in `--debug` builds. The native macOS ARM64 host needs DaoMai 0.2.39 or later. Linux and macOS hosts have no `dbt`, FFI or MCP server.
