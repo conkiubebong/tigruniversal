@@ -1,9 +1,13 @@
 """The libc functions of the linux backends, bound to Android's Bionic (feature "android-host").
 
 Import through `tigruniversal/linux/`, not directly. Names and signatures are those the linux
-modules declare for glibc; only the library differs, plus `__errno` for `__errno_location` and
-`realpath` for `canonicalize_file_name`. The newest symbols (`statx`, `renameat2`) need API 30.
+modules declare for glibc. AArch64 only (`struct stat` below).
+
+Every imported symbol exists from API 28 (`getrandom`). `statx` and `renameat2` came with API 30,
+and a missing symbol stops the program at load, so both are provided here instead.
 """
+import mem
+
 # ----------------------------------------------------- tu_host_linux, tu_pages_linux ---
 @extern("C", dll="libc.so", name="read")
 def libc_read(fd: i32, buffer: int, count: int) -> int:
@@ -25,9 +29,34 @@ def libc_close(fd: i32) -> i32:
 def libc_lseek(fd: i32, offset: int, whence: i32) -> int:
     pass
 
-@extern("C", dll="libc.so", name="statx")
-def libc_statx(dirfd: i32, path: list[u8], flags: i32, mask: u32, out: int) -> i32:
+@extern("C", dll="libc.so", name="fstatat")
+def libc_fstatat(dirfd: i32, path: list[u8], out: int, flags: i32) -> i32:
     pass
+
+
+def libc_statx(dirfd: i32, path: list[u8], flags: i32, mask: u32, out: int) -> i32:
+    """statx through fstatat: fills the fields of struct statx that tu_host_linux reads."""
+    # AArch64 struct stat: dev 0, ino 8, mode 16, nlink 20, size 48, atime 72, mtime 88, ctime 104.
+    info: int = mem.alloc(128)
+    status: i32 = libc_fstatat(dirfd, path, info, flags)
+    if int(status) == 0:
+        mem.fill(out, 0, 256)
+        mem.write_u32(out + 16, mem.read_u32(info + 20))
+        mem.write_u16(out + 28, mem.read_u32(info + 16) & 65535)
+        mem.write_u64(out + 32, mem.read_u64(info + 8))
+        mem.write_u64(out + 40, mem.read_u64(info + 48))
+        # atime, ctime, mtime: seconds and nanoseconds.
+        mem.write_u64(out + 64, mem.read_u64(info + 72))
+        mem.write_u32(out + 72, mem.read_u32(info + 80))
+        mem.write_u64(out + 96, mem.read_u64(info + 104))
+        mem.write_u32(out + 104, mem.read_u32(info + 112))
+        mem.write_u64(out + 112, mem.read_u64(info + 88))
+        mem.write_u32(out + 120, mem.read_u32(info + 96))
+        device: int = mem.read_u64(info)
+        mem.write_u32(out + 136, ((device >> 8) & 4095) | ((device >> 32) & 4294963200))
+        mem.write_u32(out + 140, (device & 255) | ((device >> 12) & 4294967040))
+    mem.free(info)
+    return status
 
 @extern("C", dll="libc.so", name="isatty")
 def libc_isatty(fd: i32) -> i32:
@@ -123,9 +152,11 @@ def libc_unlinkat(dirfd: i32, name: list[u8], flags: i32) -> i32:
 def libc_renameat(from_fd: i32, from_name: list[u8], to_fd: i32, to_name: list[u8]) -> i32:
     pass
 
-@extern("C", dll="libc.so", name="renameat2")
 def libc_renameat2(from_fd: i32, from_name: list[u8], to_fd: i32, to_name: list[u8], flags: u32) -> i32:
-    pass
+    """Fails with EINVAL, as a file system without the flag does: the caller then checks for the
+    target and renames. Unlike renameat2 that is not atomic against other processes."""
+    mem.write_i32(libc_errno_location(), 22)
+    return i32(-1)
 
 
 # ------------------------------------------------------------------- tu_sock_linux ---
