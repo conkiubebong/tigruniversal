@@ -1,0 +1,24 @@
+"""`run --sandbox`: the host's confinement (tigruniversal/docs/SANDBOX.md).
+
+tu_sandbox_start(spec) returns -1 when this process is now confined and the run goes on in it
+(Linux, macOS), or the exit status of the run (Windows runs it in a confined child; 125 on any
+host means it could not be confined and nothing ran). It must be called before anything of the
+program is read. tu_sandbox_child is what the Windows child calls first.
+"""
+#if feature("macos-host")
+from tigruniversal.macos.tu_sandbox_macos import tu_sandbox_start
+
+
+def tu_sandbox_child(link: str) -> str:
+    return "sandbox unavailable: --sandbox-child is only used on Windows"
+#else
+#if feature("linux-host")
+from tigruniversal.linux.tu_sandbox_linux import tu_sandbox_start
+
+
+def tu_sandbox_child(link: str) -> str:
+    return "sandbox unavailable: --sandbox-child is only used on Windows"
+#else
+from tigruniversal.windows.tu_sandbox_launch import tu_sandbox_start, tu_sandbox_child
+#endif
+#endif

@@ -1,0 +1,362 @@
+"""`run --sandbox` on Linux x64: this process confines itself before it reads the program.
+
+Landlock limits files to the mounts (and the program file, read only); a seccomp allow list
+removes process creation, the network (unless asked for), terminal injection and everything
+else the runtime does not call; rlimits bound memory and processor time. Anything that cannot
+be set up refuses the run. What is and is not covered: tigruniversal/docs/SANDBOX.md.
+"""
+
+import mem
+
+from tigruniversal.tu_sandbox_api import TuSandboxSpec
+from tigruniversal.tu_host_api import TuHostRoot, TuHostDirent
+from tigruniversal.linux.tu_host_linux import host_fs_root, host_fs_list, host_stream_write
+
+@extern("C", dll="libc.so.6", name="syscall")
+def tu_slx_syscall(number: int, a: int, b: int, c: int, d: int, e: int) -> int:
+    pass
+
+@extern("C", dll="libc.so.6", name="__errno_location")
+def libc_errno_location() -> int:
+    pass
+
+TU_SLX_ALLOW: int = 2147418112
+TU_SLX_KILL: int = 2147483648
+TU_SLX_EPERM: int = 327681
+TU_SLX_ENOSYS: int = 327718
+
+
+def _call(number: int, a: int, b: int, c: int) -> int:
+    return tu_slx_syscall(number, a, b, c, 0, 0)
+
+
+def _failed(what: str) -> str:
+    return "sandbox unavailable: " + what + " (error " + str(mem.read_i32(libc_errno_location())) + ")"
+
+
+def _text(value: str) -> int:
+    """A NUL terminated copy of `value` in a `mem.alloc` block."""
+    raw: list[u8] = value.encode_utf8z()
+    block: int = mem.alloc(len(raw))
+    for i in range(len(raw)):
+        mem.write_u8(block + i, int(raw[i]))
+    return block
+
+
+def _open_path(path: str, extra: int) -> int:
+    """openat(AT_FDCWD, path, O_PATH | O_CLOEXEC | extra), or -1."""
+    if "\0" in path:
+        return -1
+    name: int = _text(path)
+    fd: int = tu_slx_syscall(257, -100, name, 2097152 | 524288 | extra, 0, 0)
+    mem.free(name)
+    return fd
+
+
+# ---------------------------------------------------------------- descriptors, limits ---
+
+def _close_inherited() -> None:
+    """Descriptors above the standard streams that the caller left open are not the guest's."""
+    # close_range (Linux 5.9); Landlock needs 5.13, so it is there.
+    _call(436, 3, 4294967295, 0)
+
+
+def _limit(resource: int, soft: int, hard: int) -> bool:
+    field: int = mem.alloc(16)
+    mem.write_u64(field, soft)
+    mem.write_u64(field + 8, hard)
+    # prlimit64(0, resource, new, 0)
+    ok: bool = tu_slx_syscall(302, 0, resource, field, 0, 0) == 0
+    mem.free(field)
+    return ok
+
+
+def _limits(spec: TuSandboxSpec) -> str:
+    memory: int = spec.memory_mb
+    if memory == 0:
+        memory = 4096
+    # RLIMIT_DATA: the heap and private writable mappings. RLIMIT_CORE: no core file.
+    if not _limit(2, memory * 1048576, memory * 1048576) or not _limit(4, 0, 0):
+        return _failed("memory limit")
+    if spec.cpu_seconds > 0 and not _limit(0, spec.cpu_seconds, spec.cpu_seconds + 1):
+        return _failed("processor time limit")
+    return ""
+
+
+# ---------------------------------------------------------------- Landlock ---
+
+def _rule(ruleset: int, path: str, access: int, directory: bool) -> str:
+    extra: int = 0
+    if directory:
+        extra = 65536
+    fd: int = _open_path(path, extra)
+    # Nothing to allow: what does not exist stays refused, and the run reports it.
+    if fd < 0:
+        return ""
+    # struct landlock_path_beneath_attr, packed: u64 allowed_access, s32 parent_fd.
+    attribute: int = mem.alloc(16)
+    mem.write_u64(attribute, access)
+    mem.write_u32(attribute + 8, fd)
+    error: str = ""
+    # landlock_add_rule(ruleset, LANDLOCK_RULE_PATH_BENEATH, attribute, 0)
+    if tu_slx_syscall(445, ruleset, 1, attribute, 0, 0) != 0:
+        error = _failed("Landlock rule for " + path)
+    mem.free(attribute)
+    _call(3, fd, 0, 0)
+    return error
+
+
+def _one_thread() -> bool:
+    """Landlock restricts the calling thread and those it starts later, so there must be no other."""
+    root: TuHostRoot = host_fs_root("/proc/self/task")
+    if root.status != 0:
+        return False
+    none: list[str] = []
+    found: list[TuHostDirent] = []
+    return host_fs_list(root.path, none, found) == 0 and len(found) == 1
+
+
+def _landlock(spec: TuSandboxSpec, hosts: list[str]) -> str:
+    if spec.fault == "landlock":
+        return "sandbox unavailable: forced failure of step landlock"
+    # landlock_create_ruleset(0, 0, LANDLOCK_CREATE_RULESET_VERSION)
+    abi: int = _call(444, 0, 0, 1)
+    if abi < 1:
+        return _failed("this kernel has no usable Landlock (Linux 5.13 or later, enabled)")
+    if not _one_thread():
+        return "sandbox unavailable: more than one thread is running already"
+    # File rights of ABI 1 (execute .. make_sym), then refer, truncate and device ioctl.
+    handled: int = 8191
+    writing: int = 2 | 16 | 32 | 128 | 256
+    if abi >= 2:
+        handled = handled | 8192
+        writing = writing | 8192
+    if abi >= 3:
+        handled = handled | 16384
+        writing = writing | 16384
+    if abi >= 5:
+        handled = handled | 32768
+    # struct landlock_ruleset_attr: fs rights, TCP rights (ABI 4), scopes (ABI 6).
+    attribute: int = mem.alloc(24)
+    mem.fill(attribute, 0, 24)
+    mem.write_u64(attribute, handled)
+    size: int = 8
+    if abi >= 4:
+        # Without --net no TCP bind or connect either (seccomp also refuses socket()).
+        if not spec.net:
+            mem.write_u64(attribute + 8, 3)
+        size = 16
+    if abi >= 6:
+        # No signals or abstract unix sockets outside the sandbox.
+        mem.write_u64(attribute + 16, 3)
+        size = 24
+    ruleset: int = _call(444, attribute, size, 0)
+    mem.free(attribute)
+    if ruleset < 0:
+        return _failed("Landlock ruleset")
+    # READ_FILE and READ_DIR; the program file gets READ_FILE alone.
+    error: str = _rule(ruleset, spec.image, 4, False)
+    for i in range(len(hosts)):
+        access: int = 4 | 8
+        if spec.writable[i]:
+            access = access | writing
+        if error == "":
+            error = _rule(ruleset, hosts[i], access, True)
+    # landlock_restrict_self
+    if error == "" and _call(446, ruleset, 0, 0) != 0:
+        error = _failed("Landlock restriction")
+    _call(3, ruleset, 0, 0)
+    return error
+
+
+# ---------------------------------------------------------------- seccomp ---
+
+class TuFilter:
+    """A classic BPF program over struct seccomp_data."""
+
+    block: int
+    count: int
+
+    def __init__(self) -> None:
+        self.block = mem.alloc(8 * 512)
+        self.count = 0
+
+    def add(self, code: int, jt: int, jf: int, k: int) -> None:
+        at: int = self.block + 8 * self.count
+        mem.write_u16(at, code)
+        mem.write_u8(at + 2, jt)
+        mem.write_u8(at + 3, jf)
+        mem.write_u32(at + 4, k)
+        self.count += 1
+
+    def load(self, offset: int) -> None:
+        self.add(32, 0, 0, offset)
+
+    def done(self, action: int) -> None:
+        self.add(6, 0, 0, action)
+
+
+def _allow(f: TuFilter, numbers: list[int]) -> None:
+    for n in numbers:
+        f.add(21, 0, 1, n)
+        f.done(TU_SLX_ALLOW)
+
+
+def _allow_values(f: TuFilter, number: int, argument: int, values: list[int]) -> None:
+    """`number` only when the low word of that argument is one of `values`."""
+    n: int = len(values)
+    f.add(21, 0, n + 3, number)
+    f.load(16 + 8 * argument)
+    for i in range(n):
+        miss: int = 0
+        if i == n - 1:
+            miss = 1
+        f.add(21, n - 1 - i, miss, values[i])
+    f.done(TU_SLX_ALLOW)
+    f.done(TU_SLX_EPERM)
+
+
+def _no_blind_truncate(f: TuFilter, number: int, argument: int) -> None:
+    """open and openat, but not O_RDONLY | O_TRUNC: before Landlock ABI 3 that truncates a
+    file the sandbox only lets be read."""
+    f.add(21, 0, 5, number)
+    f.load(16 + 8 * argument)
+    # O_ACCMODE | O_TRUNC
+    f.add(84, 0, 0, 515)
+    f.add(21, 0, 1, 512)
+    f.done(TU_SLX_EPERM)
+    f.done(TU_SLX_ALLOW)
+
+
+def _build(net: bool, pid: int) -> TuFilter:
+    f: TuFilter = TuFilter()
+    # AUDIT_ARCH_X86_64, then no x32 numbers.
+    f.load(4)
+    f.add(21, 1, 0, 3221225534)
+    f.done(TU_SLX_KILL)
+    f.load(0)
+    f.add(53, 0, 1, 1073741824)
+    f.done(TU_SLX_KILL)
+    # read write close stat fstat lstat poll lseek mmap mprotect munmap brk
+    _allow(f, [0, 1, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12])
+    # rt_sigaction rt_sigprocmask rt_sigreturn pread64 pwrite64 readv writev access
+    _allow(f, [13, 14, 15, 17, 18, 19, 20, 21])
+    # sched_yield mremap madvise dup dup2 nanosleep getpid exit uname fsync fdatasync ftruncate
+    _allow(f, [24, 25, 28, 32, 33, 35, 39, 60, 63, 74, 75, 77])
+    # getdents getcwd rename mkdir rmdir unlink readlink gettimeofday getrlimit sysinfo
+    _allow(f, [78, 79, 82, 83, 84, 87, 89, 96, 97, 99])
+    # getuid getgid geteuid getegid sigaltstack gettid futex sched_getaffinity
+    _allow(f, [102, 104, 107, 108, 131, 186, 202, 204])
+    # getdents64 set_tid_address restart_syscall clock_gettime clock_getres clock_nanosleep exit_group
+    _allow(f, [217, 218, 219, 228, 229, 230, 231])
+    # mkdirat newfstatat unlinkat renameat readlinkat faccessat pselect6 ppoll set_robust_list
+    _allow(f, [258, 262, 263, 264, 267, 269, 270, 271, 273])
+    # dup3 renameat2 getrandom statx rseq faccessat2 select
+    _allow(f, [292, 316, 318, 332, 334, 439, 23])
+    # Terminal queries and FIONREAD only: TIOCSTI would type into the caller's shell.
+    _allow_values(f, 16, 1, [21505, 21523, 21531])
+    # F_DUPFD F_GETFD F_SETFD F_GETFL F_SETFL F_DUPFD_CLOEXEC (no F_SETOWN).
+    _allow_values(f, 72, 1, [0, 1, 2, 3, 4, 1030])
+    # PR_SET_NAME PR_GET_NAME PR_SET_VMA
+    _allow_values(f, 157, 0, [15, 16, 1398164801])
+    # prlimit64 on itself, tgkill to itself (abort).
+    _allow_values(f, 302, 0, [0])
+    _allow_values(f, 234, 0, [pid])
+    _no_blind_truncate(f, 2, 1)
+    _no_blind_truncate(f, 257, 2)
+    # clone for a thread only; clone3 and openat2 take a structure the filter cannot read.
+    f.add(21, 0, 4, 56)
+    f.load(16)
+    f.add(69, 0, 1, 65536)
+    f.done(TU_SLX_ALLOW)
+    f.done(TU_SLX_EPERM)
+    for absent in [435, 437]:
+        f.add(21, 0, 1, absent)
+        f.done(TU_SLX_ENOSYS)
+    if net:
+        # socket() of AF_INET and AF_INET6, and what works on such a socket.
+        _allow_values(f, 41, 0, [2, 10])
+        _allow(f, [42, 43, 44, 45, 46, 47, 48, 49, 50, 51, 52, 54, 55, 288, 299, 307])
+    f.done(TU_SLX_EPERM)
+    return f
+
+
+def _seccomp(spec: TuSandboxSpec) -> str:
+    if spec.fault == "seccomp":
+        return "sandbox unavailable: forced failure of step seccomp"
+    f: TuFilter = _build(spec.net, _call(39, 0, 0, 0))
+    program: int = mem.alloc(16)
+    mem.fill(program, 0, 16)
+    mem.write_u16(program, f.count)
+    mem.write_u64(program + 8, f.block)
+    error: str = ""
+    # seccomp(SECCOMP_SET_MODE_FILTER, SECCOMP_FILTER_FLAG_TSYNC, program)
+    if _call(317, 1, 1, program) != 0:
+        error = _failed("seccomp filter")
+    mem.free(program)
+    mem.free(f.block)
+    return error
+
+
+def _refused(path: str, extra: int) -> bool:
+    """Opening `path` for reading fails with EACCES."""
+    name: int = _text(path)
+    # O_NONBLOCK (a FIFO must not hang) | O_CLOEXEC.
+    fd: int = tu_slx_syscall(257, -100, name, 2048 | 524288 | extra, 0, 0)
+    mem.free(name)
+    if fd < 0:
+        return mem.read_i32(libc_errno_location()) == 13
+    _call(3, fd, 0, 0)
+    return False
+
+
+def _verify(spec: TuSandboxSpec, hosts: list[str]) -> str:
+    """The restrictions are in force, not merely accepted, and what was allowed is reachable."""
+    unix_socket: int = _call(41, 1, 1, 0)
+    child: int = _call(57, 0, 0, 0)
+    if child == 0:
+        _call(231, 0, 0, 0)
+    if unix_socket >= 0 or child >= 0:
+        return "sandbox unavailable: the system call filter is not in force"
+    # A rule names an inode. Some file systems (9p, such as WSL's /mnt drives, and some network
+    # and FUSE ones) give a file a new inode at every look up: there nothing would be readable.
+    unreachable: str = ""
+    for h in hosts:
+        if _refused(h, 65536):
+            unreachable = h
+    if _refused(spec.image, 0):
+        unreachable = spec.image
+    if unreachable != "":
+        return "sandbox unavailable: Landlock cannot allow " + unreachable + " (a 9p, network or FUSE file system?)"
+    open_everything: bool = spec.image.startswith("/proc")
+    for h2 in hosts:
+        if h2 == "/" or h2.startswith("/proc"):
+            open_everything = True
+    if not open_everything and not _refused("/proc/self/status", 0):
+        return "sandbox unavailable: the file restriction is not in force"
+    return ""
+
+def tu_sandbox_start(spec: TuSandboxSpec) -> int:
+    """Confine this process; -1 to carry on in it, 125 when that could not be done."""
+    hosts: list[str] = []
+    for m in spec.mounts:
+        hosts.append(m[m.find("=") + 1:len(m)])
+    _close_inherited()
+    error: str = _limits(spec)
+    # No new privileges: required by both filters.
+    if error == "" and tu_slx_syscall(157, 38, 1, 0, 0, 0) != 0:
+        error = _failed("no_new_privs")
+    if error == "":
+        error = _landlock(spec, hosts)
+    if error == "":
+        error = _seccomp(spec)
+    if error == "":
+        error = _verify(spec, hosts)
+    if error == "":
+        return -1
+    raw: list[u8] = ("tu: " + error + "\n").encode_utf8z()
+    count: int = len(raw) - 1
+    block: int = _text("tu: " + error + "\n")
+    host_stream_write(2, block, count)
+    mem.free(block)
+    return 125

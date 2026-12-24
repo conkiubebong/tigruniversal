@@ -1,0 +1,155 @@
+"""`run --sandbox` on macOS: this process gives itself a Seatbelt profile (sandbox_init) before
+it reads the program. Files are limited to the mounts and the program file, process creation
+is refused, and the network unless asked for. The call is deprecated by Apple but present; if
+it fails, or a probe shows it is not in force, nothing runs.
+
+See tigruniversal/docs/SANDBOX.md for what has been tested.
+"""
+
+import mem
+
+from tigruniversal.tu_sandbox_api import TuSandboxSpec
+from tigruniversal.macos.tu_host_macos import host_stream_write
+
+@extern("C", dll="libSystem.B.dylib", name="sandbox_init")
+def tu_smac_sandbox_init(profile: list[u8], flags: int, errorbuf: int) -> i32:
+    pass
+
+@extern("C", dll="libSystem.B.dylib", name="realpath$DARWIN_EXTSN")
+def libc_realpath(path: list[u8], resolved: int) -> int:
+    pass
+
+@extern("C", dll="libSystem.B.dylib", name="open")
+def libc_open(path: list[u8], flags: i32) -> i32:
+    pass
+
+@extern("C", dll="libSystem.B.dylib", name="close")
+def libc_close(fd: i32) -> i32:
+    pass
+
+@extern("C", dll="libSystem.B.dylib", name="socket")
+def tu_smac_socket(family: i32, kind: i32, protocol: i32) -> i32:
+    pass
+
+@extern("C", dll="libSystem.B.dylib", name="setrlimit")
+def tu_smac_setrlimit(resource: i32, limit: int) -> i32:
+    pass
+
+@extern("C", dll="libSystem.B.dylib", name="free")
+def tu_smac_free(block: int) -> None:
+    pass
+
+
+def _say(text: str) -> None:
+    raw: list[u8] = ("tu: " + text + "\n").encode_utf8z()
+    count: int = len(raw) - 1
+    block: int = mem.alloc(count + 1)
+    for i in range(count):
+        mem.write_u8(block + i, int(raw[i]))
+    host_stream_write(2, block, count)
+    mem.free(block)
+
+
+def _text(at: int) -> str:
+    raw: list[u8] = []
+    i: int = 0
+    while mem.read_u8(at + i) != 0:
+        raw.append(u8(mem.read_u8(at + i)))
+        i += 1
+    return raw.decode_utf8()
+
+
+def _canonical(path: str) -> str:
+    """The real name the profile is matched against, "" if there is none."""
+    if "\0" in path:
+        return ""
+    raw: list[u8] = path.encode_utf8z()
+    block: int = libc_realpath(raw, 0)
+    if block == 0:
+        return ""
+    out: str = _text(block)
+    tu_smac_free(block)
+    return out
+
+
+def _quoted(path: str) -> str:
+    """A string of the profile language."""
+    return "\"" + path.replace("\\", "\\\\").replace("\"", "\\\"") + "\""
+
+
+def _limit(resource: int, value: int) -> bool:
+    field: int = mem.alloc(16)
+    mem.write_u64(field, value)
+    mem.write_u64(field + 8, value)
+    ok: bool = int(tu_smac_setrlimit(i32(resource), field)) == 0
+    mem.free(field)
+    return ok
+
+
+def _can_read(path: str) -> bool:
+    raw: list[u8] = path.encode_utf8z()
+    fd: int = int(libc_open(raw, i32(0)))
+    if fd >= 0:
+        libc_close(i32(fd))
+    return fd >= 0
+
+
+def _apply(spec: TuSandboxSpec) -> str:
+    if spec.fault != "":
+        return "sandbox unavailable: forced failure of step " + spec.fault
+    if spec.memory_mb > 0:
+        return "sandbox unavailable: macOS does not enforce a memory limit; omit --sandbox-memory"
+    # RLIMIT_CORE, RLIMIT_CPU.
+    if not _limit(4, 0) or (spec.cpu_seconds > 0 and not _limit(0, spec.cpu_seconds)):
+        return "sandbox unavailable: resource limits"
+    fd: int = 3
+    while fd < 4096:
+        libc_close(i32(fd))
+        fd += 1
+    profile: str = "(version 1)\n(deny default)\n(allow sysctl-read)\n(allow file-read-metadata)\n(allow signal (target self))\n"
+    everything: bool = False
+    image: str = _canonical(spec.image)
+    if image != "":
+        profile = profile + "(allow file-read* (literal " + _quoted(image) + "))\n"
+    for i in range(len(spec.mounts)):
+        at: int = spec.mounts[i].find("=")
+        host: str = _canonical(spec.mounts[i][at + 1:len(spec.mounts[i])])
+        # Nothing to allow: the run reports the directory it cannot mount.
+        if host == "":
+            continue
+        if host == "/" or host == "/private" or host == "/private/etc":
+            everything = True
+        operations: str = "file-read*"
+        if spec.writable[i]:
+            operations = "file-read* file-write*"
+        profile = profile + "(allow " + operations + " (subpath " + _quoted(host) + "))\n"
+    if spec.net:
+        profile = profile + "(allow network*)\n"
+    message: int = mem.alloc(8)
+    mem.write_u64(message, 0)
+    raw: list[u8] = profile.encode_utf8z()
+    result: int = int(tu_smac_sandbox_init(raw, 0, message))
+    if result != 0:
+        text: str = "sandbox unavailable: sandbox_init failed"
+        if mem.read_u64(message) != 0:
+            text = text + ": " + _text(mem.read_u64(message))
+        return text
+    mem.free(message)
+    # In force, not merely accepted.
+    if not everything and _can_read("/etc/hosts"):
+        return "sandbox unavailable: the file restriction is not in force"
+    if not spec.net:
+        s: int = int(tu_smac_socket(i32(2), i32(1), i32(0)))
+        if s >= 0:
+            # Seatbelt refuses connect and bind, not the socket itself.
+            libc_close(i32(s))
+    return ""
+
+
+def tu_sandbox_start(spec: TuSandboxSpec) -> int:
+    """Confine this process; -1 to carry on in it, 125 when that could not be done."""
+    error: str = _apply(spec)
+    if error == "":
+        return -1
+    _say(error)
+    return 125
