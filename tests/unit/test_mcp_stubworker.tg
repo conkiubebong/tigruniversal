@@ -6,7 +6,7 @@ or "blocked" (details on stderr); arguments after the image name are targets.
 
 import mem
 import sys
-from proc_windows import CreateFileW, CreateProcessW, CloseHandle, GetLastError, proc_getenv
+from proc_windows import CreateFileW, CreateProcessW, CloseHandle, GetLastError, proc_getenv, proc_env_is_set
 from win32.console import write_stdout, write_stderr
 from test_mcp_net import net_start, net_connect, net_send, net_resolve
 
@@ -16,10 +16,6 @@ def Sleep(milliseconds: u32) -> None:
 
 @extern("C", dll="kernel32.dll")
 def VirtualAlloc(address: int, size: int, kind: u32, protect: u32) -> int:
-    pass
-
-@extern("C", dll="kernel32.dll")
-def GetEnvironmentVariableW(name: int, buf: int, size: u32) -> u32:
     pass
 
 @extern("C", dll="kernel32.dll")
@@ -222,14 +218,10 @@ def main() -> int:
             return 77
         return 0
     if kind == "env.elf":
-        key: list[u16] = "PATH".encode_utf16z()
-        size: int = mem.alloc(len(key) * 2)
-        for i in range(len(key)):
-            mem.write_u16(size + i * 2, int(key[i]))
-        if int(GetEnvironmentVariableW(size, 0, u32(0))) == 0:
-            write_stdout("clean\n")
-        else:
+        if proc_env_is_set("PATH"):
             write_stdout("inherited\n")
+        else:
+            write_stdout("clean\n")
         return 0
     if kind == "write.elf":
         code: int = try_write(targets[0])
