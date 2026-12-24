@@ -23,8 +23,7 @@ Build-Tigr cli\main.tg tigruniversal.exe $src
 Copy-Item work\bin\tigruniversal.exe work\bin\tu_fp_dev.exe
 $units = Get-ChildItem tests\unit\test_*.tg | Where-Object { $_.BaseName -notlike 'test_mcp*' }
 foreach ($t in $units) { Build-Tigr $t.FullName "$($t.BaseName).exe" $src }
-$mcp = '--path', 'mcp', '--path', 'E:\github\tigr_json', '--path', 'E:\github\tigr_process', '--path', 'E:\github\tigr_win32',
-       '--path', 'E:\github\tigr_sha256', '--path', 'E:\github\tigr-anything\mcp\windows'
+$mcp = & tests\mcp_modules.ps1
 Build-Tigr mcp\universal_mcp.tg tigruniversal-mcp.exe $mcp
 Build-Tigr tests\unit\test_mcp_stubworker.tg test_mcp_stubworker.exe $mcp
 Build-Tigr tests\unit\test_mcp.tg test_mcp.exe $mcp

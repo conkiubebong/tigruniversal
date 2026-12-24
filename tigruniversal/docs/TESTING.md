@@ -8,13 +8,14 @@ All commands run from the project root. `daomai` is `%LOCALAPPDATA%\Programs\Tig
 daomai build cli\main.tg -o work\bin\tigruniversal.exe --path . --release
 tests\run_all.ps1        # clean build and every suite (WSL Debian + work\musl for the differential ones)
 
-$paths = '--path','mcp','--path','E:\github\tigr_json','--path','E:\github\tigr_process','--path','E:\github\tigr_win32','--path','E:\github\tigr_sha256','--path','E:\github\tigr-anything\mcp\windows'
+$paths = tests\mcp_modules.ps1   # fetches the pinned modules into work\mcp-modules
 daomai build mcp\universal_mcp.tg -o work\bin\tigruniversal-mcp.exe @paths --release
 daomai build tests\unit\test_mcp_stubworker.tg -o work\bin\test_mcp_stubworker.exe @paths --release
 daomai build tests\unit\test_mcp.tg -o work\bin\test_mcp.exe @paths --release
 ```
 
-The `--path` modules are local checkouts (tigruniversal/docs/REUSE.md): no pinned version or hash.
+The MCP server's modules (tigruniversal/docs/REUSE.md) are pinned by commit in `mcp/modules.lock.json`. To update
+one, change its commit there; the `mcp` job of `matrix.yml` builds and tests the result.
 
 ## Fixtures
 

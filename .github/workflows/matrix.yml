@@ -70,6 +70,42 @@ jobs:
           name: hosts
           path: out
 
+  # The MCP server is Windows only. It is built from the module commits in mcp/modules.lock.json.
+  mcp:
+    runs-on: windows-latest
+    timeout-minutes: 30
+    env:
+      GH_TOKEN: ${{ github.token }}
+    steps:
+      - run: git config --global core.autocrlf false
+      - uses: actions/checkout@v4
+      - name: Get DaoMai
+        shell: pwsh
+        run: |
+          $dir = Join-Path $env:RUNNER_TEMP 'daomai'
+          New-Item -ItemType Directory $dir | Out-Null
+          gh release download $env:DAOMAI_RELEASE --repo conkiubebong/Tigr --pattern '*-windows-x64-embeddable.zip' --dir $dir
+          Expand-Archive (Get-ChildItem "$dir/*.zip")[0].FullName "$dir/x"
+          "$dir/x" >> $env:GITHUB_PATH
+      - name: Build the runtime, the MCP server and its tests
+        shell: pwsh
+        run: |
+          $mcp = ./tests/mcp_modules.ps1
+          New-Item -ItemType Directory -Force work/bin | Out-Null
+          daomai build cli/main.tg -o work/bin/tigruniversal.exe --path . --release
+          if ($LASTEXITCODE) { exit 1 }
+          foreach ($b in @(@('mcp/universal_mcp.tg', 'tigruniversal-mcp'), @('tests/unit/test_mcp_stubworker.tg', 'test_mcp_stubworker'), @('tests/unit/test_mcp.tg', 'test_mcp'))) {
+              daomai build $b[0] -o "work/bin/$($b[1]).exe" @mcp --release
+              if ($LASTEXITCODE) { exit 1 }
+          }
+      - name: Test the MCP server
+        shell: pwsh
+        run: |
+          $out = & work/bin/test_mcp.exe work/bin/tigruniversal-mcp.exe work/bin/test_mcp_stubworker.exe
+          $code = $LASTEXITCODE
+          $out | Where-Object { $_ -match '^(FAIL|SKIP)|real runtime|self-tests|^  ' }
+          if ($code -or "$($out | Select-Object -Last 1)" -notmatch ' 0 failed, 0 skipped$') { exit 1 }
+
   test:
     needs: [oracle, build]
     strategy:

@@ -1,0 +1,10 @@
+{
+  "comment": "Sources the MCP server is built from. tests/mcp_modules.ps1 fetches exactly these commits.",
+  "modules": [
+    { "name": "tigr_json", "repo": "https://github.com/conkiubebong/tigr_json.git", "commit": "41500ee1aca276fe847afa789ab046df725e1c9d", "path": "." },
+    { "name": "tigr_process", "repo": "https://github.com/conkiubebong/tigr_process.git", "commit": "011b76d61c4d584a3750e28f0d3ee6da034fd367", "path": "." },
+    { "name": "tigr_win32", "repo": "https://github.com/conkiubebong/tigr_win32.git", "commit": "9941cb97a35644ee400b220445c6bb16e4cfcad9", "path": "." },
+    { "name": "tigr_sha256", "repo": "https://github.com/conkiubebong/tigr_sha256.git", "commit": "aedebe0df576c1e0270ac68f0586808de9f24e01", "path": "." },
+    { "name": "tigr-anything", "repo": "https://github.com/conkiubebong/tigr-anything.git", "commit": "ecfa08bd10e8a89c27b097f5e590bc399a1b6884", "path": "mcp/windows" }
+  ]
+}
