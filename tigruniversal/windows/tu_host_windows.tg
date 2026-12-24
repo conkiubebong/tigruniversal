@@ -28,7 +28,7 @@ def GetFinalPathNameByHandleW(file: int, path: int, count: u32, flags: u32) -> u
     pass
 
 @extern("C", dll="kernel32.dll")
-def CreateDirectoryW(name: int, security: int) -> i32:
+def CreateDirectoryW(name: list[u16], security: int) -> i32:
     pass
 
 @extern("C", dll="kernel32.dll")
@@ -598,11 +598,11 @@ def host_fs_mkdir(root: str, parts: list[str]) -> int:
     pin: int = host_pin(root, parts)
     if pin < 0:
         return pin
-    name: int = host_wide(host_join(root, parts))
+    # list[u16], as the sandbox and the MCP modules declare it: one signature per symbol.
+    name: list[u16] = host_join(root, parts).encode_utf16z()
     status: int = 0
     if int(CreateDirectoryW(name, 0)) == 0:
         status = host_error()
-    mem.free(name)
     CloseHandle(pin)
     return status
 

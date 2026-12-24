@@ -154,6 +154,7 @@ class TuBrokerServer:
     modes: list[int]
     request: int
     reply: int
+    reply_size: int
     # The reply payload: `length` bytes at `data` (`reply` or the image).
     data: int
     length: int
@@ -167,7 +168,8 @@ class TuBrokerServer:
         self.handles = []
         self.modes = []
         self.request = mem.alloc(TU_BK_LIMIT + 1)
-        self.reply = mem.alloc(TU_BK_CHUNK + 65536)
+        self.reply_size = TU_BK_CHUNK + 65536
+        self.reply = mem.alloc(self.reply_size)
         self.data = 0
         self.length = 0
 
@@ -216,10 +218,13 @@ def _list(s: TuBrokerServer, root: str, parts: list[str]) -> int:
     for e in found:
         raw: list[u8] = e.name.encode_utf8z()
         length: int = len(raw) - 1
-        if s.length + 11 + length > TU_BK_CHUNK + 65536:
-            # A larger directory than one reply holds: report it rather than truncate it.
-            s.length = 0
-            return TU_HOST_ETOOBIG
+        if s.length + 11 + length > s.reply_size:
+            larger: int = mem.alloc(2 * s.reply_size)
+            mem.copy(larger, s.reply, s.length)
+            mem.free(s.reply)
+            s.reply = larger
+            s.data = larger
+            s.reply_size = 2 * s.reply_size
         at: int = s.reply + s.length
         mem.write_u8(at, e.kind)
         mem.write_u64(at + 1, e.ino)
