@@ -565,7 +565,7 @@ def wide(text: str) -> int:
 
 def opens(path: str, access: int, disposition: int) -> bool:
     name: int = wide(path)
-    h: int = t_create_file(name, u32(access), u32(7), 0, u32(disposition), u32(128), 0)
+    h: int = t_create_file(name, u32(access), u32(7), 0, u32(disposition), u32(33554560), 0)
     mem.free(name)
     if h != -1:
         t_close(h)
@@ -700,11 +700,11 @@ def honest_work(base: str) -> None:
             seen = True
     check("list", listed and seen)
     # A listing larger than one message of the protocol.
-    for i in range(9000):
-        many: list[str] = ["a-rather-long-file-name-to-fill-the-reply-buffer-of-the-parent-with-entries-" + "x" * 60 + str(i)]
+    for i in range(5000):
+        many: list[str] = ["a-rather-long-file-name-to-fill-the-reply-buffer-of-the-parent-with-entries-" + "x" * 150 + str(i)]
         host_fs_close(host_fs_open(root.path, many, TU_HOST_O_WRITE | TU_HOST_O_CREATE))
     all: list[TuHostDirent] = []
-    check("list a large directory", host_fs_list(root.path, none, all) == 0 and len(all) >= 9000)
+    check("list a large directory", host_fs_list(root.path, none, all) == 0 and len(all) >= 5000)
     mem.free(block)
 
 
@@ -818,7 +818,15 @@ def test_host() -> None:
     else:
         say("SKIP console attach control: this process has no console")
 
+    # What a killed run would have left; the process number is one that cannot exist.
+    leftover: str = temp.decode_utf16(n) + "\\TigrUniversal.run.4294967000." + str(host_process_id())
+    for part in ["", "\\in", "\\out"]:
+        made: list[u16] = (leftover + part).encode_utf16z()
+        t_create_directory(made, 0)
+    run_command("echo x>\"" + leftover + "\\in\\tigruniversal.exe\"")
+
     check("confined run", confined(base, listener[1], "files", False, 512, 0, "") == 10)
+    check("the leftover of a killed run is removed", not opens(leftover, 128, 3))
     check("the listener saw nothing", accepted(listener[0]) == 0)
     check("the read-only file is intact", file_text(base + "\\ro\\keep") == "6")
     check("confined run with --net", confined(base, listener[1], "net", True, 512, 0, "") == 10)

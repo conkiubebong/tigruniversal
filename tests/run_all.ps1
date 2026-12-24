@@ -43,6 +43,13 @@ foreach ($engine in 'interp', 'dbt') {
     Show-Result "guests $engine" ($LASTEXITCODE -eq 0) ($out | Select-Object -Last 1)
     if ($LASTEXITCODE -ne 0) { $out | Where-Object { $_ -match 'FAIL|DIFF' } | Select-Object -First 15 }
 }
+# The same guests confined (tigruniversal/docs/SANDBOX.md); the escape attempts are test_sandbox.
+$out = & powershell -NoProfile -ExecutionPolicy Bypass -File tests\run_guests.ps1 -Engine dbt -Sandbox
+Show-Result 'guests sandboxed' ($LASTEXITCODE -eq 0) ($out | Select-Object -Last 1)
+if ($LASTEXITCODE -ne 0) { $out | Where-Object { $_ -match 'FAIL|DIFF' } | Select-Object -First 15 }
+$out = & powershell -NoProfile -ExecutionPolicy Bypass -File tests\run_threads_net.ps1 -Exe work\bin\tigruniversal.exe -Engine interp -Sandbox
+Show-Result 'threads-net sandboxed' ($LASTEXITCODE -eq 0) ($out | Select-Object -Last 1)
+if ($LASTEXITCODE -ne 0) { $out | Where-Object { $_ -match 'FAIL|DIFF|TIMEOUT' } | Select-Object -First 15 }
 $out = & powershell -NoProfile -ExecutionPolicy Bypass -File tests\ffi\run_ffi.ps1
 Show-Result 'ffi' ($LASTEXITCODE -eq 0) ($out | Select-Object -Last 1)
 foreach ($engine in 'interp', 'dbt') {
