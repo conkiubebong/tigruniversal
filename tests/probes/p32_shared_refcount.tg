@@ -1,0 +1,53 @@
+import mem
+
+# Why the interpreter cannot run guest threads in parallel: threads that only READ a shared Tigr
+# object still retain and release it, and the count word is not updated atomically. A lost update
+# leaves the count wrong, so the object is freed while still referenced (or never freed).
+# Build with --release --mem-debug to poison freed blocks.
+
+
+class Box:
+    value: int
+
+    def __init__(self, value: int) -> None:
+        self.value = value
+
+
+items: list[Box] = [Box(12345)]
+
+
+def pick() -> Box:
+    return items[0]
+
+
+def read_one(keep: list[Box]) -> int:
+    b: Box = pick()
+    keep[0] = b
+    keep[0] = keep[1]
+    return b.value
+
+
+@callback("C")
+def worker(arg: int) -> int:
+    own: Box = Box(1)
+    keep: list[Box] = [own, own]
+    i: int = 0
+    while i < 20000000:
+        if read_one(keep) != 12345:
+            mem.atomic_add(arg, 1)
+            return 0
+        i += 1
+    return 0
+
+
+bad: int = mem.alloc(8)
+handles: list[int] = []
+n: int = 0
+while n < 8:
+    handles.append(mem.thread_create(callback_address(worker), bad))
+    n += 1
+n = 0
+while n < 8:
+    mem.thread_join(handles[n])
+    n += 1
+print("bad_reads", mem.atomic_load(bad), "value", items[0].value)
