@@ -1,0 +1,237 @@
+"""The host functions that a sandboxed process cannot do itself: each asks the parent when
+this process is connected to one (tu_broker), and is the Windows backend otherwise.
+
+Import `tu_host`, not this module.
+"""
+import mem
+
+from tigruniversal.tu_host_api import TU_HOST_EIO, TU_HOST_EINVAL, TU_HOST_ENAMETOOLONG, TuHostFile, TuHostStat, TuHostDirent, TuHostRoot
+from tigruniversal.windows.tu_broker import tu_link, tu_bk_active, tu_bk_call, tu_bk_store, tu_bk_text, TU_BK_STREAM_KIND, TU_BK_STREAM_READ, TU_BK_STREAM_WRITE, TU_BK_STREAM_SEEK, TU_BK_TERMINAL_SIZE, TU_BK_IMAGE, TU_BK_STAT, TU_BK_FSTAT, TU_BK_OPEN, TU_BK_CLOSE, TU_BK_PREAD, TU_BK_PWRITE, TU_BK_TRUNCATE, TU_BK_SYNC, TU_BK_LIST, TU_BK_MKDIR, TU_BK_REMOVE, TU_BK_RENAME, TU_BK_CHUNK, TU_BK_LIMIT
+from tigruniversal.windows.tu_host_windows import host_stream_kind as win_stream_kind, host_stream_read as win_stream_read, host_stream_write as win_stream_write, host_stream_seek as win_stream_seek, host_terminal_size as win_terminal_size, host_read_file as win_read_file
+from tigruniversal.windows.tu_host_windows import host_fs_root as win_fs_root, host_fs_stat as win_fs_stat, host_fs_fstat as win_fs_fstat, host_fs_open as win_fs_open, host_fs_close as win_fs_close, host_fs_pread as win_fs_pread, host_fs_pwrite as win_fs_pwrite, host_fs_truncate as win_fs_truncate, host_fs_sync as win_fs_sync, host_fs_list as win_fs_list, host_fs_mkdir as win_fs_mkdir, host_fs_remove as win_fs_remove, host_fs_rename as win_fs_rename
+
+
+def host_stream_kind(stream: int) -> int:
+    if not tu_bk_active():
+        return win_stream_kind(stream)
+    return tu_bk_call(TU_BK_STREAM_KIND, stream, 0, 0, 0, 0)
+
+
+def host_stream_read(stream: int, buffer: int, count: int) -> int:
+    if not tu_bk_active():
+        return win_stream_read(stream, buffer, count)
+    got: int = tu_bk_call(TU_BK_STREAM_READ, stream, max(0, min(count, TU_BK_CHUNK)), 0, 0, 0)
+    if got > 0:
+        mem.copy(buffer, tu_link.reply, got)
+    return got
+
+
+def host_stream_write(stream: int, buffer: int, count: int) -> int:
+    if not tu_bk_active():
+        return win_stream_write(stream, buffer, count)
+    return tu_bk_call(TU_BK_STREAM_WRITE, stream, 0, 0, buffer, max(0, min(count, TU_BK_CHUNK)))
+
+
+def host_stream_seek(stream: int, offset: int, whence: int) -> int:
+    if not tu_bk_active():
+        return win_stream_seek(stream, offset, whence)
+    return tu_bk_call(TU_BK_STREAM_SEEK, stream, offset, whence, 0, 0)
+
+
+def host_terminal_size(stream: int, out: list[int]) -> int:
+    if not tu_bk_active():
+        return win_terminal_size(stream, out)
+    status: int = tu_bk_call(TU_BK_TERMINAL_SIZE, stream, 0, 0, 0, 0)
+    if status == 0:
+        out[0] = mem.read_i64(tu_link.reply)
+        out[1] = mem.read_i64(tu_link.reply + 8)
+    return status
+
+
+def host_read_file(path: str, limit: int) -> TuHostFile:
+    """Confined, only the program named on the command line can be read this way."""
+    if not tu_bk_active():
+        return win_read_file(path, limit)
+    out: TuHostFile = TuHostFile()
+    count: int = tu_bk_store(tu_link.out, TU_BK_LIMIT, path)
+    if count < 0:
+        out.status = TU_HOST_ENAMETOOLONG
+        return out
+    out.status = tu_bk_call(TU_BK_IMAGE, limit, 0, 0, tu_link.out, count)
+    if out.status == 0:
+        out.size = tu_link.length
+        out.data = mem.alloc(out.size + 1)
+        mem.copy(out.data, tu_link.reply, out.size)
+    return out
+
+
+def _path(parts: list[str]) -> int:
+    """Store the names below a mount for a request; their length, or -1."""
+    return tu_bk_store(tu_link.out, TU_BK_LIMIT, "/".join(parts))
+
+
+def _mount(root: str) -> int:
+    """A confined root is "@<mount index>"."""
+    value: int = 0
+    for c in root[1:len(root)]:
+        value = value * 10 + ord(c) - 48
+    return value
+
+
+def _take_stat(out: TuHostStat) -> None:
+    at: int = tu_link.reply
+    out.kind = mem.read_i64(at)
+    out.size = mem.read_i64(at + 8)
+    out.dev = mem.read_i64(at + 16)
+    out.ino = mem.read_i64(at + 24)
+    out.nlink = mem.read_i64(at + 32)
+    out.atime = mem.read_i64(at + 40)
+    out.mtime = mem.read_i64(at + 48)
+    out.ctime = mem.read_i64(at + 56)
+
+
+def host_fs_root(path: str) -> TuHostRoot:
+    if not tu_bk_active():
+        return win_fs_root(path)
+    # The parent checked and canonicalized the directory; here it is only a number.
+    out: TuHostRoot = TuHostRoot()
+    if path.startswith("@"):
+        out.path = path
+    else:
+        out.status = TU_HOST_EINVAL
+    return out
+
+
+def host_fs_stat(root: str, parts: list[str], out: TuHostStat) -> int:
+    if not tu_bk_active():
+        return win_fs_stat(root, parts, out)
+    count: int = _path(parts)
+    if count < 0:
+        return TU_HOST_ENAMETOOLONG
+    status: int = tu_bk_call(TU_BK_STAT, _mount(root), 0, 0, tu_link.out, count)
+    if status == 0:
+        _take_stat(out)
+    return status
+
+
+def host_fs_fstat(h: int, out: TuHostStat) -> int:
+    if not tu_bk_active():
+        return win_fs_fstat(h, out)
+    status: int = tu_bk_call(TU_BK_FSTAT, h, 0, 0, 0, 0)
+    if status == 0:
+        _take_stat(out)
+    return status
+
+
+def host_fs_open(root: str, parts: list[str], flags: int) -> int:
+    if not tu_bk_active():
+        return win_fs_open(root, parts, flags)
+    count: int = _path(parts)
+    if count < 0:
+        return TU_HOST_ENAMETOOLONG
+    return tu_bk_call(TU_BK_OPEN, _mount(root), flags, 0, tu_link.out, count)
+
+
+def host_fs_close(h: int) -> None:
+    if not tu_bk_active():
+        win_fs_close(h)
+        return
+    tu_bk_call(TU_BK_CLOSE, h, 0, 0, 0, 0)
+
+
+def host_fs_pread(h: int, buffer: int, count: int, offset: int) -> int:
+    if not tu_bk_active():
+        return win_fs_pread(h, buffer, count, offset)
+    done: int = 0
+    while True:
+        take: int = max(0, min(count - done, TU_BK_CHUNK))
+        got: int = tu_bk_call(TU_BK_PREAD, h, take, offset + done, 0, 0)
+        if got < 0:
+            if done > 0:
+                return done
+            return got
+        mem.copy(buffer + done, tu_link.reply, got)
+        done += got
+        if got < take or done >= count:
+            return done
+
+
+def host_fs_pwrite(h: int, buffer: int, count: int, offset: int) -> int:
+    if not tu_bk_active():
+        return win_fs_pwrite(h, buffer, count, offset)
+    done: int = 0
+    while True:
+        take: int = max(0, min(count - done, TU_BK_CHUNK))
+        put: int = tu_bk_call(TU_BK_PWRITE, h, offset + done, 0, buffer + done, take)
+        if put < 0:
+            if done > 0:
+                return done
+            return put
+        done += put
+        if put < take or done >= count:
+            return done
+
+
+def host_fs_truncate(h: int, size: int) -> int:
+    if not tu_bk_active():
+        return win_fs_truncate(h, size)
+    return tu_bk_call(TU_BK_TRUNCATE, h, size, 0, 0, 0)
+
+
+def host_fs_sync(h: int) -> int:
+    if not tu_bk_active():
+        return win_fs_sync(h)
+    return tu_bk_call(TU_BK_SYNC, h, 0, 0, 0, 0)
+
+
+def host_fs_list(root: str, parts: list[str], out: list[TuHostDirent]) -> int:
+    if not tu_bk_active():
+        return win_fs_list(root, parts, out)
+    count: int = _path(parts)
+    if count < 0:
+        return TU_HOST_ENAMETOOLONG
+    status: int = tu_bk_call(TU_BK_LIST, _mount(root), 0, 0, tu_link.out, count)
+    # Entries: u8 kind, i64 inode, u16 name length, name.
+    at: int = tu_link.reply
+    end: int = at + tu_link.length
+    while status == 0 and at + 11 <= end:
+        kind: int = mem.read_u8(at)
+        ino: int = mem.read_i64(at + 1)
+        length: int = mem.read_u16(at + 9)
+        out.append(TuHostDirent(tu_bk_text(at + 11, length), kind, ino))
+        at += 11 + length
+    return status
+
+
+def host_fs_mkdir(root: str, parts: list[str]) -> int:
+    if not tu_bk_active():
+        return win_fs_mkdir(root, parts)
+    count: int = _path(parts)
+    if count < 0:
+        return TU_HOST_ENAMETOOLONG
+    return tu_bk_call(TU_BK_MKDIR, _mount(root), 0, 0, tu_link.out, count)
+
+
+def host_fs_remove(root: str, parts: list[str], directory: bool) -> int:
+    if not tu_bk_active():
+        return win_fs_remove(root, parts, directory)
+    count: int = _path(parts)
+    if count < 0:
+        return TU_HOST_ENAMETOOLONG
+    what: int = 0
+    if directory:
+        what = 1
+    return tu_bk_call(TU_BK_REMOVE, _mount(root), what, 0, tu_link.out, count)
+
+
+def host_fs_rename(root: str, parts: list[str], to_root: str, to_parts: list[str], replace: bool) -> int:
+    if not tu_bk_active():
+        return win_fs_rename(root, parts, to_root, to_parts, replace)
+    # Two paths, divided by a character no host name may hold.
+    count: int = tu_bk_store(tu_link.out, TU_BK_LIMIT, "/".join(parts) + "|" + "/".join(to_parts))
+    if count < 0:
+        return TU_HOST_ENAMETOOLONG
+    what: int = 0
+    if replace:
+        what = 1
+    return tu_bk_call(TU_BK_RENAME, _mount(root), _mount(to_root), what, tu_link.out, count)

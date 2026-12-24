@@ -1,0 +1,152 @@
+"""The confined side of `run --sandbox` on Windows, and the protocol it speaks.
+
+The confined process has no file and no console access of its own. Host streams, the guest
+image and mounted files are asked for over two pipes; the unconfined parent answers
+(tu_sandbox_launch) and decides what is allowed. A request is a 32 byte header (u32 op, u32
+payload length, three i64 arguments) and its payload; a reply is a 16 byte header (i64 status,
+u32 payload length, u32 zero) and its payload. Statuses are those of the host layer (tu_host_api).
+
+One request is in flight at a time: host threads would need a lock around tu_bk_call.
+"""
+
+import mem
+import sys
+
+@extern("C", dll="kernel32.dll", name="ReadFile")
+def tu_bk_read_file(file: int, buffer: int, count: u32, done: list[u32], overlapped: int) -> i32:
+    pass
+
+@extern("C", dll="kernel32.dll", name="WriteFile")
+def tu_bk_write_file(file: int, buffer: int, count: u32, done: list[u32], overlapped: int) -> i32:
+    pass
+
+TU_BK_STREAM_KIND: int = 1
+TU_BK_STREAM_READ: int = 2
+TU_BK_STREAM_WRITE: int = 3
+TU_BK_STREAM_SEEK: int = 4
+TU_BK_TERMINAL_SIZE: int = 5
+TU_BK_IMAGE: int = 6
+TU_BK_STAT: int = 7
+TU_BK_FSTAT: int = 8
+TU_BK_OPEN: int = 9
+TU_BK_CLOSE: int = 10
+TU_BK_PREAD: int = 11
+TU_BK_PWRITE: int = 12
+TU_BK_TRUNCATE: int = 13
+TU_BK_SYNC: int = 14
+TU_BK_LIST: int = 15
+TU_BK_MKDIR: int = 16
+TU_BK_REMOVE: int = 17
+TU_BK_RENAME: int = 18
+
+# The most file or stream data in one message, and the largest request payload accepted.
+TU_BK_CHUNK: int = 1048576
+TU_BK_LIMIT: int = 1114112
+
+
+def tu_bk_read_exact(handle: int, block: int, count: int) -> bool:
+    got: list[u32] = [u32(0)]
+    done: int = 0
+    while done < count:
+        got[0] = u32(0)
+        if int(tu_bk_read_file(handle, block + done, u32(min(count - done, 1048576)), got, 0)) == 0 or int(got[0]) == 0:
+            return False
+        done += int(got[0])
+    return True
+
+
+def tu_bk_write_exact(handle: int, block: int, count: int) -> bool:
+    put: list[u32] = [u32(0)]
+    done: int = 0
+    while done < count:
+        put[0] = u32(0)
+        if int(tu_bk_write_file(handle, block + done, u32(min(count - done, 1048576)), put, 0)) == 0 or int(put[0]) == 0:
+            return False
+        done += int(put[0])
+    return True
+
+
+def tu_bk_text(at: int, count: int) -> str:
+    raw: list[u8] = []
+    i: int = 0
+    while i < count:
+        raw.append(u8(mem.read_u8(at + i)))
+        i += 1
+    return raw.decode_utf8()
+
+
+def tu_bk_store(at: int, limit: int, text: str) -> int:
+    """UTF-8 bytes of `text` at `at`; how many, or -1 if more than `limit`."""
+    raw: list[u8] = text.encode_utf8z()
+    count: int = len(raw) - 1
+    if count > limit:
+        return -1
+    i: int = 0
+    while i < count:
+        mem.write_u8(at + i, int(raw[i]))
+        i += 1
+    return count
+
+
+class TuBrokerLink:
+    active: bool
+    to_parent: int
+    from_parent: int
+    head: int
+    out: int
+    reply: int
+    reply_size: int
+    length: int
+
+    def __init__(self) -> None:
+        self.active = False
+        self.to_parent = 0
+        self.from_parent = 0
+        self.head = 0
+        self.out = 0
+        self.reply = 0
+        self.reply_size = 0
+        self.length = 0
+
+
+tu_link: TuBrokerLink = TuBrokerLink()
+
+
+def tu_bk_connect(to_parent: int, from_parent: int) -> None:
+    tu_link.to_parent = to_parent
+    tu_link.from_parent = from_parent
+    tu_link.head = mem.alloc(32)
+    tu_link.out = mem.alloc(TU_BK_LIMIT)
+    tu_link.reply_size = TU_BK_LIMIT
+    tu_link.reply = mem.alloc(TU_BK_LIMIT)
+    tu_link.active = True
+
+
+def tu_bk_active() -> bool:
+    return tu_link.active
+
+
+def tu_bk_call(op: int, a: int, b: int, c: int, data: int, count: int) -> int:
+    """Send a request with `count` bytes at `data`; the status. The reply payload is at
+    tu_link.reply (tu_link.length bytes) until the next call. Ends this process if the
+    parent is gone: there is nothing left to do without it."""
+    mem.write_u32(tu_link.head, op)
+    mem.write_u32(tu_link.head + 4, count)
+    mem.write_u64(tu_link.head + 8, a)
+    mem.write_u64(tu_link.head + 16, b)
+    mem.write_u64(tu_link.head + 24, c)
+    ok: bool = tu_bk_write_exact(tu_link.to_parent, tu_link.head, 32)
+    ok = ok and tu_bk_write_exact(tu_link.to_parent, data, count)
+    ok = ok and tu_bk_read_exact(tu_link.from_parent, tu_link.head, 16)
+    if not ok:
+        sys.exit(125)
+    status: int = mem.read_i64(tu_link.head)
+    length: int = mem.read_u32(tu_link.head + 8)
+    if length + 1 > tu_link.reply_size:
+        mem.free(tu_link.reply)
+        tu_link.reply_size = length + 1
+        tu_link.reply = mem.alloc(tu_link.reply_size)
+    tu_link.length = length
+    if not tu_bk_read_exact(tu_link.from_parent, tu_link.reply, length):
+        sys.exit(125)
+    return status

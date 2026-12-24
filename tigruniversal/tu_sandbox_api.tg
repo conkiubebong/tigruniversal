@@ -1,0 +1,33 @@
+"""What `run --sandbox` is asked to allow (tigruniversal/docs/SANDBOX.md). Neutral between hosts."""
+
+
+class TuSandboxSpec:
+    # The program file, as named on the command line.
+    image: str
+    image_limit: int
+    # GUEST=HOST pairs, and whether each may be written.
+    mounts: list[str]
+    writable: list[bool]
+    net: bool
+    # 0: the host's default (Windows and Linux 4096 MiB; macOS has no enforceable limit).
+    memory_mb: int
+    # 0 is no limit.
+    cpu_seconds: int
+    # For a host that restarts the runtime confined: the other options, then the program and
+    # its arguments.
+    options: list[str]
+    command: list[str]
+    # A step of the setup a test forces to fail; forcing one only ever refuses the run.
+    fault: str
+
+    def __init__(self) -> None:
+        self.image = ""
+        self.image_limit = 268435456
+        self.mounts = []
+        self.writable = []
+        self.net = False
+        self.memory_mb = 0
+        self.cpu_seconds = 0
+        self.options = []
+        self.command = []
+        self.fault = ""
