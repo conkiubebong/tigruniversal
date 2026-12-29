@@ -14,7 +14,7 @@ jobs:
   module:
     uses: conkiubebong/Tigr/.github/workflows/module-release.yml@main
     with:
-      daomai-release: v0.2.37
+      daomai-release: v0.2.68
 
   # The module release above publishes the source ZIP; these jobs add the command line program.
   exe:
